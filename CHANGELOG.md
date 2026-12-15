@@ -256,6 +256,13 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **Installed apps can finish the OAuth consent flow.** An app that registers an RFC 8252 private-use
+  callback such as `wtf.stump.jackfield:/oauth-callback` was accepted at registration, but the consent
+  page's CSP had no origin to add for a hostless callback, so `form-action` stayed `'self'` and Safari
+  (the engine behind in-app sign-in on iOS and macOS) silently dropped the Approve redirect. The consent
+  page now grants the callback's scheme-source (`wtf.stump.jackfield:`) for reverse-domain schemes only,
+  so single-label schemes such as `javascript:` never reach the policy.
+
 - **A Cairn handoff is no longer pool work.** The pool rule pack gains `cairn-is-not-pool-work`, which
   drops every delivery a pool webhook receives from a cairn webhook: a handoff is dispatched to the one
   lane its tags name, and an identity pool is not a lane. Between 09-13 and 09-19, 24 of 59 handoffs were
