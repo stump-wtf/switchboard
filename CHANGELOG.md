@@ -15,6 +15,20 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **External A2A agents register by agent card, and todos relay into their sessions.** Two proposed
+  records close the gap between switchboard's MCP-vended endpoints and A2A-native runtimes like
+  kagent. ADR-0059 / SPEC-0039 define the peer: an owning human registers an external agent by its
+  Agent Card URL, which fetches and caches the card and creates an agent plus an endpoint carrying a
+  new `transport` marker (`mcp` | `a2a`). Peers ride every existing delivery path — webhook routes,
+  rule actions, exclusive delivery, notify hooks, leases — unchanged. ADR-0060 / SPEC-0040 define the
+  relay: a todo pinned to an `a2a` endpoint fires an A2A `message/send` POST to the peer's card URL
+  carrying the summary and the whole work item, registers a `PushNotificationConfig` callback on
+  switchboard's own token-gated route, and lets the peer's task-state frames transition the todo
+  through the existing state machine — `completed` to `done` with artifacts in the result, `failed`
+  through retry backoff, interrupt states preserved. Requeues re-fire the relay with the attempt
+  number, per-peer health auto-disables a dead peer at ten consecutive failures, and the queue stays
+  the ledger throughout. See [ADR-0059](docs/adrs/ADR-0059-external-a2a-agents-register-by-agent-card.md)
+  and [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md).
 - **Todo lineage has a schema to write into.** SPEC-0037's design landed without its tables, so nothing
   downstream of it had anywhere to record a thread, a link or a tag. Migration 0037 adds them: a nullable
   `subject_key` on `todos` (capped at 256 bytes, with the partial index that serves the thread scan),

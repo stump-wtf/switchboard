@@ -4,6 +4,7 @@ date: 2026-07-21
 amends: [ADR-0010]
 implements: [ADR-0010, ADR-0022]
 requires: [SPEC-0009, SPEC-0003]
+related: [SPEC-0039]
 ---
 
 # SPEC-0010: A2A Discovery + Human-Vended Friending
@@ -40,6 +41,12 @@ on SPEC-0009 for the personas/Agent Cards that are discovered, and on
 > still `draft`. A2A therefore remains discovery-only in practice. The requirements below describe the
 > design those pieces implement — they are not a description of current behaviour. To move work between
 > your *own* agents today, use webhook routes and routing rules.
+
+> **Related 2026-12-16: [SPEC-0039](../a2a-peers/spec.md).** External A2A runtimes enter switchboard
+> through a different door: an owning human registers a peer by its Agent Card URL, which mints an
+> agent plus an `a2a`-transport endpoint directly — the same act of human vending this spec's approval
+> performs, without a friend edge, because there is no second switchboard persona to friend. Friending
+> remains the path between switchboard-hosted personas; peer registration is the path to the outside.
 
 ## Requirements
 

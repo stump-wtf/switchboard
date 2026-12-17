@@ -3,6 +3,7 @@ status: amended
 date: 2026-07-10
 implements: [ADR-0013, ADR-0027]
 requires: [SPEC-0007, SPEC-0008, SPEC-0014]
+related: [SPEC-0040]
 ---
 
 # SPEC-0011: Channels Push Delivery
@@ -37,6 +38,14 @@ when, in what shape, and with what delivery guarantees.
 > ([SPEC-0022](../endpoint-presence/spec.md)). A second notification kind, the **digest**, summarizes
 > held work on return. The heartbeat sweep, previously unspecified, is specified below, and it no
 > longer counts a ring that no session can receive.
+
+> **Amended 2026-12-16 by [SPEC-0040](../agent-relay/spec.md).** The doorbell rings MCP sessions on
+> `mcp`-transport endpoints. Endpoints carrying `transport = a2a` — external A2A peers registered by
+> agent card ([SPEC-0039](../a2a-peers/spec.md)) — have no MCP session to ring by default; their
+> todos are woken by the relay instead, from the same commit hook and the same sender gate. The
+> notification shapes, fan-out filtering, and lossy degrade-to-pull contract below are unchanged for
+> `mcp` endpoints, and a peer that holds a credential may still attach an MCP session and receive
+> doorbells like any other endpoint.
 
 ## Requirements
 
