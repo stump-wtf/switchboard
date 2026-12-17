@@ -2,7 +2,7 @@
 status: implemented
 date: 2026-09-06
 implements: [ADR-0024, ADR-0025]
-related: [SPEC-0001, SPEC-0004, SPEC-0006]
+related: [SPEC-0001, SPEC-0004, SPEC-0006, SPEC-0039, SPEC-0040]
 ---
 
 # SPEC-0020: Event Routing
@@ -11,7 +11,7 @@ related: [SPEC-0001, SPEC-0004, SPEC-0006]
 
 - **Implements:** [ADR-0024](../../../adrs/ADR-0024-event-routing-deterministic-and-llm.md) — deterministic jq routing rules with an optional bounded LLM triage stage
 - **Implements:** [ADR-0025](../../../adrs/ADR-0025-handoff-work-orders-and-difficulty-lanes.md) — handoff work orders and difficulty lanes: verified-provenance eligibility, semi-trusted work orders, exclusive delivery, at-most-once work orders, single-identity review routing
-- **Related:** [SPEC-0001](../webhook-ingestion/spec.md) — the push-ingestion pipeline routing slots into; [SPEC-0004](../persistence/spec.md) — todo durability contract routing must preserve; [SPEC-0006](../agent-tools/spec.md) — the agent verb surface the rule tools join
+- **Related:** [SPEC-0001](../webhook-ingestion/spec.md) — the push-ingestion pipeline routing slots into; [SPEC-0004](../persistence/spec.md) — todo durability contract routing must preserve; [SPEC-0006](../agent-tools/spec.md) — the agent verb surface the rule tools join; [SPEC-0039](../a2a-peers/spec.md) — A2A peers as endpoints routing can select; [SPEC-0040](../agent-relay/spec.md) — the relay wake path for `a2a`-transport targets
 
 ## Overview
 
@@ -20,6 +20,16 @@ Event routing is the stage of webhook ingestion that decides, per verified deliv
 Actions can also make a delivery a **work order** (ADR-0025): delivered to exactly one lane endpoint, at most once per subject and queue, carrying a switchboard-authored description of the task. Only deliveries whose verified provenance passes owner-set allowlists should reach a work-order lane, and even then a work order is only semi-trusted: it is executed as a task, never obeyed as a grant.
 
 **Implementation status.** The deterministic stage (every requirement below not marked *Phase 2*) is implemented. The LLM triage stage and its cost bounds are decided (ADR-0024) but **Phase 2 — not yet implemented**. Until they ship, an unmatched event always takes the deterministic default.
+
+> **Amended 2026-12-16 by [SPEC-0039](../a2a-peers/spec.md) / [SPEC-0040](../agent-relay/spec.md).**
+> Routing targets are agents, and agents come in two flavors: vended over MCP, or registered as
+> external A2A peers by agent card. A peer **is** an endpoint (its `agents` row plus an `endpoints`
+> row carrying `transport = a2a`), so every rule below is unchanged: peers are nameable in rule
+> actions, selectable by `exclusive` delivery on their `scope_queues`, and reachable via
+> `add_webhook_route`. What the transport marker adds is the wake path after routing: a todo pinned to
+> an `mcp` endpoint rings the Channels doorbell, a todo pinned to an `a2a` endpoint fires the relay
+> ([SPEC-0040](../agent-relay/spec.md)). Routing decides *which* agent; the marker decides *how* it is
+> woken.
 
 ## Requirements
 
