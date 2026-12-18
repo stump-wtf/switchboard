@@ -91,8 +91,9 @@ func (h *Handler) resolveDeviceCode(r *http.Request, raw, gateKey string) (store
 }
 
 // deviceEntryError maps a lookup/decision failure to the one fixed string shown on the entry
-// page. Rate limiting and "no such request" share a message on purpose — telling a guesser which
-// one fired would be a leak.
+// page. Rate limiting and "no such request" answer differently, which leaks nothing: the limiter
+// is keyed on the signed-in human and fires whatever code was typed, so it never says whether a
+// request exists.
 func deviceEntryError(err error) string {
 	if errors.Is(err, store.ErrConflict) {
 		return "too many attempts with this code — wait a minute, then type it again."

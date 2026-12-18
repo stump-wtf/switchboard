@@ -410,6 +410,9 @@ func TestTokenUnsupportedGrantAndMissingFields(t *testing.T) {
 		{"oversized code", url.Values{"grant_type": {"authorization_code"},
 			"code": {strings.Repeat("a", maxTokenParamLen+1)}, "code_verifier": {tokTestVerifier},
 			"client_id": {tokTestClient}}, "invalid_request"},
+		{"oversized device code", url.Values{"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"},
+			"device_code": {strings.Repeat("a", maxTokenParamLen+1)}, "client_id": {tokTestClient}},
+			"invalid_request"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

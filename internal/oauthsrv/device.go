@@ -201,9 +201,9 @@ func (h *Handler) DeviceAuthorization(w http.ResponseWriter, r *http.Request) {
 // checks is the RFC's: polling faster than the interval is slow_down before anything is read;
 // then the clocks answer expired_token / access_denied / authorization_pending; then the client
 // binding; then the grant itself. A spent row is invalid_grant — the pair this request bought is
-// already out there, and the flow, like the code flow, is single-use. Approval spent the row at
-// consent time, so the winning poll is the one that sees HumanID set and UsedAt already stamped;
-// there is no second spend to race. The pair is minted exactly like the code flow's, bound to the
+// already out there, and the flow, like the code flow, is single-use. Approval stamps HumanID and
+// leaves the row unspent; the poll that wins the spend below mints, and every later poll reads
+// invalid_grant. The pair is minted exactly like the code flow's, bound to the
 // approving human and nothing else. Governing: ADR-0023, ADR-0057 (proposed), issue #308 AC.
 func (h *Handler) deviceGrant(w http.ResponseWriter, r *http.Request) {
 	devStore, ok := h.store.(DeviceStore)

@@ -34,8 +34,7 @@ const (
 // the whole state machine: ExpiresAt past → expired_token; DeniedAt set → access_denied;
 // AuthorizedAt set and UsedAt null → the grant is ready; UsedAt set → already spent. HumanID is
 // non-empty only after approval, and it is the granting principal. LastPolledAt is the PREVIOUS
-// poll (the lookup stamps the current one in the same statement), which is what the slow_down
-// decision reads (the lookup stamps the current arrival in the same statement).
+// poll, stamped on the application's clock, which is what the slow_down decision reads.
 type OAuthDeviceCode struct {
 	ID              string
 	ClientID        string
@@ -70,7 +69,10 @@ func (s *Store) CreateOAuthDeviceCode(ctx context.Context, deviceHash, userHash,
 // returns for LastPolledAt is the PREVIOUS poll, which is what the slow_down decision compares
 // against: the read and the stamp are deliberately two statements, because UPDATE ... RETURNING
 // (and a data-modifying CTE beside the read) hand back the NEW value, and a handler comparing
-// now() against now()+interval would answer slow_down to every honest poller after the first. Two
+// now() against now()+interval would answer slow_down to every honest poller after the first. The
+// stamp carries the application's clock, not the database's: the handler compares it with its own
+// time.Now(), and two clocks that disagree would turn skew into slow_down (app behind) or into a
+// weaker throttle (app ahead). Two
 // polls that overlap perfectly share one previous stamp; the worst case is that both are answered
 // normally, which is the clock-skew allowance the interval already carries.
 // Unknown rows are ErrNotFound; every state (pending, ready, denied, expired, spent) returns the
@@ -92,8 +94,9 @@ func (s *Store) OAuthDeviceCodeByDeviceHash(ctx context.Context, deviceHash stri
 	if err != nil {
 		return OAuthDeviceCode{}, fmt.Errorf("store: oauth device code by device hash: %w", err)
 	}
+	stampedAt := time.Now()
 	if _, err := s.pool.Exec(ctx,
-		`UPDATE oauth_device_codes SET last_polled_at = now() WHERE id = NULLIF($1, '')::uuid`, d.ID); err != nil {
+		`UPDATE oauth_device_codes SET last_polled_at = $2 WHERE id = NULLIF($1, '')::uuid`, d.ID, stampedAt); err != nil {
 		return OAuthDeviceCode{}, fmt.Errorf("store: stamp oauth device poll: %w", err)
 	}
 	return d, nil
@@ -154,6 +157,7 @@ func (s *Store) ApproveOAuthDeviceCode(ctx context.Context, id, humanID string) 
 		UPDATE oauth_device_codes
 		SET human_id = NULLIF($2, '')::uuid, authorized_at = now()
 		WHERE id = NULLIF($1, '')::uuid AND expires_at > now()
+		  AND NULLIF($2, '') IS NOT NULL
 		  AND authorized_at IS NULL AND denied_at IS NULL AND used_at IS NULL`,
 		id, humanID)
 	if err != nil {

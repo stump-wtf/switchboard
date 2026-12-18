@@ -110,6 +110,7 @@ func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 		{"code_verifier", maxTokenParamLen},
 		{"client_id", maxTokenParamLen},
 		{"refresh_token", maxTokenParamLen},
+		{"device_code", maxTokenParamLen},
 		{"redirect_uri", maxRedirectLen}, // matches the registration bound
 	} {
 		if len(r.PostForm.Get(p.name)) > p.max {
