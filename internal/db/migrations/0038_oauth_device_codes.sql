@@ -1,4 +1,4 @@
--- 0037_oauth_device_codes — RFC 8628 device authorization requests for the operator API.
+-- 0038_oauth_device_codes — RFC 8628 device authorization requests for the operator API.
 -- A headless CLI (no loopback callback can reach it) starts a device flow here instead of the
 -- authorization-code flow: the row is the pending request — the requesting client, the short
 -- human-typeable user code (stored hashed, like every other OAuth credential), the long device

@@ -125,7 +125,7 @@ deliver a URL to anybody.
 
 * The authorization server grows one public endpoint, one consent screen, and one grant branch; the
   token endpoint now answers a fourth grant type.
-* Two tables arrive with migration 0037: the pending requests, and the per-principal entry counter.
+* Two tables arrive with migration 0038: the pending requests, and the per-principal entry counter.
   Neither holds a plaintext code.
 * `slow_down` is observable only while a request is pending, which is a deliberate reading of the
   RFC rather than a literal one; the tests name it.
