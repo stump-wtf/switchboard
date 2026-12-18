@@ -25,6 +25,13 @@ callback so the peer's task-state updates flow back and transition the todo thro
 state machine. See
 [ADR-0060](../../../adrs/ADR-0060-agent-relay-server-push-to-agents.md).
 
+> **Amended 2026-12-16, with the relay-held claim.** REQ-1 now has the relay claim the todo on the
+> peer's behalf before the first `message/send`. Every terminal and interrupt transition the store
+> exposes (`done`, `failed`, `input-required`, `auth-required`) is legal only from `claimed`, so a
+> relayed todo that nobody claimed could never be closed by a callback, and a peer that never called
+> back was never recovered: an unleased `pending` todo has no lease to expire. REQ-1, REQ-3 and
+> REQ-4 carry the change.
+
 The queue stays the ledger. A relay that is never configured, fails, times out, or is disabled loses
 nothing: the todo is `pending` and `claim_next` returns it. Terms:
 
@@ -36,8 +43,9 @@ nothing: the todo is `pending` and `claim_next` returns it. Terms:
 
 ### REQ-1: Trigger and Sender Gate
 
-A relay MUST fire after the todo's transaction commits, from the same store hook that rings the
-channel doorbell, and only for a todo that passes the SPEC-0011 sender gate: the delivery verified
+A relay MUST fire after the todo's transaction commits, from the store's ready hook
+(`store.TodoReadyHook`, SPEC-0024 REQ-6), the committed-transition seam the channel doorbell also
+rings from, and only for a todo that passes the SPEC-0011 sender gate: the delivery verified
 under its source's trust mode, or it arrived on a token-trust self-managed webhook. A todo that would
 not ring a session MUST NOT fire a relay.
 
@@ -55,6 +63,24 @@ Each transition MUST produce at most one relay per matching peer endpoint across
 instance whose statement performed the transition sends it. A relay fires whether or not any MCP
 session is attached — a peer is a server, not a session.
 
+**The relay holds the claim.** Before its first attempt, the relay MUST claim the todo in the peer
+endpoint's scope under a relay claimant identity, so the peer's work runs against a `claimed` todo
+like any other worker's. This is what lets REQ-3's frames apply through the store's existing
+transitions, which are legal only from `claimed` under the claim's owner. It follows that:
+
+* A relay MUST NOT send for a todo it could not claim — one already claimed by another owner (a
+  session that pulled it with the peer's credential), or in a terminal or interrupt state. That todo
+  is the other owner's; no second `message/send` is sent for it.
+* A relay whose every attempt ends in failure MUST release its claim, so the todo returns to `pending`
+  and stays claimable by pull and by the next wake. The lossless contract below is unchanged.
+* A `working`, `submitted`, or artifact frame MUST heartbeat the relay's claim, so a long turn does
+  not look like a dead peer. An interrupt state keeps the lease under the interrupt-lease TTL
+  ([SPEC-0018](../a2a-tasks/spec.md), ADR-0046) exactly as it does for a worker.
+* The per-relay token MUST resolve to the todo through the store, not process memory, so a callback
+  that lands on another instance, or after a restart, still finds its claim. Where the claim carries a
+  lease token, frames MUST apply under it; a frame that cannot satisfy the lease fence MUST be
+  answered `409`, recorded, and leave the todo alone — the lease reaper recovers it.
+
 #### Scenario: Unverified delivery fires no relay
 
 - **GIVEN** a peer endpoint
@@ -63,10 +89,23 @@ session is attached — a peer is a server, not a session.
 
 #### Scenario: Lease expiry re-fires
 
-- **GIVEN** a todo whose relay fired on creation, and a peer that claimed it via its credential and
-  died
+- **GIVEN** a todo the relay claimed when it fired on creation, and a peer that accepted it and
+  died without calling back
 - **WHEN** the reaper returns the todo to `pending`
 - **THEN** the peer receives one relay with `attempt ≥ 1`, carrying the todo's current attempt count
+
+#### Scenario: An already-claimed todo is not relayed
+
+- **GIVEN** a todo pinned to a peer endpoint that a session claimed with the peer's credential before
+  the relay worker picked it up
+- **WHEN** the relay worker reaches it
+- **THEN** no `message/send` is sent, and the todo stays with the session that claimed it
+
+#### Scenario: A failed relay releases the todo
+
+- **GIVEN** a relay whose three attempts all ended in a network error
+- **WHEN** the relay gives up
+- **THEN** the todo is back to `pending`, claimable by `claim_next`, with its relay failure recorded
 
 #### Scenario: Two instances, one relay
 
@@ -120,7 +159,8 @@ accepted as one JSON value in the A2A `StreamResponse` shapes — `Task`, `TaskS
 `TaskArtifactUpdateEvent` — bounded by `http.MaxBytesReader` at 256 KiB, matching the A2A surface's
 body limit (SPEC-0018).
 
-The callback MUST apply frames to the todo through the same store transitions every worker uses:
+The callback MUST apply frames to the todo through the same store transitions every worker uses, on
+the claim the relay holds (REQ-1):
 
 | Frame state | Todo transition |
 |-------------|-----------------|
@@ -129,7 +169,8 @@ The callback MUST apply frames to the todo through the same store transitions ev
 | `input-required` | `input-required` interrupt state |
 | `auth-required` | `auth-required` interrupt state |
 | `canceled` | `canceled` |
-| `working` / `submitted` | recorded on the todo as progress, no state change out of `claimed`-equivalent |
+| `rejected` | `rejected` |
+| `working` / `submitted` | recorded on the todo as progress and heartbeat the claim; no state change |
 
 Frames MUST be idempotent per todo: a repeated frame for a state already applied MUST NOT double-apply
 it, and a frame arriving for a todo in a terminal state MUST be recorded and answered without
@@ -163,15 +204,16 @@ resolve at attempt time is a network error and nothing is dialled; only an addre
 rejects is `rejected_ssrf`, and that is never retried. Any other status, including every `3xx` and
 every `4xx` except `408` and `429`, MUST end the relay without retry.
 
-Pending attempts MUST NOT be persisted. A restart loses in-flight relays and nothing else: the todo
-stays `pending` and claimable, the ADR-0013 contract.
+Pending attempts MUST NOT be persisted. A restart loses in-flight relays and nothing else: the
+relay's claim lapses with its lease, the todo returns to `pending`, and the next wake re-fires —
+the ADR-0013 contract.
 
 #### Scenario: Unreachable peer
 
 - **GIVEN** a peer whose card `url` accepts no connections
 - **WHEN** a verified delivery creates a todo
-- **THEN** the ingest response time is unchanged, the todo is `pending` and claimable, and the peer
-  records a failed relay after 3 attempts
+- **THEN** the ingest response time is unchanged, the peer records a failed relay after 3 attempts,
+  and the released todo is `pending` and claimable
 
 #### Scenario: Queue overflow
 

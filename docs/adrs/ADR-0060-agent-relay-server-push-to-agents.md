@@ -9,6 +9,11 @@ governs: [SPEC-0040]
 
 # ADR-0060: Agent Relay — Server Push of Todos into A2A Sessions
 
+> **Amended 2026-12-16, with the relay-held claim.** The relay now claims the todo on the peer's
+> behalf before its first `message/send`. The store's terminal and interrupt transitions are legal
+> only from `claimed`, so without this a peer's `completed` frame had no legal transition and a
+> silent peer was never recovered. The "Mechanics" bullet and two "Confirmation" lines carry it.
+
 ## Context and Problem Statement
 
 A todo is durable and pull-based; push is a notify layer over it. Three wake paths exist today. The
@@ -76,6 +81,12 @@ and `PushNotificationConfig` is the native, durable way to get state back withou
   switchboard's own callback route, with a per-relay token. The peer POSTs `Task`,
   `TaskStatusUpdateEvent`, and `TaskArtifactUpdateEvent` frames to it — the same `StreamResponse`
   shapes SPEC-0019 already specifies for the reverse direction.
+* **The relay holds the claim.** Before the first attempt the relay claims the todo in the peer
+  endpoint's scope under a relay claimant identity, and it sends nothing for a todo it could not claim.
+  Every transition below is legal only from `claimed` under the claim's owner, so this is what makes
+  the loop closable at all — including for a peer that lives entirely on A2A and never presents the
+  credential. `working` and artifact frames heartbeat the claim; a relay whose every attempt fails
+  releases it, back to `pending`.
 * **Closing the loop.** Callback frames transition the todo through the same state machine every
   worker uses: `completed` → `done` (with the terminal task's artifacts recorded in the todo's
   result), `failed` → `failed` (retry backoff applies, and a retry re-fires the relay with a fresh
@@ -121,6 +132,9 @@ and `PushNotificationConfig` is the native, durable way to get state back withou
   redelivery that dedups onto the live todo produces none.
 * A callback frame of `completed` transitions the todo to `done` with the terminal artifacts in its
   result; `failed` routes it through retry backoff; an unknown token on the callback route 404s.
+* A todo the relay could not claim — already held by a session that pulled it with the peer's
+  credential, or terminal — produces no `message/send`.
+* A relay whose every attempt fails releases its claim; the todo is `pending` and claimable again.
 * With the peer's card `url` unreachable, ingest latency is unchanged and the todo is `pending` and
   claimable; after 10 consecutive failures the peer's relay is disabled and says so.
 * A todo that fails the sender gate fires no relay, matching the notify-hook gate.
