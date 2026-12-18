@@ -9,6 +9,8 @@ package web
 //
 // @joestump-agent 09/04/2026 - Extracted from internal/server.secureHeaders and gave it the
 // form-action seam, fixing the OAuth consent screen (see CSPAllowingFormActionTo).
+// @joestump 12/15/2026 - Reverse-domain private-use callbacks (wtf.stump.jackfield:/oauth-callback)
+// widen form-action by scheme-source; they carry no host, so they used to widen nothing.
 
 import (
 	"net/url"
@@ -52,13 +54,53 @@ const ContentSecurityPolicy = "default-src 'self'; style-src 'self' 'unsafe-inli
 // Only the origin is added — never the path or query — and a URI that will not parse, or carries
 // no scheme/host, widens nothing.
 //
+// Installed apps are the exception to "origin". An RFC 8252 section 7.1 private-use callback such
+// as wtf.stump.jackfield:/oauth-callback has no host, so there is no origin to add; it gets the
+// scheme-source wtf.stump.jackfield: instead. Without it Safari, which is the engine behind
+// iOS/macOS in-app sign-in (ASWebAuthenticationSession), drops the Approve redirect to the app
+// exactly as described above. Only reverse-domain schemes (two or more dot-separated labels)
+// qualify, which keeps every browser-meaningful single-label scheme (javascript:, data:, file:)
+// out of the policy, and the scheme charset checked here is a subset of CSP's scheme-source
+// grammar, so it cannot inject a delimiter.
+//
 // Governing: SPEC-0016 REQ "Authorization Code Flow With Consent"; RFC 8252 section 7.3 (loopback
 // redirect URIs); ADR-0019.
 func CSPAllowingFormActionTo(redirectURI string) string {
 	u, err := url.Parse(redirectURI)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" {
+		return ContentSecurityPolicy
+	}
+	if u.Opaque == "" && isPrivateUseScheme(u.Scheme) {
+		return strings.Replace(ContentSecurityPolicy, formActionSelf, formActionSelf+" "+u.Scheme+":", 1)
+	}
+	if u.Host == "" {
 		return ContentSecurityPolicy
 	}
 	origin := u.Scheme + "://" + u.Host
 	return strings.Replace(ContentSecurityPolicy, formActionSelf, formActionSelf+" "+origin, 1)
+}
+
+// isPrivateUseScheme reports whether scheme is a reverse-domain private-use URI scheme (RFC 8252
+// section 7.1): two or more dot-separated labels, each starting with a letter and otherwise drawn
+// from ALPHA / DIGIT / "+" / "-".
+func isPrivateUseScheme(scheme string) bool {
+	labels := strings.Split(scheme, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if label == "" {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			switch {
+			case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+			case i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-'):
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
