@@ -99,6 +99,23 @@ flood to one relay and make an unknown token a clean 404.
 - Polling `tasks/get` after the relay: adds latency and a poller per peer; push is the A2A-native
   answer and SPEC-0019 already specifies the delivery semantics. Rejected for v1.
 
+### The relay holds the claim on the peer's behalf
+
+**Choice**: the relay claims the todo in the peer endpoint's scope before its first attempt, releases
+the claim when every attempt fails, and heartbeats it on `working` and artifact frames.
+**Rationale**: the store's terminal and interrupt transitions (`CompleteTodo`, `FailTodo`,
+`InterruptTodo`) are legal only from `claimed` under the claim's owner. Without a claim a `completed`
+frame has nowhere to go, and an unleased `pending` todo has no lease to expire, so the requeue re-fire
+never runs for a peer that never calls back — the exact case it exists for. A peer that lives
+entirely on A2A never presents the credential, so "the peer claims it" covers only half the peers
+this design is for.
+**Alternatives considered**:
+- Letting the peer claim through its MCP credential before it starts work: works for peers that hold
+  the credential, and is exactly what a pure A2A runtime does not do. Rejected as the only path.
+- Claiming in the callback: leaves the todo `pending` for the whole turn, so a pull on the peer's own
+  credential can double-run the work, and a peer that never calls back is never reclaimed. Rejected.
+- Claiming after a `2xx`: delivers work for a todo the relay may then fail to claim. Rejected.
+
 ### A slow responder is a timeout, not a failure
 
 **Choice**: the attempt times out at 5 seconds; the relay is recorded as a timeout attempt, but the
@@ -109,6 +126,10 @@ is the source of truth) makes relay work against both shapes without a per-imple
 **Alternatives considered**:
 - Waiting for the full task with a long timeout: couples ingest-adjacent delivery to the peer's slowest
   turn and blows the 5-second attempt budget every other wake path uses. Rejected.
+
+Note the cost of the choice: a blocking peer that did receive the request still gets up to three
+identical `message/send`s, all with the same `messageId`. Whether that is one run or three is the
+peer's dedup to do; the stable `messageId` and the attempt number in the data part exist so it can.
 
 ### Requeue re-fires with the attempt number carried
 
@@ -132,6 +153,10 @@ sequenceDiagram
   participant CB as callback route /relay/{token}
 
   Store->>Worker: todo created / requeued (sender gate passed)
+  Worker->>Store: claim on the peer's behalf
+  alt not claimable (another owner, terminal)
+  Worker->>Worker: send nothing
+  else claimed
   Worker->>Worker: SSRF-validate card url (re-resolve at dial)
   Worker->>Peer: POST message/send<br/>(text summary + data work item,<br/>pushNotificationConfig → callback)
   alt 2xx with Task
@@ -140,6 +165,7 @@ sequenceDiagram
   else timeout / 5xx / network
     Worker->>Worker: retry ≤3 (~1s, ~5s jittered), then record failure
   end
+  Worker->>Store: every attempt failed → release the claim → todo pending again
   Peer->>CB: TaskStatusUpdateEvent / TaskArtifactUpdateEvent frames
   CB->>Store: completed → done (artifacts in result)<br/>failed → retry · input-required → interrupt
   Note over Store: lease expiry → pending →<br/>requeue fires relay again with attempt ≥ 1

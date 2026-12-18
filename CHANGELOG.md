@@ -25,7 +25,9 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   carrying the summary and the whole work item, registers a `PushNotificationConfig` callback on
   switchboard's own token-gated route, and lets the peer's task-state frames transition the todo
   through the existing state machine — `completed` to `done` with artifacts in the result, `failed`
-  through retry backoff, interrupt states preserved. Requeues re-fire the relay with the attempt
+  through retry backoff, interrupt states preserved. The relay holds the claim on the peer's behalf,
+  so a pure A2A peer needs no credential for its frames to close the todo and a silent one is reclaimed
+  by lease expiry. Requeues re-fire the relay with the attempt
   number, per-peer health auto-disables a dead peer at ten consecutive failures, and the queue stays
   the ledger throughout. See [ADR-0059](docs/adrs/ADR-0059-external-a2a-agents-register-by-agent-card.md)
   and [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md).
