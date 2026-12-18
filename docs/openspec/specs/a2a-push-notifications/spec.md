@@ -3,7 +3,7 @@ status: draft
 date: 2026-07-20
 implements: [ADR-0021]
 requires: [SPEC-0018, SPEC-0007]
-related: [SPEC-0011]
+related: [SPEC-0011, SPEC-0040]
 ---
 
 # SPEC-0019: A2A Push Notification Webhooks
@@ -29,6 +29,12 @@ rather than dependent on it — they share a trigger, not an implementation.
 This spec **requires** [SPEC-0018](../a2a-tasks/spec.md) (a task must exist to have push notifications
 configured against it) and [SPEC-0007](../vended-endpoints/spec.md) (the CRUD endpoints reuse the vended-
 endpoint auth model).
+
+> **Related 2026-12-16: [SPEC-0040](../agent-relay/spec.md).** The A2A relay runs this mechanism in
+> the client direction: when a todo is relayed to an `a2a`-transport peer endpoint
+> ([SPEC-0039](../a2a-peers/spec.md)), the `message/send` request registers a `PushNotificationConfig`
+> whose URL is switchboard's own token-gated callback route, and the peer's task-state frames come
+> back through it. The shapes below are unchanged; only the direction of registration is new.
 
 ## Requirements
 

@@ -37,7 +37,7 @@ const (
 type getTodoIn struct {
 	ID            string   `json:"id" jsonschema:"the todo id to read"`
 	AttemptsLimit int      `json:"attempts_limit,omitempty" jsonschema:"most recent attempts to return (default 20, maximum 50)"`
-	PayloadFields []string `json:"payload_fields,omitempty" jsonschema:"optional projection of the payload this response returns: paths to keep, dot-separated, [] walking an array (issue.number, issue.labels[].name, repository.full_name). It changes only this response, never the stored payload. Omit it for the whole payload (ADR-0054)"`
+	PayloadFields []string `json:"payload_fields,omitempty" jsonschema:"optional projection of the payload this response returns: paths to keep, dot-separated, [] walking an array (issue.number, issue.labels[].name, repository.full_name). It changes only this response, never the stored payload. Omit it for the whole payload (ADR-0062)"`
 }
 
 // getTodoOut is the todo row with every todoOut field at the top level, plus what only this verb

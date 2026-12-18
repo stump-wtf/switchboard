@@ -6,7 +6,7 @@ extends: [ADR-0024, ADR-0038]
 related: [ADR-0022, ADR-0025, ADR-0034, ADR-0042]
 ---
 
-# ADR-0054: Payload Projection Is A Field Selector, Not jq
+# ADR-0062: Payload Projection Is A Field Selector, Not jq
 
 **Status note:** this ADR is **proposed**. It ships with an implementation so the choices can be
 argued against working code rather than prose; nothing here is settled until Joe accepts it. It

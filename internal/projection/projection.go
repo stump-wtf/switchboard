@@ -11,7 +11,7 @@
 // routing also bounds memory (ADR-0024, ADR-0038), and a projection has to run in the receiving
 // process, on the request path, on somebody else's document. A bounded selector cannot allocate:
 // it walks a path through a value that was decoded anyway and copies pointers, so its cost is the
-// document's own size and the cap on its output. Governing: ADR-0054.
+// document's own size and the cap on its output. Governing: ADR-0062.
 package projection
 
 import (

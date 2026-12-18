@@ -406,7 +406,7 @@ func TestValidate(t *testing.T) {
 		t.Fatalf("valid config rejected: %v", err)
 	}
 	// A queue action carrying a projection is an ordinary save; the paths are the same ones claim
-	// accepts (ADR-0054).
+	// accepts (ADR-0062).
 	if err := Validate(Config{Rules: []Rule{rule("pj", `true`, Action{
 		Queue: "forge", PayloadFields: []string{"action", "issue.number", "issue.labels[].name", "repository.full_name"},
 	})}}, grant()); err != nil {

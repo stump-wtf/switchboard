@@ -129,7 +129,7 @@ type Action struct {
 	// keeps only the declared paths of the delivery body. The full body still lands on the event
 	// record, so replay and debugging lose nothing; only the todo a consumer claims gets leaner. An
 	// action that declares none stores the body exactly as it always did.
-	// Governing: ADR-0054.
+	// Governing: ADR-0062.
 	PayloadFields []string `json:"payload_fields,omitempty"`
 }
 
@@ -591,7 +591,7 @@ type Trace struct {
 	Actor *ActorTrust `json:"actor,omitempty"`
 	// PayloadFields is the selector list the receiver actually applied to the stored todo payload,
 	// set by intake (like OnceKey). Absent means the todo stores the delivery body whole, which is
-	// also what happens when the action declares no projection. Governing: ADR-0054.
+	// also what happens when the action declares no projection. Governing: ADR-0062.
 	PayloadFields []string `json:"payload_fields,omitempty"`
 	// ProjectionCause says why a declared projection did NOT reach the stored payload (nothing
 	// matched, the body is not an object, the result is over the cap). The body is stored whole

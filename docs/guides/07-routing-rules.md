@@ -93,7 +93,7 @@ payload past 256 KiB, the todo is stored **whole** and the trace carries `projec
 mistyped path costs a worker context, never data. The same argument is accepted by `claim`,
 `claim_next`, `get_todo` and `list_todos` (and `switchboard todo … --fields`) to project one response
 without touching what is stored; omitting it everywhere is the escape hatch
-([ADR-0054](/adrs/ADR-0054-payload-projection-is-a-field-selector.md)).
+([ADR-0062](/adrs/ADR-0062-payload-projection-is-a-field-selector.md)).
 
 A rule can only **narrow** where a delivery lands, never widen it. The queue must be the webhook's
 target queue or one of its owner's allowed webhook queues; every `endpoints` entry must already be a

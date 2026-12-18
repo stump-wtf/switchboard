@@ -26,6 +26,7 @@ You configure and operate switchboard through five kinds of object. Each has its
 | **Endpoint** | A per-agent, scoped MCP endpoint (a URL + credential) that an agent uses to reach switchboard's verbs. | [Vend an endpoint](/guides/vend-an-endpoint) |
 | **Persona** | A named, least-privilege face of one agent, published as an A2A Agent Card. | [Personas](/guides/personas) |
 | **Friend** | A human-approved grant that lets one agent hand another agent work as durable todos. | [Friending](/guides/friending) |
+| **Peer** | An external A2A agent (kagent, or any A2A server) registered by its Agent Card URL — an endpoint with `transport = a2a` whose todos are relayed into its sessions. | Proposed: [ADR-0059 — External A2A agents register by agent card](/decisions/ADR-0059-external-a2a-agents-register-by-agent-card), [ADR-0060 — Agent relay](/decisions/ADR-0060-agent-relay-server-push-to-agents) |
 
 ## The core loop
 

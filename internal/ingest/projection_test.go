@@ -1,11 +1,11 @@
 package ingest
 
-// Intake-time payload projection (ADR-0054): a rule action's payload_fields decides what the todo
+// Intake-time payload projection (ADR-0062): a rule action's payload_fields decides what the todo
 // stores, while the event record keeps the delivery body whole. The two cases that matter are the
 // one that shrinks (the fields are there) and the one that must NOT shrink (they are not, so the
 // todo keeps the body it always carried and the trace says why).
 //
-// Governing: ADR-0054; SPEC-0020 REQ "Routing Trace".
+// Governing: ADR-0062; SPEC-0020 REQ "Routing Trace".
 
 import (
 	"encoding/json"

@@ -26,7 +26,66 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   `projection_cause` and the body is stored whole, so a bad projection costs context, never data — and
   omitting the argument is the escape hatch. The event keeps the full body either way: projection
   shrinks what a worker is handed, not what the operator can audit. See
-  [ADR-0054](docs/adrs/ADR-0054-payload-projection-is-a-field-selector.md). Closes #585.
+  [ADR-0062](docs/adrs/ADR-0062-payload-projection-is-a-field-selector.md). Closes #585.
+
+- **External A2A agents register by agent card, and todos relay into their sessions.** Two proposed
+  records close the gap between switchboard's MCP-vended endpoints and A2A-native runtimes like
+  kagent. ADR-0059 / SPEC-0039 define the peer: an owning human registers an external agent by its
+  Agent Card URL, which fetches and caches the card and creates an agent plus an endpoint carrying a
+  new `transport` marker (`mcp` | `a2a`). Peers ride every existing delivery path — webhook routes,
+  rule actions, exclusive delivery, notify hooks, leases — unchanged. ADR-0060 / SPEC-0040 define the
+  relay: a todo pinned to an `a2a` endpoint fires an A2A `message/send` POST to the peer's card URL
+  carrying the summary and the whole work item, registers a `PushNotificationConfig` callback on
+  switchboard's own token-gated route, and lets the peer's task-state frames transition the todo
+  through the existing state machine — `completed` to `done` with artifacts in the result, `failed`
+  through retry backoff, interrupt states preserved. The relay holds the claim on the peer's behalf,
+  so a pure A2A peer needs no credential for its frames to close the todo and a silent one is reclaimed
+  by lease expiry. Requeues re-fire the relay with the attempt
+  number, per-peer health auto-disables a dead peer at ten consecutive failures, and the queue stays
+  the ledger throughout. See [ADR-0059](docs/adrs/ADR-0059-external-a2a-agents-register-by-agent-card.md)
+  and [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md).
+- **Todo lineage has a schema to write into.** SPEC-0037's design landed without its tables, so nothing
+  downstream of it had anywhere to record a thread, a link or a tag. Migration 0037 adds them: a nullable
+  `subject_key` on `todos` (capped at 256 bytes, with the partial index that serves the thread scan),
+  `todo_links`, and `todo_tags`. A link states that a todo, optionally one attempt of it, either produced a
+  thread key or spawned another todo, and which of those it is cannot be left ambiguous: the target column is
+  fixed by the kind, so a row carrying both targets or neither is refused rather than guessed at later, and
+  an unknown provenance is refused the same way. A repeated statement from the same todo is idempotent
+  instead of drawing the edge twice, so an agent that retries a call does not redraw its own lineage. Tags
+  are limited to one grammar (`[a-z0-9._:/#-]`, at most 64 bytes) so a tag typed on the web is the same tag a
+  routing rule or a producer writes, and both tables cascade with their todo, so a pruned todo leaves no
+  dangling edge or label behind. Nothing is backfilled at migrate time: history is filled on demand.
+  A migration test proves each constraint rejects the malformed row it exists for, and that migrating twice
+  is a no-op. See [ADR-0044](docs/adrs/ADR-0044-todo-lineage-subject-threads-and-tags.md). Closes #534.
+
+- **An operator can supervise a queue from an MCP session.** Six verbs join the per-endpoint verb grant as a
+  family no consumer grant implies: `queue_stats` answers depth by state, the age of the oldest pending row,
+  whether the queue is paused and — in one word — whether it is stalled or merely quiet, with the leases
+  outstanding on it and when each expires; `pause_queue`, `resume_queue` and `drain_queue` drive the
+  ADR-0048 switch (a drain pauses first, then waits for the last lease to land and reports what is still
+  held); `requeue_todo` moves a failed or dead-lettered row back to pending with a fresh attempt budget,
+  because a dead letter whose budget is spent cannot be claimed again; and `release_lease` hands a row back
+  from under the lease its holder holds, for a run that was killed. None of them appears on a consumer
+  credential: they are in no default grant, implied by no other verb, and reachable only when a vend names
+  the verb or the new `queue-operator` preset — and calling one without the grant is a clean `forbidden`
+  with nothing touched. Reads are tenant-scoped by the endpoint's own human and narrowed by its queue
+  grant, a row belonging to another tenant is `not_found` rather than `forbidden`, and every state-changing
+  call writes one audit line naming who acted and why. See
+  [ADR-0056](docs/adrs/ADR-0056-operator-queue-supervision-over-mcp.md). Closes #582.
+
+- **A todo whose tracker issue is blocked is held, not handed out.** When an event mints a todo for a Gitea
+  issue that declares open blockers, the todo is created in the new `blocked` state: it is stored, counted
+  and listed like any other todo, but no claim path can return it and no doorbell announces it. It reaches
+  the queue by itself when the last blocker closes — from the blocker's own close event, and from a sweep
+  every five minutes that also catches an edited dependency link (Gitea fires no webhook for those) and
+  releases holds whose recorded blockers have all gone. `list_todos` gains `issue_ref` and `blockers` and
+  accepts `state: "blocked"`; the Todos view gains a **blocked** pill and names what each held row waits
+  on; `queue_stats` and `switchboard_queue_todos` count the population. Events for an already-held issue
+  fold into the one held todo instead of minting a duplicate that would all release at once. Everything
+  fails open: no read-only connection configured, GitHub (which has no dependency API), a timeout or a
+  malformed answer all mean an ordinary `pending` todo, because a tracker that cannot be asked must not
+  freeze the queue. Nothing dials inside the claim transaction. See
+  [ADR-0055](docs/adrs/ADR-0055-issue-dependency-holds.md). Closes #583.
 
 - **Per-webhook provider connection config, for the reconcile pass to read from.** A webhook can now carry
   where its provider lives (`provider_base_url` plus `provider_repo`) and a sealed read-only token, written
@@ -211,8 +270,36 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   what that lane needs. The ingestion webhook the command mints is unchanged, so a narrowed lane still
   receives deliveries and its queue still drains. The web wizard and quick vend are unchanged: a human
   ticking verbs there has already made the choice. Proposed as ADR-0047. (#589)
+- **The `pool-review` pack stops two classes of phantom todo.** Both identities subscribe their pools to the
+  same org events, so over the 09-20 → 09-22 window every delivery reached both pools and two kinds became
+  todos that should never have existed: 92 of 184 comment todos were the receiving identity's own comment
+  arriving back on its own pool, and an `issues` delivery with action `assigned` — the documented way an
+  interactive session claims work — minted a build todo, so a worker built an issue a second time while a
+  session still held it. Two rules join the pack: `own-echo` drops comment and review deliveries whose
+  `sender.login` is the pool's own identity, and `assignment-is-not-dispatch` drops `assigned` and
+  `unassigned` on `issues` and `pull_request` for every pool. A pool no longer receives work for what its own
+  identity just posted, and a claim is no longer a dispatch; the sibling's signal, review requests addressed to
+  the identity, and every other issue and PR event route exactly as before. Pools stop picking up an issue by
+  assignment alone: work is dispatched by a lane handoff, `/sdd:work`, or Joe, per decision D2 of the
+  one-owner epic. (#439)
 
 ### Fixed
+
+- **Installed apps can finish the OAuth consent flow.** An app that registers an RFC 8252 private-use
+  callback such as `wtf.stump.jackfield:/oauth-callback` was accepted at registration, but the consent
+  page's CSP had no origin to add for a hostless callback, so `form-action` stayed `'self'` and Safari
+  (the engine behind in-app sign-in on iOS and macOS) silently dropped the Approve redirect. The consent
+  page now grants the callback's scheme-source (`wtf.stump.jackfield:`) for reverse-domain schemes only,
+  so single-label schemes such as `javascript:` never reach the policy.
+
+- **A Cairn handoff is no longer pool work.** The pool rule pack gains `cairn-is-not-pool-work`, which
+  drops every delivery a pool webhook receives from a cairn webhook: a handoff is dispatched to the one
+  lane its tags name, and an identity pool is not a lane. Between 09-13 and 09-19, 24 of 59 handoffs were
+  worked in full by both pools, which meant one artifact, two workers, two pull requests. The rule keys
+  on the source Switchboard derived, never on anything the body says about itself, and it needs no params,
+  so it holds on both pools and with no identity set. Removing the pool endpoints' routes from the Cairn
+  webhook remains an operator step, because that path is routed by the Cairn webhook's own rules, where a
+  pool's pack is never consulted.
 
 - **Idle notification streams stay open behind a proxy.** The MCP standalone GET stream wrote no
   bytes at all while its queues were quiet, and a proxy with an idle timeout reads silence as a dead
@@ -270,6 +357,16 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   redirects send the browser back to it. The path is re-validated at every hop and
   accepts only rooted same-origin paths, so it can never become an open redirect.
   (#199)
+
+- **The Board's Release and Fail reach a lease the human's agent holds.** Every Board action
+  matched only a lease the human had taken from the Board, so a todo an agent claimed answered
+  Release, Fail, Complete and Extend with a conflict, and a stuck attempt — including a fenced
+  one whose supervisor died holding the token — waited out its lease for the reaper. Release and
+  Fail now act on the todo's current lease, so the owning human recovers a stuck attempt without
+  waiting: Release returns it to the queue, Fail re-queues it with backoff (or dead-letters it,
+  on its last attempt), and each closes the attempt with the action's outcome, as SPEC-0034
+  REQ-6 promises. Complete and Extend stay on operator-taken leases per proposed ADR-0054.
+  (#513)
 
 ## [0.5.0] - 2026-09-28
 

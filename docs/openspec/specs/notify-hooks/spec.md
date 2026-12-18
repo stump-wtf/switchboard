@@ -3,7 +3,7 @@ status: approved
 date: 2026-09-22
 implements: [ADR-0029]
 requires: [SPEC-0003, SPEC-0006, SPEC-0007, SPEC-0011]
-related: [SPEC-0019, SPEC-0022, SPEC-0023, SPEC-0025, SPEC-0026, SPEC-0030, SPEC-0033]
+related: [SPEC-0019, SPEC-0022, SPEC-0023, SPEC-0025, SPEC-0026, SPEC-0030, SPEC-0033, SPEC-0039, SPEC-0040]
 ---
 
 # SPEC-0024: Outbound Todo Notify Hooks
@@ -21,6 +21,13 @@ sweeps, CI jobs, and supervisors that start a worker on demand. See
 The queue stays the ledger. A hook that is never configured, fails, times out, or is disabled loses
 nothing: the todo is `pending` and `claim_next` returns it. The consumer gets the work by
 **claiming** it, never from the notification body.
+
+> **Related 2026-12-16: [SPEC-0040](../agent-relay/spec.md).** The A2A relay reuses this spec's
+> delivery pattern wholesale — bounded in-process queue, 5-second attempt timeout, three attempts on
+> ~1s/~5s jittered backoff, per-target health with auto-disable, and presence handling with an
+> `ignore_presence` opt-out — for todos pinned to `a2a`-transport peer endpoints
+> ([SPEC-0039](../a2a-peers/spec.md)). Hooks remain the MCP-side wake path; a peer endpoint may have
+> both.
 
 This spec turns ADR-0029's decisions into requirements. It also settles the ADR's two open
 questions:

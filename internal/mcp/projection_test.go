@@ -1,6 +1,6 @@
 package mcp
 
-// Payload projection on the read and claim verbs (ADR-0054): a caller that declares the paths it
+// Payload projection on the read and claim verbs (ADR-0062): a caller that declares the paths it
 // reads pays for those bytes and nothing else. The stored payload is never rewritten by a read, an
 // unusable list is refused before the claim is taken, and a list that matches nothing returns the
 // payload whole rather than an empty object that would read as an empty todo.
