@@ -139,7 +139,7 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   same ceiling, trust and ownership checks as the MCP verbs, so managing your own webhooks no longer needs
   the endpoint's MCP credential. And `--secret-file` / `--env-file` on those commands and on `vend` write
   the revealed credential to a file created 0600 and print the path: no secret on stdout, including in the
-  `.mcp.json` stanza and the `--json` body, which are scrubbed of it. (#584, ADR-0059 proposed)
+  `.mcp.json` stanza and the `--json` body, which are scrubbed of it. (#584, ADR-0061 proposed)
 
 - **The inbound webhook throttle is an operator setting.** The per-client-IP bucket on the ingest surface
   was hardcoded to 10 requests/second with a burst of 20, and the "throttling never drops work" promise

@@ -575,7 +575,7 @@ paths:
       operationId: createEndpointWebhook
       summary: Create an ingestion webhook on an endpoint you own
       description: |
-        `create_webhook` over the human API (SPEC-0035 REQ "Webhook Management", ADR-0059), running the same
+        `create_webhook` over the human API (SPEC-0035 REQ "Webhook Management", ADR-0061), running the same
         lifecycle code the MCP tool runs with the calling human as the principal. The ceilings are therefore
         identical: the source type must be one the endpoint was vended with, the target queue one of its
         allowed queues, and the endpoint's webhook count must stay within its `webhook_max`. A refused write
@@ -755,7 +755,7 @@ paths:
       operationId: rotateWebhook
       summary: Replace a webhook's ingest URL and signing secret
       description: |
-        `rotate_webhook` over the human API (SPEC-0035 REQ "Webhook Management", ADR-0059): the route that turns
+        `rotate_webhook` over the human API (SPEC-0035 REQ "Webhook Management", ADR-0061): the route that turns
         "a signing secret leaked" back into a working webhook without the owning endpoint's credential. It is
         reachable for a webhook on a revoked endpoint too, because rotating a leaked secret is never the wrong
         answer. The new secret is revealed once, in this response. For a source type whose secret the provider
@@ -806,7 +806,7 @@ paths:
       operationId: deleteWebhook
       summary: Delete a webhook you own, its routes with it
       description: |
-        `delete_webhook` over the human API (SPEC-0035 REQ "Webhook Management", ADR-0059). Deliveries stop at
+        `delete_webhook` over the human API (SPEC-0035 REQ "Webhook Management", ADR-0061). Deliveries stop at
         once and the routing rules and routes aimed at the webhook go with it. The CLI asks before it gets here
         unless `--force` is given, because unlike a rotate this is not reversible from the terminal.
       parameters:
@@ -1348,7 +1348,7 @@ components:
             source type Switchboard can verify a delivery for. An empty list means no self-managed
             webhooks of any kind. Scope is immutable after vend (SPEC-0007), and a value the web
             wizard would refuse fails the vend with 400 `invalid_argument` and mints nothing.
-            Governing: SPEC-0006 REQ "Webhook Self-Management Within a Vended Ceiling", ADR-0059.
+            Governing: SPEC-0006 REQ "Webhook Self-Management Within a Vended Ceiling", ADR-0061.
           example: ['gitea', 'generic']
         allowed_queues:
           type: array
