@@ -305,6 +305,37 @@ func TestConsentScreenAllowsFormActionToTheCallbackOrigin(t *testing.T) {
 	}
 }
 
+// The installed-app variant of the regression above. Jackfield registers an RFC 8252 section 7.1
+// private-use callback with no host, so there is no origin to add; the consent page must grant
+// the scheme instead or Safari (ASWebAuthenticationSession) drops the redirect back to the app.
+func TestConsentScreenAllowsFormActionToAPrivateUseCallback(t *testing.T) {
+	r, st, ctx := newDBRouter(t)
+	_, session := mintSession(t, st, ctx, "test|csp-app", "Joe Stump", "joe@example.com")
+
+	const appCallback = "wtf.stump.jackfield:/oauth-callback"
+	if _, err := st.CreateOAuthClient(ctx, "cid-app", "Jackfield", []string{appCallback}); err != nil {
+		t.Fatalf("create oauth client: %v", err)
+	}
+
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {"cid-app"},
+		"redirect_uri":          {appCallback},
+		"state":                 {"st-csp-app"},
+		"code_challenge":        {consentChallenge},
+		"code_challenge_method": {"S256"},
+		"resource":              {"https://sb.example.com/api"},
+	}
+	page := newWizClient(t, r, session).get("/oauth/authorize?" + q.Encode())
+	if page.Code != http.StatusOK {
+		t.Fatalf("consent GET: got %d (body %.300s)", page.Code, page.Body.String())
+	}
+	csp := page.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "form-action 'self' wtf.stump.jackfield:;") {
+		t.Errorf("consent CSP = %q\nwant form-action widened to the app's scheme-source", csp)
+	}
+}
+
 // Every other page keeps the locked-down policy: only the consent screen has a reason to submit
 // across origins, so only it gets the widening.
 func TestNonConsentPagesKeepFormActionSelfOnly(t *testing.T) {

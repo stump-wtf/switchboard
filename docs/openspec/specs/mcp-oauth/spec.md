@@ -80,6 +80,14 @@ issued from that code.
 - **THEN** the operator is taken through login (SPEC-0008) first; the flow resumes only for an
   authenticated accountable principal
 
+#### Scenario: Approval reaches an installed app's callback
+
+- **WHEN** the consent screen renders for a client registered with a hostless RFC 8252 §7.1
+  private-use callback such as `wtf.stump.jackfield:/oauth-callback`
+- **THEN** the page's CSP `form-action` includes that scheme-source (`wtf.stump.jackfield:`), so
+  Safari follows the Approve redirect back to the app; single-label schemes (`myapp:`,
+  `javascript:`) are never added
+
 ### Requirement: Token Issuance And Refresh
 
 `POST /oauth/token` SHALL exchange a valid code + PKCE verifier for an opaque access token and
