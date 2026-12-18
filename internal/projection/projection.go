@@ -177,6 +177,17 @@ func ApplyValue(v any, fields []string) (any, bool, string) {
 // resolve walks one path and returns the value shaped like the original but carrying only what the
 // path reaches; ok is false when the path meets a value of the wrong kind or a missing key, which
 // leaves the field out of the projection entirely.
+//
+// A [] walk is positional: the projected array has exactly one slot per source element, so two
+// selectors over the same array ("commits[].id", "commits[].message") line up element for element
+// and merge into one array. An element the rest of the path does not reach keeps its slot as an
+// empty object, or as null when the element is not an object at all. An empty array projects as [],
+// so "no labels" never reads like "no labels field". An array whose elements all miss the path is
+// left out, like any other missing field.
+//
+// @joestump 12/17/2026 - Was: a [] walk kept only the elements that resolved, and merge replaced an
+// earlier selector's array with a later one's, so ["commits[].id", "commits[].message"] lost every
+// id. Positional slots plus merge's element-wise case fix both (#622 review).
 func resolve(v any, segs []segment) (any, bool) {
 	if len(segs) == 0 {
 		return v, true
@@ -187,13 +198,18 @@ func resolve(v any, segs []segment) (any, bool) {
 		if !ok {
 			return nil, false
 		}
-		var kept []any
-		for _, el := range arr {
+		kept := make([]any, len(arr))
+		matched := false
+		for i, el := range arr {
 			if sub, ok := resolve(el, rest); ok {
-				kept = append(kept, sub)
+				kept[i], matched = sub, true
+				continue
+			}
+			if _, isObj := el.(map[string]any); isObj {
+				kept[i] = map[string]any{}
 			}
 		}
-		if kept == nil {
+		if !matched && len(arr) > 0 {
 			return nil, false
 		}
 		return kept, true
@@ -217,12 +233,33 @@ func resolve(v any, segs []segment) (any, bool) {
 // share the objects along it, and a later field replaces an earlier one that wrote the same leaf.
 func merge(dst map[string]any, src map[string]any) {
 	for k, v := range src {
-		if inner, ok := dst[k].(map[string]any); ok {
-			if next, ok := v.(map[string]any); ok {
-				merge(inner, next)
-				continue
-			}
-		}
-		dst[k] = v
+		dst[k] = mergeValue(dst[k], v)
 	}
+}
+
+// mergeValue folds src into dst at one position. Objects merge key by key; two arrays walked from the
+// same source array have one slot per element (resolve), so they merge element by element; a null
+// slot (an element one selector could not enter) yields to whatever the other selector found there.
+// Anything else is the later selector writing the same leaf, which it replaces.
+func mergeValue(dst, src any) any {
+	switch d := dst.(type) {
+	case map[string]any:
+		if sm, ok := src.(map[string]any); ok {
+			merge(d, sm)
+			return d
+		}
+	case []any:
+		if sa, ok := src.([]any); ok && len(sa) == len(d) {
+			for i := range d {
+				d[i] = mergeValue(d[i], sa[i])
+			}
+			return d
+		}
+	case nil:
+		return src
+	}
+	if src == nil {
+		return dst
+	}
+	return src
 }

@@ -146,3 +146,53 @@ func TestValidateRefusesUnusableLists(t *testing.T) {
 		}
 	}
 }
+
+// Two selectors over the same array line up element for element. Before the #622 review fix the
+// second selector's array replaced the first's, so this lost every id even though every commit
+// carries both fields.
+func TestApplyWalksOverTheSameArrayMergePerElement(t *testing.T) {
+	body := `{"commits":[{"id":"a","message":"m","url":"u1"},{"id":"b","message":"n","url":"u2"}]}`
+	want := `{"commits":[{"id":"a","message":"m"},{"id":"b","message":"n"}]}`
+	if got := project(t, body, "commits[].id", "commits[].message"); got != want {
+		t.Fatalf("projection = %s, want %s", got, want)
+	}
+	// Order does not matter, and a whole-array selector merges with a walked one.
+	if got := project(t, body, "commits[].message", "commits[].id"); got != want {
+		t.Fatalf("reversed projection = %s, want %s", got, want)
+	}
+	if got := project(t, body, "commits[].id", "commits[]"); !strings.Contains(got, `"url":"u2"`) {
+		t.Fatalf("whole-array projection = %s, want the elements whole", got)
+	}
+}
+
+// An element the path does not reach keeps its slot, so the projected array indexes like the source.
+func TestApplyKeepsASlotForAnElementThePathMisses(t *testing.T) {
+	body := `{"commits":[{"id":"a","message":"m"},{"id":"b"},7]}`
+	want := `{"commits":[{"id":"a","message":"m"},{"id":"b"},null]}`
+	if got := project(t, body, "commits[].id", "commits[].message"); got != want {
+		t.Fatalf("projection = %s, want %s", got, want)
+	}
+	if got := project(t, `{"a":[{"x":1},{"y":2}]}`, "a[].x"); got != `{"a":[{"x":1},{}]}` {
+		t.Fatalf("single walk = %s, want the missed element as {}", got)
+	}
+}
+
+// An empty array is data ("no labels"), not a missing field.
+func TestApplyKeepsAnEmptyArray(t *testing.T) {
+	body := `{"issue":{"labels":[],"number":7}}`
+	if got := project(t, body, "issue.number", "issue.labels[].name"); got != `{"issue":{"labels":[],"number":7}}` {
+		t.Fatalf("projection = %s, want the empty labels array kept", got)
+	}
+	if got := project(t, body, "issue.labels[].name"); got != `{"issue":{"labels":[]}}` {
+		t.Fatalf("lone selector = %s, want the empty array as the projection", got)
+	}
+}
+
+// Walks nest: each level keeps its slots.
+func TestApplyNestedWalksStayAligned(t *testing.T) {
+	body := `{"a":[{"b":[{"c":1,"d":2},{"d":3}]},{"b":[]},{"z":0}]}`
+	want := `{"a":[{"b":[{"c":1,"d":2},{"d":3}]},{"b":[]},{}]}`
+	if got := project(t, body, "a[].b[].c", "a[].b[].d"); got != want {
+		t.Fatalf("projection = %s, want %s", got, want)
+	}
+}

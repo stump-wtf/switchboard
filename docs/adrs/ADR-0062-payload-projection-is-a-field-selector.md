@@ -57,6 +57,13 @@ Two edges of that grammar, so a rule author meets them in the guide rather than 
 into an element that is itself an array — `a[].b` over `[[{"b": 1}]]` matches nothing rather than
 reaching inside it.
 
+A `[]` walk is **positional**: the projected array has one slot per source element, so selectors
+over the same array line up and merge element by element. `["commits[].id", "commits[].message"]`
+yields one array of `{id, message}` objects. An element the rest of the path misses keeps its slot as
+`{}`, or as `null` when the element is not an object. An empty array projects as `[]`, so "this issue
+has no labels" never looks like "the projection found no labels field". An array whose elements all
+miss the path is left out, like any other missing field.
+
 It appears in exactly three positions, with the same meaning in each:
 
 * a routing rule's `action.payload_fields` — what intake **stores** on the todo;

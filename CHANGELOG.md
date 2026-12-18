@@ -21,8 +21,10 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   fields instead of the whole delivery body, which for a Gitea `push` or a GitHub `pull_request` is
   tens of kilobytes of repository metadata a worker never reads. The same `payload_fields` argument
   works on `claim`, `claim_next`, `get_todo` and `list_todos` to project on the way out, and
-  `switchboard todo claim|next|get|list --fields a.b,c[]` passes it through. A selector that matches
-  nothing, resolves outside an object, or would grow past 256 KiB is reported on the trace as
+  `switchboard todo claim|next|get|list --fields a.b,c[]` passes it through. A `[]` walk keeps one
+  slot per element, so `commits[].id` and `commits[].message` come back as one array of
+  `{id, message}` objects, and an empty array stays `[]`. A selector that matches nothing, resolves
+  outside an object, or would grow past 256 KiB is reported on the trace as
   `projection_cause` and the body is stored whole, so a bad projection costs context, never data — and
   omitting the argument is the escape hatch. The event keeps the full body either way: projection
   shrinks what a worker is handed, not what the operator can audit. See
