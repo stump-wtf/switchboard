@@ -8,6 +8,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -391,6 +392,26 @@ func TestTriggerSettlesEveryClaimAtShutdown(t *testing.T) {
 	// The in-flight attempt finished as delivered (its claim is kept); the two queued are abandoned.
 	if s := h.snapshot(); len(s.releases) != 2 || s.releases[0] != endpointA+"/"+todoA+"/"+RelayClaimant+":relay not delivered: shutdown" {
 		t.Fatalf("releases = %v", s.releases)
+	}
+}
+
+// A relay the shutdown cuts off after an attempt was already sent — here waiting out its backoff —
+// has no outcome, and its claim goes back with the others rather than sitting until the lease
+// lapses. It is given back as abandoned (caught between attempts) or as a failed relay, depending on
+// when the cancel lands; either way nothing is held.
+func TestTriggerReleasesClaimOfARelayCutOffAtShutdown(t *testing.T) {
+	h := newTriggerHarness(t, func(context.Context, Relay, int) (int, error) { return 0, ErrRetryable },
+		func(w *Worker, _ *Trigger) {
+			w.opts.Workers = 1
+			w.opts.Backoff = []time.Duration{time.Hour, time.Hour}
+		})
+	h.addPeer(endpointA)
+	h.t.OnTodoReady(store.Todo{ID: todoA, EndpointID: endpointA, Queue: "inbox"}, store.ReadyCreated)
+	h.waitSent(t)
+	h.t.Stop()
+	s := h.snapshot()
+	if len(s.releases) != 1 || !strings.HasPrefix(s.releases[0], endpointA+"/"+todoA+"/"+RelayClaimant+":relay not delivered: ") {
+		t.Fatalf("releases = %v, want the cut-off relay's claim given back", s.releases)
 	}
 }
 

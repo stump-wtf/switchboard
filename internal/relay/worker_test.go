@@ -511,3 +511,50 @@ func TestWorkerStopAbandonsQueuedRelays(t *testing.T) {
 		t.Fatalf("the attempt that finished at shutdown = %+v, want todo-1 delivered", d)
 	}
 }
+
+// A relay the shutdown catches after an attempt was already sent is not left without a report:
+// OnAbandon or OnDelivery (a failure) is how a caller that holds something on its behalf (the
+// relay-held claim, SPEC-0040 REQ-1) gives it back, so an unreported path held the claim until the
+// lease lapsed. Which of the two it is depends on when the cancel lands: caught between attempts or
+// mid-attempt it is abandoned; landing just before the next attempt's start check it is a failure.
+func TestWorkerStopReportsARelayCutOffAfterAnAttempt(t *testing.T) {
+	for _, name := range []string{"backoff interrupted", "attempt cut short"} {
+		t.Run(name, func(t *testing.T) {
+			cutShort := name == "attempt cut short"
+			h := newHarness(t, 4, func(ctx context.Context, _ Relay, _ int) (int, error) {
+				if cutShort {
+					<-ctx.Done()
+					return 0, ctx.Err()
+				}
+				return 0, ErrRetryable
+			})
+			h.w.opts.Backoff = []time.Duration{time.Hour, time.Hour}
+			h.w.opts.Workers = 1
+			var abandoned atomic.Int32
+			h.w.opts.OnAbandon = func(Relay) { abandoned.Add(1) }
+			h.w.Enqueue(Relay{PeerID: "peer-1", TodoID: "todo-1"})
+			go func() { h.w.Run(context.Background()) }()
+			deadline := time.After(5 * time.Second)
+			for h.sender.attemptCount() == 0 {
+				select {
+				case <-deadline:
+					t.Fatal("no attempt was sent")
+				default:
+					time.Sleep(time.Millisecond)
+				}
+			}
+			h.w.Stop()
+			var d Delivery
+			select {
+			case d = <-h.done:
+			default:
+			}
+			switch {
+			case cutShort && abandoned.Load() != 1:
+				t.Fatalf("OnAbandon called %d times, want 1: the cut-off attempt has no outcome", abandoned.Load())
+			case !cutShort && abandoned.Load() == 0 && (d.Delivered || d.TodoID != "todo-1"):
+				t.Fatalf("the cut-off relay was neither abandoned nor reported failed: abandoned=%d delivery=%+v", abandoned.Load(), d)
+			}
+		})
+	}
+}

@@ -297,7 +297,10 @@ func (w *Worker) Deliver(ctx context.Context, r Relay) Delivery {
 }
 
 // deliver runs one relay's attempts. A shutdown mid-relay abandons it: no attempt is sent after ctx
-// is done, and an abandoned relay has no outcome to count (nothing is persisted, REQ-4).
+// is done, and an abandoned relay has no outcome to count (nothing is persisted, REQ-4). Every
+// abandoned relay — never attempted, caught between attempts, or cut off mid-attempt — is reported
+// through OnAbandon: that report is the only way a caller holding something on its behalf (the
+// relay-held claim, REQ-1) learns it has no outcome.
 func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 	if r.MessageID == "" {
 		r.MessageID = newMessageID()
@@ -305,14 +308,16 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 	out := Delivery{PeerID: r.PeerID, EndpointID: r.EndpointID, TodoID: r.TodoID, MessageID: r.MessageID}
 	for attempt := 1; attempt <= w.opts.MaxAttempts && ctx.Err() == nil; attempt++ {
 		if attempt > 1 && !sleepCtx(ctx, jitter(w.opts.Backoff[min(attempt-2, len(w.opts.Backoff)-1)])) {
-			return out // shutting down: abandon
+			w.abandon(r) // an attempt was sent, but the shutdown ended the relay with no outcome
+			return out
 		}
 		start := time.Now()
 		attemptCtx, cancel := context.WithTimeout(ctx, w.opts.AttemptTimeout)
 		status, err := send(attemptCtx, w.opts.Sender, r, attempt)
 		cancel()
 		if err != nil && ctx.Err() != nil {
-			return out // shutdown cut the attempt short: not a peer failure, nothing to count
+			w.abandon(r) // cut off with no answer from the peer: reported, so what the relay held goes back
+			return out   // shutdown cut the attempt short: not a peer failure, nothing to count
 		}
 		// An attempt the sender finished is counted for what it was, even at shutdown: the peer
 		// has the relay, and a caller holding its claim must hear that it was delivered.
