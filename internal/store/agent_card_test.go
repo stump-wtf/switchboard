@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -152,6 +153,55 @@ func TestReplaceAgentCardCacheIsWholesaleAndPreservesRuntimeMeta(t *testing.T) {
 	}
 	if !keep {
 		t.Fatal("replacing the card cache clobbered another runtime_meta payload")
+	}
+}
+
+// Concurrent subtree updates must serialize on the agent row without either writer discarding
+// the other's key. Repeated starts exercise both update orders rather than relying on one race.
+// Governing: SPEC-0039 REQ "Concurrency Safety", REQ "Card Cache and Refresh".
+func TestReplaceAgentCardCachePreservesConcurrentSiblingWrite(t *testing.T) {
+	s, ctx := testStore(t)
+	h := mustHuman(t, s, ctx, "pocket|card-concurrent", "Concurrent Card Owner")
+	ag := mustAgent(t, s, ctx, h.ID, "concurrent-card-agent")
+	cache := AgentCardCache{Card: json.RawMessage(cardCacheFixture),
+		SourceURL: "https://kagent.example/.well-known/agent-card.json", FetchedAt: cardCacheTime}
+
+	for range 16 {
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- s.ReplaceAgentCardCache(ctx, ag.ID, h.ID, cache)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := s.pool.Exec(ctx, `UPDATE agents
+				SET runtime_meta = jsonb_set(COALESCE(runtime_meta, '{}'::jsonb), '{other}', '{"keep":true}'::jsonb, true)
+				WHERE id = $1 AND owner_human_id = $2`, ag.ID, h.ID)
+			errs <- err
+		}()
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent runtime_meta write: %v", err)
+			}
+		}
+	}
+
+	var keep bool
+	if err := s.pool.QueryRow(ctx,
+		`SELECT (runtime_meta->'other'->>'keep')::boolean FROM agents WHERE id = $1`, ag.ID).Scan(&keep); err != nil || !keep {
+		t.Fatalf("concurrent sibling key lost: keep=%v err=%v", keep, err)
+	}
+	got, err := s.GetAgentCardCache(ctx, ag.ID, h.ID)
+	if err != nil || got.SourceURL != cache.SourceURL || !got.FetchedAt.Equal(cache.FetchedAt) {
+		t.Fatalf("concurrent card cache lost: %+v err=%v", got, err)
 	}
 }
 
