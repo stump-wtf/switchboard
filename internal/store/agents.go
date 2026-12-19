@@ -337,8 +337,15 @@ func (s *Store) RecordA2APeerCardRefreshFailure(ctx context.Context, endpointID 
 		return fmt.Errorf("store: record a2a peer card refresh failure: %w", err)
 	}
 	if ct.RowsAffected() == 0 {
-		// No such peer, or a newer refresh's outcome is already recorded: nothing to write.
-		return ErrNotFound
+		// Nothing written: either there is no such peer, or a newer refresh's outcome is already
+		// recorded and this older one must not overwrite it. Only the first is an error.
+		exists, err := s.peerRowExists(ctx, `EXISTS (SELECT 1 FROM endpoints e WHERE e.id = $1 AND e.agent_id = ag.id AND e.transport = 'a2a')`, endpointID)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
 	}
 	return nil
 }

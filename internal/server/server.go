@@ -503,7 +503,9 @@ func newRouter(d routerDeps) chi.Router {
 		api.peerRefresh = newPeerRefresher(d.st, api.peerGuard, api.peerFetcher(), d.cfg, d.log)
 	}
 	// The SPEC-0039 peer verbs (mcp/a2a_peers.go) ride the API's own register/list/refresh paths.
-	d.mcp.SetPeerManager(api.peerManagerFor())
+	if d.mcp != nil {
+		d.mcp.SetPeerManager(api.peerManagerFor())
+	}
 	// The board's refresh form and its TTL check ride the API's one refresh path.
 	d.webh.SetPeerRefresher(api.peerRefresh)
 	// The board's register form rides the API's one registration path (web.PeerRegistrar), so
@@ -736,6 +738,9 @@ func newRouter(d routerDeps) chi.Router {
 		prr.Use(humanRL.postMiddleware)
 		prr.Use(d.authr.RequireCSRF)
 		prr.Post("/peers", d.webh.RegisterPeer)
+		// The peer page's refresh form re-fetches the card through the API's one refresh path (SPEC-0039
+		// REQ "Card Cache and Refresh"): same session + CSRF group, body cap and limiter.
+		prr.Post("/peers/{id}/refresh", d.webh.RefreshPeer)
 	})
 
 	// Quarantine actions (SPEC-0026 REQ-9, REQ-7): release, discard, and trust-this-actor-and-release.
