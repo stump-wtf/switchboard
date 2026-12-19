@@ -558,3 +558,46 @@ func TestWorkerStopReportsARelayCutOffAfterAnAttempt(t *testing.T) {
 		})
 	}
 }
+
+// The shutdown drain has a total bound (#648, from the #654 review). Each abandoned relay is handed
+// back through a store write bounded at 5 s, so a full queue draining while the store is down would
+// hold shutdown one relay at a time past its grace period. Past the bound the rest are left for the
+// lease reaper and counted in one log line.
+func TestWorkerStopBoundsTheDrain(t *testing.T) {
+	var abandoned atomic.Int64
+	h := newHarness(t, 8, nil)
+	h.w.opts.Workers = 1
+	h.w.opts.DrainTimeout = 300 * time.Millisecond
+	h.w.opts.OnAbandon = func(Relay) {
+		abandoned.Add(1)
+		time.Sleep(250 * time.Millisecond) // one slow store write
+	}
+	for i := 0; i < 6; i++ {
+		h.w.Enqueue(Relay{PeerID: "peer-1", TodoID: "todo-1", MessageID: "m"})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	go func() { defer close(ended); h.w.Run(ctx) }()
+	cancel()
+	start := time.Now()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drain was not bounded")
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("the drain ran %s, want about the 300ms bound", elapsed)
+	}
+	if n := abandoned.Load(); n == 0 || n >= 6 {
+		t.Fatalf("handed back %d of 6, want some but not all once the bound passed", n)
+	}
+	var bounded map[string]any
+	for _, l := range h.lines(t) {
+		if l["msg"] == "agent relay drain bounded" {
+			bounded = l
+		}
+	}
+	if bounded == nil || bounded["undrained"].(float64) != float64(6-int(abandoned.Load())) {
+		t.Fatalf("drain line = %v", bounded)
+	}
+}

@@ -101,3 +101,92 @@ func TestRelayPeer(t *testing.T) {
 		t.Fatalf("a revoked peer resolved: %v", err)
 	}
 }
+
+// A later SetTodoReadyHook cannot silently drop what is already subscribed (#648, from the #654
+// review): the first setter stands, a second changes nothing, nil still clears, and Add still
+// subscribes beside.
+func TestSetTodoReadyHookRefusesASecondSetter(t *testing.T) {
+	s, _ := testStore(t)
+	first, second, added := &readyRecorder{}, &readyRecorder{}, &readyRecorder{}
+	s.SetTodoReadyHook(first.hook)
+	s.SetTodoReadyHook(second.hook)
+	s.fireReady(Todo{ID: "t-1"}, ReadyCreated)
+	if got := first.take(); len(got) != 1 {
+		t.Fatalf("the first subscriber heard %v, want the transition", got)
+	}
+	if second.take() != nil {
+		t.Fatal("a second setter replaced the first subscriber")
+	}
+	s.AddTodoReadyHook(added.hook)
+	s.fireReady(Todo{ID: "t-2"}, ReadyCreated)
+	if got := added.take(); len(got) != 1 || got[0] != "t-2:created:0" {
+		t.Fatalf("added subscriber heard %v", got)
+	}
+	if got := first.take(); len(got) != 1 {
+		t.Fatalf("the first subscriber stopped hearing: %v", got)
+	}
+	s.SetTodoReadyHook(nil)
+	s.fireReady(Todo{ID: "t-3"}, ReadyCreated)
+	if len(first.take()) != 0 || len(added.take()) != 0 {
+		t.Fatal("a cleared hook still fired")
+	}
+	s.SetTodoReadyHook(second.hook)
+	s.fireReady(Todo{ID: "t-4"}, ReadyCreated)
+	if got := second.take(); len(got) != 1 {
+		t.Fatalf("after a clear the setter works again: %v", got)
+	}
+}
+
+// The relay's system reads (SPEC-0040 REQ-2, REQ-3): the peer's descriptor opens without an owner,
+// the callback token is stored only as a hash, and that hash resolves back to the todo.
+func TestRelayCallbackState(t *testing.T) {
+	s, ctx, _ := testStoreWithCipher(t)
+	h := mustHuman(t, s, ctx, "pocket|relay-cb", "Relay CB")
+	res, err := s.RegisterA2APeer(ctx, registerParams(h.ID, "relay-cb"))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	mcp := seedEndpoint(t, s, ctx, "relay-cb-mcp", "inbox")
+
+	auth, err := s.RelayPeerAuth(ctx, res.Endpoint.ID)
+	if err != nil || auth.Scheme != PeerAuthSchemeBearer || auth.Secret == "" {
+		t.Fatalf("relay peer auth = %+v, %v", auth, err)
+	}
+	if _, err := s.RelayPeerAuth(ctx, mcp); err != ErrNotFound {
+		t.Fatalf("an mcp endpoint opened a descriptor: %v", err)
+	}
+	if _, err := s.RelayPeerAuth(ctx, "not-a-uuid"); err != ErrNotFound {
+		t.Fatalf("a malformed endpoint id: %v", err)
+	}
+
+	td := createEventTodoIn(t, s, ctx, res.Endpoint.ID, res.Endpoint.ScopeQueues[0], "relay-cb-1", true, "signed")
+	if found, err := s.RelayTodoByToken(ctx, "unknown-hash"); err != ErrNotFound || found.ID != "" {
+		t.Fatalf("unknown token = %+v, %v", found, err)
+	}
+	if err := s.SetRelayCallback(ctx, res.Endpoint.ID, td.ID, "hash-of-token", ""); err != nil {
+		t.Fatalf("set token: %v", err)
+	}
+	if err := s.SetRelayCallback(ctx, res.Endpoint.ID, td.ID, "", "task-9"); err != nil {
+		t.Fatalf("set task: %v", err)
+	}
+	found, err := s.RelayTodoByToken(ctx, "hash-of-token")
+	if err != nil || found.ID != td.ID || found.EndpointID != res.Endpoint.ID {
+		t.Fatalf("by token = %+v, %v", found.ID, err)
+	}
+	var storedTask, storedHash string
+	if err := s.pool.QueryRow(ctx, `SELECT a2a_task_id, relay_token_hash FROM todos WHERE id = $1`, td.ID).Scan(&storedTask, &storedHash); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if storedTask != "task-9" || storedHash != "hash-of-token" {
+		t.Fatalf("stored task %q hash %q", storedTask, storedHash)
+	}
+	// A token belongs to one relay: a second todo cannot claim the same hash.
+	other := createEventTodoIn(t, s, ctx, res.Endpoint.ID, res.Endpoint.ScopeQueues[0], "relay-cb-2", true, "signed")
+	if err := s.SetRelayCallback(ctx, res.Endpoint.ID, other.ID, "hash-of-token", ""); err == nil {
+		t.Fatal("two todos hold one callback token")
+	}
+	// An unknown todo is not an error and changes nothing.
+	if err := s.SetRelayCallback(ctx, res.Endpoint.ID, "11111111-1111-4111-8111-111111111111", "h2", "t2"); err != nil {
+		t.Fatalf("unknown todo: %v", err)
+	}
+}

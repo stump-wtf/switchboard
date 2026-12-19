@@ -68,6 +68,11 @@ type Todo struct {
 	// "" for every todo that did not come from a forge issue delivery. It is what an issue-dependency
 	// hold is keyed by (migration 0036, todo_blockers.go).
 	IssueRef string
+	// A2ATaskID is the id of the peer's A2A Task for this todo, read from the 2xx its message/send
+	// answered ("" when never relayed or the peer answered none). The callback token is not here:
+	// only its hash is stored, and it resolves through RelayTodoByToken. Governing: SPEC-0040
+	// REQ-2, REQ-3.
+	A2ATaskID string
 	// FinalAttempt is the attempt a dead-letter transition closed, set only on the Todo that
 	// transition returns and hands to the transition hook; nil everywhere else.
 	// Governing: SPEC-0034 REQ-15 "Dead-Letter Context for Notifications".
@@ -85,7 +90,7 @@ const todoCols = `id, endpoint_id::text, queue, COALESCE(source,''), COALESCE(ki
 	lease_expires_at, attempt, max_attempts, result, created_at, claimed_at, completed_at,
 	next_retry_at, routing_trace, work_order,
 	COALESCE(quarantine_reason,''), quarantine_detail, COALESCE(released_by,''), released_at,
-	COALESCE(issue_ref,'')`
+	COALESCE(issue_ref,''), COALESCE(a2a_task_id,'')`
 
 // scanTodo scans a todoCols row. extra receives any columns a query returns after todoCols (the
 // claim paths' lease-takeover flag).
@@ -95,7 +100,7 @@ func scanTodo(row pgx.Row, extra ...any) (Todo, error) {
 	err := row.Scan(append([]any{&t.ID, &endpointID, &t.Queue, &t.Source, &t.Kind, &t.Title, &t.Payload, &t.EventID,
 		&t.IdempotencyKey, &t.Assignee, &t.State, &t.Owner, &t.LeaseExpiresAt, &t.Attempt,
 		&t.MaxAttempts, &t.Result, &t.CreatedAt, &t.ClaimedAt, &t.CompletedAt, &t.NextRetryAt, &t.RoutingTrace,
-		&t.WorkOrder, &t.QuarantineReason, &t.QuarantineDetail, &t.ReleasedBy, &t.ReleasedAt, &t.IssueRef}, extra...)...)
+		&t.WorkOrder, &t.QuarantineReason, &t.QuarantineDetail, &t.ReleasedBy, &t.ReleasedAt, &t.IssueRef, &t.A2ATaskID}, extra...)...)
 	if endpointID != nil {
 		t.EndpointID = *endpointID
 	}

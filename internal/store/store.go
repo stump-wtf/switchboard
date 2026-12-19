@@ -198,22 +198,21 @@ const (
 // Safety".
 type TodoReadyHook func(t Todo, reason string)
 
-// SetTodoReadyHook registers fn as the only subscriber (nil clears every subscriber); to
-// subscribe beside another one use AddTodoReadyHook. It is separate from the doorbell hook so a
-// subscriber is not subject to the doorbell's re-ring suppression (SPEC-0024 REQ-6).
+// SetTodoReadyHook registers fn as the ready hook's only subscriber, provided none is registered
+// yet; nil clears every subscriber. A second setter is refused: it leaves the subscribers already
+// there (the notify-hook dispatcher, the agent-relay trigger) in place and changes nothing, so no
+// later wiring can silently drop a subscription. To subscribe beside another one use
+// AddTodoReadyHook. It is separate from the doorbell hook so a subscriber is not subject to the
+// doorbell's re-ring suppression (SPEC-0024 REQ-6).
 func (s *Store) SetTodoReadyHook(fn TodoReadyHook) {
 	if fn == nil {
 		s.readyHook.Store(nil)
 		return
 	}
 	fns := []TodoReadyHook{fn}
-	s.readyHook.Store(&fns)
+	s.readyHook.CompareAndSwap(nil, &fns)
 }
 
-// AddTodoReadyHook subscribes fn beside the hook(s) already registered, without replacing them:
-// the notify-hook dispatcher and the agent-relay trigger both branch at this one seam (ADR-0060
-// "One trigger, many wakes"). SetTodoReadyHook(nil) still clears every subscriber. Safe against a
-// concurrent fire; adding after transitions have happened subscribes to the next one only.
 func (s *Store) AddTodoReadyHook(fn TodoReadyHook) {
 	if fn == nil {
 		return
