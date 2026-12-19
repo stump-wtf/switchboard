@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stump-wtf/switchboard/internal/store"
 )
@@ -171,5 +172,36 @@ func TestPeersRegisterUnavailableIsA503(t *testing.T) {
 		if strings.Contains(rec.Body.String(), "descriptor_secret_once") || strings.Contains(rec.Body.String(), "peer.example.com") {
 			t.Errorf("%s: the error response echoes the form", name)
 		}
+	}
+}
+
+// SPEC-0040 REQ-5: the board's listing shows a peer's relay health in one line — the run of
+// failures, the last relay's class or status, never a URL — and the relay's disable outranks the
+// provisional reason a card that no longer projects would derive.
+func TestPeerCardFromShowsRelayHealthAndItsDisableOutranksTheCards(t *testing.T) {
+	at := time.Date(2026, 12, 19, 20, 0, 0, 0, time.UTC)
+	status := 503
+	relay := store.RelayHealth{LastRelayAt: &at, LastStatus: &status, LastError: "5xx", ConsecutiveFailures: 10,
+		DisabledReason: store.PeerDisabledConsecutiveFailures, DisabledAt: &at}
+	v := peerCardFrom(store.A2APeer{Name: "agent-name", EndpointID: "ep", State: "active", Card: json.RawMessage(`{}`), Relay: relay})
+	if v.Enabled || v.DisabledReason != "consecutive_failures" {
+		t.Fatalf("a peer the relay disabled with an unusable card = enabled %v reason %q", v.Enabled, v.DisabledReason)
+	}
+	if want := "last relay 2026-12-19T20:00:00Z failed (5xx, status 503), 10 in a row failed"; v.Relay != want {
+		t.Fatalf("relay line = %q, want %q", v.Relay, want)
+	}
+	if got := peerRelayText(store.RelayHealth{LastRelayAt: &at, LastError: "timeout", ConsecutiveFailures: 3}); got != "last relay 2026-12-19T20:00:00Z failed (timeout), 3 in a row failed" {
+		t.Fatalf("a network failure = %q", got)
+	}
+	if got := peerRelayText(store.RelayHealth{LastRelayAt: &at}); got != "last relay 2026-12-19T20:00:00Z delivered" {
+		t.Fatalf("a delivered relay = %q", got)
+	}
+	if peerRelayText(store.RelayHealth{}) != "" {
+		t.Fatal("a peer never relayed to shows a relay line")
+	}
+	// Without the relay's disable the card's provisional reason stands.
+	v = peerCardFrom(store.A2APeer{Name: "agent-name", EndpointID: "ep", State: "active", Card: json.RawMessage(`{}`)})
+	if v.Enabled || v.DisabledReason != "card has no usable work url" || v.Relay != "" {
+		t.Fatalf("an unusable card alone = enabled %v reason %q relay %q", v.Enabled, v.DisabledReason, v.Relay)
 	}
 }

@@ -126,13 +126,15 @@ func TestRegisterA2APeerRevealsSecretsOnce(t *testing.T) {
 func TestListA2APeersShowsHealthAndNeverASecret(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	reason := "card_invalid"
 	pm := &fakePeerManager{peers: []Peer{
 		{EndpointID: "ep-1", Slug: "on", Name: "Up", Enabled: true, CardURL: "https://a.example/card", CardWorkURL: "https://a.example/rpc",
 			FetchedAt: "2026-12-01T00:00:00Z", AuthScheme: "none", Queues: []string{"inbox"}, Verbs: []string{"claim"},
 			LastRefresh: &PeerRefreshOutcome{At: "2026-12-02T00:00:00Z", Outcome: "ok"}},
-		{EndpointID: "ep-2", Slug: "off", Name: "Down", Enabled: false, DisabledReason: reason, CardURL: "https://b.example/card",
+		{EndpointID: "ep-2", Slug: "off", Name: "Down", Enabled: false, DisabledReason: "consecutive_failures", CardURL: "https://b.example/card",
 			FetchedAt: "2026-12-01T00:00:00Z", AuthScheme: "bearer",
+			// SPEC-0040 REQ-5: the relay health rides the listing — a classified word, a status, a run.
+			Relay: PeerRelayHealth{LastRelayAt: ptrString("2026-12-03T00:00:00Z"), LastStatus: ptrInt(503), LastError: "5xx",
+				ConsecutiveFailures: 10, DisabledAt: ptrString("2026-12-03T00:00:00Z")},
 			LastRefresh: &PeerRefreshOutcome{At: "2026-12-03T00:00:00Z", Outcome: "failed", Error: "card url answered status 503"}},
 	}}
 	var listed listA2APeersOut
@@ -145,8 +147,18 @@ func TestListA2APeersShowsHealthAndNeverASecret(t *testing.T) {
 	if !on.Enabled || on.DisabledReason != "" || on.CardURL != "https://a.example/card" || on.FetchedAt == "" || on.LastRefresh == nil || on.LastRefresh.Outcome != "ok" {
 		t.Errorf("enabled peer = %+v", on)
 	}
-	if off.Enabled || off.DisabledReason != reason || off.LastRefresh.Outcome != "failed" || !strings.Contains(off.LastRefresh.Error, "503") {
+	if off.Enabled || off.DisabledReason != "consecutive_failures" || off.LastRefresh.Outcome != "failed" || !strings.Contains(off.LastRefresh.Error, "503") {
 		t.Errorf("disabled peer = %+v", off)
+	}
+	if off.Relay.ConsecutiveFailures != 10 || off.Relay.LastError != "5xx" || off.Relay.LastStatus == nil || *off.Relay.LastStatus != 503 ||
+		off.Relay.DisabledAt == nil || !strings.Contains(raw, `"consecutive_failures":10`) {
+		t.Errorf("the listing does not show the relay health: %+v\n%s", off.Relay, raw)
+	}
+	if on.Relay.ConsecutiveFailures != 0 || on.Relay.LastRelayAt != nil || on.Relay.LastStatus != nil || on.Relay.LastError != "" || on.Relay.DisabledAt != nil {
+		t.Errorf("a peer never relayed to shows relay health: %+v", on.Relay)
+	}
+	if !strings.Contains(raw, `"relay":{"consecutive_failures":0,"last_relay_at":null,"last_status":null}`) {
+		t.Errorf("a peer never relayed to carries last_error or disabled_at: %s", raw)
 	}
 	for _, secret := range []string{"auth_secret", "token", "peer-secret"} {
 		if strings.Contains(raw, secret) {
@@ -191,3 +203,6 @@ func TestRefreshA2APeerReportsTheOutcome(t *testing.T) {
 		t.Errorf("an absent outcome was rendered: %s", raw)
 	}
 }
+
+func ptrString(s string) *string { return &s }
+func ptrInt(i int) *int          { return &i }
