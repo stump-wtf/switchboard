@@ -9,6 +9,7 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"sync/atomic"
@@ -160,6 +161,60 @@ func todoState(t *testing.T, ctx context.Context, st *store.Store, endpointID, i
 		t.Fatalf("get todo: %v", err)
 	}
 	return td
+}
+
+// The relay-held claim closes only to the relay. The MCP verbs act as `agent:<agent_id>`, the owner
+// the peer's own credential resolves to, so a session that holds that credential — the widest
+// principal there is on the peer's endpoint — can neither complete, fail, heartbeat nor release
+// the relay's claim, nor take it over while its lease is live; each is ErrConflict and the todo is
+// untouched. A session's own verbs were always fenced by owner, so this widens nothing a session
+// could do: it adds an owner no credential resolves to.
+func TestE2ERelayHeldClaimIsClosedOnlyToTheRelay(t *testing.T) {
+	pool, ctx := e2ePool(t)
+	st := store.New(pool)
+	_, agentID, peer := e2eEndpoint(t, ctx, st, "peer", true)
+	e := e2eStart(t, st, nil)
+
+	td := create(t, ctx, st, peer, "e2e-1", true)
+	e.waitRelay(t)
+	held := todoState(t, ctx, st, peer, td.ID)
+	if held.State != "claimed" || held.Owner != RelayClaimant || held.LeaseExpiresAt == nil || !held.LeaseExpiresAt.After(time.Now()) {
+		t.Fatalf("todo is %s/%q with lease %v, want claimed by the relay under a live lease", held.State, held.Owner, held.LeaseExpiresAt)
+	}
+	session := "agent:" + agentID
+	checks := map[string]func() error{
+		"complete":  func() error { _, err := st.CompleteTodoWith(ctx, peer, td.ID, session, store.Report{}); return err },
+		"fail":      func() error { _, err := st.FailTodoWith(ctx, peer, td.ID, session, store.Report{}); return err },
+		"heartbeat": func() error { _, err := st.HeartbeatTodo(ctx, peer, td.ID, session, time.Minute); return err },
+		"release":   func() error { _, err := st.ReleaseTodo(ctx, peer, td.ID, session); return err },
+		"claim":     func() error { _, err := st.ClaimTodo(ctx, peer, td.ID, session, time.Minute); return err },
+	}
+	for verb, check := range checks {
+		if err := check(); !errors.Is(err, store.ErrConflict) {
+			t.Errorf("%s on the relay's claim = %v, want ErrConflict", verb, err)
+		}
+	}
+	// claim_next finds no work while the relay holds the only todo: it is claimed, not pending.
+	if next, err := st.ClaimNext(ctx, peer, []string{"inbox"}, session, time.Minute); !errors.Is(err, store.ErrNotFound) || next.ID != "" {
+		t.Fatalf("claim_next under the relay's claim = %v, %s; want ErrNotFound", err, next.ID)
+	}
+	// The relay itself can still extend and give back the claim it holds.
+	if _, err := e.tr.HeartbeatClaim(ctx, peer, td.ID); err != nil {
+		t.Fatalf("relay heartbeat: %v", err)
+	}
+	if _, err := st.ReleaseTodo(ctx, peer, td.ID, RelayClaimant); err != nil {
+		t.Fatalf("relay release: %v", err)
+	}
+	if back := todoState(t, ctx, st, peer, td.ID); back.State != "pending" || back.Owner != "" {
+		t.Fatalf("todo is %s/%q, want pending with no owner", back.State, back.Owner)
+	}
+	next, err := st.ClaimNext(ctx, peer, []string{"inbox"}, session, time.Minute)
+	if err != nil || next.ID != td.ID {
+		t.Fatalf("claim_next after release = %v, %s; want the todo", err, next.ID)
+	}
+	if e.sends.Load() != 1 {
+		t.Fatalf("sends = %d, want 1", e.sends.Load())
+	}
 }
 
 // Acceptance: "A verified delivery to an a2a endpoint produces one relay; the same delivery to an
