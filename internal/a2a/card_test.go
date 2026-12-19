@@ -7,10 +7,12 @@ package a2a
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stump-wtf/switchboard/internal/push"
 )
@@ -112,4 +114,91 @@ type resolverFunc func(context.Context, string) ([]net.IPAddr, error)
 
 func (r resolverFunc) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
 	return r(ctx, host)
+}
+
+// pipingConn answers one HTTP response over an in-memory pipe, standing in for the peer.
+func pipingConn(status int, body string, headers map[string]string) (net.Conn, error) {
+	c, srv := net.Pipe()
+	go func() {
+		defer func() { _ = srv.Close() }()
+		buf := make([]byte, 4096)
+		_ = srv.SetReadDeadline(time.Now().Add(5 * time.Second))
+		// The request line and headers end at a blank line.
+		var req []byte
+		for !strings.Contains(string(req), "\r\n\r\n") {
+			n, err := srv.Read(buf)
+			if err != nil {
+				return
+			}
+			req = append(req, buf[:n]...)
+		}
+		h := http.Header{}
+		for k, v := range headers {
+			h.Set(k, v)
+		}
+		resp := &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}
+		_ = resp.Write(srv)
+	}()
+	return c, nil
+}
+
+// The dial is pinned to the resolution that passed the guard (SPEC-0039 "Redirect Validation";
+// push.Target "the dial is pinned"): a host that answered PUBLIC at validation and would answer
+// PRIVATE by dial time is never looked up again (http is the test's opt-in; TLS adds only a
+// handshake over the same pinned connection), so the one connection goes to the public address.
+// A redirect is answered and never followed, and file:// is refused by the scheme rule.
+func TestCardFetcherDialsOnlyTheValidatedAddress(t *testing.T) {
+	const public = "93.184.216.34"
+	lookups := 0
+	res := resolverFunc(func(_ context.Context, host string) ([]net.IPAddr, error) {
+		lookups++
+		ip := public
+		if lookups > 1 {
+			ip = "10.0.0.9" // the rebind: a fetcher that resolved again would reach it
+		}
+		return []net.IPAddr{{IP: net.ParseIP(ip)}}, nil
+	})
+	var dialed []string
+	f := &CardFetcher{
+		Validator: push.New(push.WithAllowHTTP(true), push.WithResolver(res)),
+		Connect: func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			return pipingConn(http.StatusOK, `{"name":"p","url":"https://p.example/rpc"}`, nil)
+		},
+	}
+	got, err := f.Fetch(context.Background(), "http://rebind.example/card", PeerAuth{})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if got.Card.Name != "p" || got.SourceURL != "http://rebind.example/card" {
+		t.Errorf("card = %+v source %q", got.Card, got.SourceURL)
+	}
+	if len(dialed) != 1 || dialed[0] != net.JoinHostPort(public, "80") {
+		t.Errorf("dialed %v, want exactly the validated %s:80", dialed, public)
+	}
+	if lookups != 1 {
+		t.Errorf("the host was resolved %d time(s); the dial must not look it up again", lookups)
+	}
+
+	// A redirect to a target the guard never validated is answered, never followed: one dial.
+	dialed, lookups = nil, 0
+	f.Connect = func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		return pipingConn(http.StatusFound, "", map[string]string{"Location": "http://169.254.169.254/latest/meta-data"})
+	}
+	_, err = f.Fetch(context.Background(), "http://rebind.example/card", PeerAuth{})
+	if !errors.Is(err, ErrPeerCardUnreachable) || !strings.Contains(err.Error(), "redirect") {
+		t.Errorf("redirect: err = %v, want ErrPeerCardUnreachable naming the redirect", err)
+	}
+	if len(dialed) != 1 {
+		t.Errorf("a redirecting card opened %d connection(s): %v", len(dialed), dialed)
+	}
+
+	// file:// is refused by the scheme rule, before any dial.
+	if _, err := f.Fetch(context.Background(), "file:///etc/passwd", PeerAuth{}); !errors.Is(err, ErrPeerCardRefused) {
+		t.Errorf("file://: err = %v, want ErrPeerCardRefused", err)
+	}
+	if len(dialed) != 1 {
+		t.Errorf("a file:// card URL was dialed: %v", dialed)
+	}
 }

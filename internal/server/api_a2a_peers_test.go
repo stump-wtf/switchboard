@@ -121,6 +121,7 @@ type peerReg struct {
 	} `json:"agent"`
 	Endpoint struct {
 		ID        string   `json:"id"`
+		Slug      string   `json:"slug"`
 		Transport string   `json:"transport"`
 		Queues    []string `json:"queues"`
 		Verbs     []string `json:"verbs"`
@@ -222,7 +223,7 @@ func TestAPIRegisterPeerSecretIsShownOnceAndNeverLogged(t *testing.T) {
 
 	for name, path := range map[string]string{
 		"list": "/api/v1/peers", "detail": "/api/v1/peers/" + got.Endpoint.ID,
-		"by slug": "/api/v1/peers/" + got.Endpoint.ID, "endpoints": "/api/v1/endpoints", "agents": "/api/v1/agents",
+		"by slug": "/api/v1/peers/" + got.Endpoint.Slug, "endpoints": "/api/v1/endpoints", "agents": "/api/v1/agents",
 	} {
 		r := apiCall(t, g.r, http.MethodGet, path, g.bearer, "")
 		if r.Code != http.StatusOK {
