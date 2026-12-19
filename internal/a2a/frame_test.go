@@ -62,6 +62,8 @@ func TestDecodeFrameRefusesWhatIsNotAFrame(t *testing.T) {
 		"unknown kind":                `{"kind":"message","id":"t"}`,
 		"no kind":                     `{"id":"task-7","status":{"state":"completed"}}`,
 		"two values":                  `{"kind":"status-update","taskId":"t","status":{"state":"working"}} {"kind":"task","id":"t","status":{"state":"done"}}`,
+		"trailing brace":              `{"kind":"status-update","taskId":"t","status":{"state":"working"}}}`,
+		"trailing garbage":            `{"kind":"status-update","taskId":"t","status":{"state":"working"}} done!`,
 		"unknown state":               `{"kind":"status-update","taskId":"t","status":{"state":"paused-forever"}}`,
 		"task without id":             `{"kind":"task","status":{"state":"completed"}}`,
 		"task without status":         `{"kind":"task","id":"t"}`,

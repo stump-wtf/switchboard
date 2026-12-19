@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 )
 
 // Frame kinds: the `kind` discriminators of the three StreamResponse shapes.
@@ -108,7 +109,9 @@ func DecodeFrame(body []byte) (Frame, error) {
 	if err := dec.Decode(&w); err != nil {
 		return Frame{}, fmt.Errorf("%w: not a frame object with known members", ErrInvalidFrame)
 	}
-	if dec.More() {
+	// dec.More alone is not enough: it reports false for a trailing character it cannot peek at
+	// (a stray `}` or letter), so ask for the next token and require a clean end of input.
+	if _, err := dec.Token(); err != io.EOF {
 		return Frame{}, fmt.Errorf("%w: more than one value", ErrInvalidFrame)
 	}
 	f := Frame{Kind: w.Kind, Metadata: rawOrNull(w.Metadata)}
