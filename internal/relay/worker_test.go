@@ -563,33 +563,37 @@ func TestWorkerStopReportsARelayCutOffAfterAnAttempt(t *testing.T) {
 // back through a store write bounded at 5 s, so a full queue draining while the store is down would
 // hold shutdown one relay at a time past its grace period. Past the bound the rest are left for the
 // lease reaper and counted in one log line.
+// TestWorkerStopBoundsTheDrain: the shutdown drain hands queued relays back only until its bound
+// passes; the rest are left for the lease reaper and counted in one line. It is driven by an
+// injected clock, not the wall: each slow hand-back (250 ms) moves the clock, so the first two
+// relays are handed back (the second ends past the 300 ms bound) and the other four are undrained — the same answer under -race
+// and under load, with no elapsed-time assertion.
 func TestWorkerStopBoundsTheDrain(t *testing.T) {
 	var abandoned atomic.Int64
+	var clock atomic.Int64 // nanoseconds since the drain began
 	h := newHarness(t, 8, nil)
-	h.w.opts.Workers = 1
+	h.w.opts.Workers = 0 // nothing delivers: every relay stays queued for the drain
 	h.w.opts.DrainTimeout = 300 * time.Millisecond
+	h.w.clock = func() time.Time { return time.Unix(0, clock.Load()) }
 	h.w.opts.OnAbandon = func(Relay) {
 		abandoned.Add(1)
-		time.Sleep(250 * time.Millisecond) // one slow store write
+		clock.Add(int64(250 * time.Millisecond)) // one slow store write
 	}
 	for i := 0; i < 6; i++ {
 		h.w.Enqueue(Relay{PeerID: "peer-1", TodoID: "todo-1", MessageID: "m"})
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	ended := make(chan struct{})
 	go func() { defer close(ended); h.w.Run(ctx) }()
 	cancel()
-	start := time.Now()
 	select {
 	case <-ended:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the drain was not bounded")
 	}
-	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
-		t.Fatalf("the drain ran %s, want about the 300ms bound", elapsed)
-	}
-	if n := abandoned.Load(); n == 0 || n >= 6 {
-		t.Fatalf("handed back %d of 6, want some but not all once the bound passed", n)
+	if n := abandoned.Load(); n != 2 {
+		t.Fatalf("handed back %d of 6, want exactly the two whose hand-backs began inside the bound", n)
 	}
 	var bounded map[string]any
 	for _, l := range h.lines(t) {
@@ -597,7 +601,7 @@ func TestWorkerStopBoundsTheDrain(t *testing.T) {
 			bounded = l
 		}
 	}
-	if bounded == nil || bounded["undrained"].(float64) != float64(6-int(abandoned.Load())) {
-		t.Fatalf("drain line = %v", bounded)
+	if bounded == nil || bounded["undrained"].(float64) != 4 || bounded["timeout_ms"].(float64) != 300 {
+		t.Fatalf("drain line = %v, want 4 undrained of 6", bounded)
 	}
 }

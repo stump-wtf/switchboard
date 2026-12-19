@@ -865,3 +865,105 @@ func TestPeersViewRefreshesTheCardAndShowsWhyWhenItFails(t *testing.T) {
 		t.Errorf("another operator refreshes the peer: %d", rec.Code)
 	}
 }
+
+// peerRelayListed is the relay health on a listing.
+type peerRelayListed struct {
+	LastRelayAt         *string `json:"last_relay_at"`
+	LastStatus          *int    `json:"last_status"`
+	LastError           string  `json:"last_error"`
+	ConsecutiveFailures int     `json:"consecutive_failures"`
+	DisabledAt          *string `json:"disabled_at"`
+}
+
+// SPEC-0040 REQ-5: ten relays failed in a row disable the peer; the listing shows enabled = false
+// with "consecutive_failures" and the relay health, the reason outranks the provisional ones a
+// missing card would derive, nothing re-enables it on its own, and a successful refresh does.
+func TestAPIListPeersShowsRelayHealthAndAutoDisable(t *testing.T) {
+	failing := false
+	g := newPeerRig(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		if failing {
+			http.Error(w, "x", http.StatusServiceUnavailable)
+		} else {
+			record(w, nil)
+		}
+	})
+	var got peerReg
+	decodePeer(t, apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody).Body.Bytes(), &got)
+	ep := got.Endpoint.ID
+
+	listed := func() (peerListed, peerRelayListed) {
+		t.Helper()
+		var out []struct {
+			peerListed
+			Relay peerRelayListed `json:"relay"`
+		}
+		decodePeer(t, apiCall(t, g.r, http.MethodGet, "/api/v1/peers", g.bearer, "").Body.Bytes(), &out)
+		if len(out) != 1 {
+			t.Fatalf("listed %d peers, want 1", len(out))
+		}
+		return out[0].peerListed, out[0].Relay
+	}
+	// Nine failures: the peer is still enabled, and its run shows on the listing.
+	for i := 0; i < 9; i++ {
+		if _, just, err := g.st.RecordRelayOutcome(g.ctx, store.RelayOutcome{EndpointID: ep, ErrorClass: "network"}); err != nil || just {
+			t.Fatalf("failure %d: just %v err %v", i, just, err)
+		}
+	}
+	if p, h := listed(); !p.Enabled || p.DisabledReason != nil || h.ConsecutiveFailures != 9 || h.LastError != "network" ||
+		h.LastStatus != nil || h.LastRelayAt == nil {
+		t.Fatalf("after nine failures: peer %+v relay %+v", p, h)
+	}
+	// The tenth disables, and the listing says so with the relay health.
+	if _, just, err := g.st.RecordRelayOutcome(g.ctx, store.RelayOutcome{EndpointID: ep, ErrorClass: "5xx", Status: 503}); err != nil || !just {
+		t.Fatalf("the tenth failure did not disable: just %v err %v", just, err)
+	}
+	p, h := listed()
+	if p.Enabled || p.DisabledReason == nil || *p.DisabledReason != "consecutive_failures" ||
+		h.ConsecutiveFailures != 10 || h.LastError != "5xx" || h.LastStatus == nil || *h.LastStatus != 503 || h.DisabledAt == nil {
+		t.Fatalf("a disabled peer lists as %+v relay %+v", p, h)
+	}
+	if _, err := g.st.RelayPeer(g.ctx, ep); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a disabled peer is still a relay target: %v", err)
+	}
+	// A failed manual refresh is not the successful action REQ-5 asks for: still disabled.
+	failing = true
+	var refreshed peerListed
+	rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers/"+ep+"/refresh", g.bearer, "")
+	decodePeer(t, rec.Body.Bytes(), &refreshed)
+	if refreshed.Enabled || refreshed.DisabledReason == nil || *refreshed.DisabledReason != "consecutive_failures" {
+		t.Fatalf("a failed refresh re-enabled the peer: %+v", refreshed)
+	}
+	if p, _ = listed(); p.Enabled {
+		t.Fatal("a failed refresh re-enabled the peer on the listing")
+	}
+	// A successful one does; the reason, the run and the disable time are all cleared.
+	time.Sleep(time.Second) // the refresh bucket refills at 5/s
+	failing = false
+	rec = apiCall(t, g.r, http.MethodPost, "/api/v1/peers/"+ep+"/refresh", g.bearer, "")
+	decodePeer(t, rec.Body.Bytes(), &refreshed)
+	if !refreshed.Enabled || refreshed.DisabledReason != nil {
+		t.Fatalf("a successful refresh did not re-enable the peer: %d %s", rec.Code, rec.Body.String())
+	}
+	if p, h := listed(); !p.Enabled || p.DisabledReason != nil || h.ConsecutiveFailures != 0 || h.DisabledAt != nil {
+		t.Fatalf("after the successful refresh: peer %+v relay %+v", p, h)
+	}
+	if _, err := g.st.RelayPeer(g.ctx, ep); err != nil {
+		t.Fatalf("a re-enabled peer is not a relay target: %v", err)
+	}
+	// The relay's reason outranks the provisional ones: disabled again, with a card that no
+	// longer projects, the listing still says consecutive_failures.
+	for i := 0; i < store.PeerRelayFailureThreshold; i++ {
+		if _, _, err := g.st.RecordRelayOutcome(g.ctx, store.RelayOutcome{EndpointID: ep, ErrorClass: "timeout"}); err != nil {
+			t.Fatalf("failure %d: %v", i, err)
+		}
+	}
+	if err := g.st.StoreA2APeerCard(g.ctx, ep, store.AgentCardCache{
+		Card: json.RawMessage(`{"name":"kagent-gateway"}`), SourceURL: "http://" + peerHost + "/card",
+		FetchedAt: time.Now().Add(time.Minute).UTC(),
+	}); err != nil {
+		t.Fatalf("store a card without a url: %v", err)
+	}
+	if p, _ := listed(); p.Enabled || p.DisabledReason == nil || *p.DisabledReason != "consecutive_failures" || p.Card.URL != "" {
+		t.Fatalf("the relay's reason did not outrank the card's: %+v", p)
+	}
+}

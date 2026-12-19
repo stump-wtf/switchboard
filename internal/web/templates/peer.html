@@ -33,6 +33,7 @@
   <dl class="sb-epcard__meta">
     <dt class="sb-microlabel">Card URL</dt><dd class="sb-mono">{{$d.FetchedURL}}</dd>
     <dt class="sb-microlabel">Card fetched</dt><dd class="sb-mono">{{if $d.Peer.FetchedAt}}{{$d.Peer.FetchedAt}}{{else}}unknown{{end}}</dd>
+    <dt class="sb-microlabel">Relay</dt><dd>{{if $d.Peer.Relay}}{{$d.Peer.Relay}}{{else}}never relayed{{end}}</dd>
     <dt class="sb-microlabel">Last refresh</dt><dd>{{if $d.Peer.LastRefresh}}{{$d.Peer.LastRefresh}}{{else}}never refreshed{{end}}</dd>
     <dt class="sb-microlabel">Work URL</dt><dd class="sb-mono">{{$d.WorkURL}}</dd>
     {{if $d.SecurityNames}}<dt class="sb-microlabel">Card security schemes</dt><dd class="sb-mono">{{range $d.SecurityNames}}<code>{{.}}</code> {{end}}</dd>{{end}}

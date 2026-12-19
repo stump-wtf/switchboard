@@ -345,6 +345,10 @@ func peerFromAPI(o peerOut) mcp.Peer {
 	if o.LastRefresh != nil {
 		p.LastRefresh = &mcp.PeerRefreshOutcome{At: o.LastRefresh.At, Outcome: o.LastRefresh.Outcome, Error: o.LastRefresh.Error}
 	}
+	p.Relay = mcp.PeerRelayHealth{
+		LastRelayAt: o.Relay.LastRelayAt, LastStatus: o.Relay.LastStatus, LastError: o.Relay.LastError,
+		ConsecutiveFailures: o.Relay.ConsecutiveFailures, DisabledAt: o.Relay.DisabledAt,
+	}
 	return p
 }
 
@@ -404,11 +408,15 @@ type peerOut struct {
 	Card     *peerCardOut    `json:"card,omitempty"`
 	// AuthScheme is the descriptor's scheme ("none" when the peer has none).
 	AuthScheme string `json:"auth_scheme"`
-	// Enabled: the peer can take delivery — its endpoint is active and its card projects a work
-	// url. DisabledReason says why not (SPEC-0039 REQ "Peer Health and Visibility"): null when
-	// enabled, else "revoked" (the endpoint was revoked), "card_missing" or "card_invalid".
+	// Enabled: the peer can take delivery — its endpoint is active, its card projects a work
+	// url, and the relay has not disabled it. DisabledReason says why not (SPEC-0039 REQ "Peer
+	// Health and Visibility", SPEC-0040 REQ-5): null when enabled, else "consecutive_failures"
+	// (ten relays failed in a row; a successful refresh re-enables), which outranks the
+	// provisional "revoked" (the endpoint was revoked), "card_missing" or "card_invalid".
 	Enabled        bool    `json:"enabled"`
 	DisabledReason *string `json:"disabled_reason"`
+	// Relay is the peer's relay health (SPEC-0040 REQ-5): all zero on a peer never relayed to.
+	Relay peerRelayHealthOut `json:"relay"`
 	// CardURL is where the card document was fetched from (no userinfo: the guard refuses it).
 	CardURL string `json:"card_url"`
 	// FetchedAt is when the stored card was fetched; null on a row with no cached card.
@@ -420,6 +428,17 @@ type peerOut struct {
 	Refreshed bool `json:"refreshed,omitempty"`
 }
 
+// peerRelayHealthOut is a peer's relay health (SPEC-0040 REQ-5). LastStatus is null when the
+// last relay failed before a response; LastError is a classified word, never a body or a URL;
+// LastRelayAt is null on a peer never relayed to.
+type peerRelayHealthOut struct {
+	LastRelayAt         *string `json:"last_relay_at"`
+	LastStatus          *int    `json:"last_status"`
+	LastError           string  `json:"last_error,omitempty"`
+	ConsecutiveFailures int     `json:"consecutive_failures"`
+	DisabledAt          *string `json:"disabled_at,omitempty"`
+}
+
 // peerRefreshOut is a refresh outcome: "ok" replaced the card, "failed" kept it.
 type peerRefreshOut struct {
 	At      string `json:"at"` // RFC 3339
@@ -427,7 +446,8 @@ type peerRefreshOut struct {
 	Error   string `json:"error,omitempty"`
 }
 
-// The disabled reasons a listing can show. The relay's own auto-disable (#650) adds its own.
+// The provisional disabled reasons a listing derives from the endpoint and the card. The relay's
+// own disable, store.PeerDisabledConsecutiveFailures, outranks them all (SPEC-0040 REQ-5).
 const (
 	peerDisabledRevoked     = "revoked"
 	peerDisabledCardMissing = "card_missing"
@@ -553,8 +573,37 @@ func peerOutFrom(p store.A2APeer, base string) peerOut {
 	if p.State != "active" {
 		out.DisabledReason = reasonPtr(peerDisabledRevoked)
 	}
+	// The relay's own disable outranks the provisional reasons above (SPEC-0040 REQ-5).
+	if reason := p.DisabledReason(derefReason(out.DisabledReason)); reason != "" {
+		out.DisabledReason = reasonPtr(reason)
+	}
+	out.Relay = peerRelayHealthFrom(p.Relay)
 	out.Enabled = out.DisabledReason == nil
 	return out
+}
+
+// peerRelayHealthFrom projects a stored relay health into the API shape.
+func peerRelayHealthFrom(h store.RelayHealth) peerRelayHealthOut {
+	out := peerRelayHealthOut{
+		LastError: h.LastError, ConsecutiveFailures: h.ConsecutiveFailures,
+		LastStatus: h.LastStatus,
+	}
+	if h.LastRelayAt != nil {
+		at := h.LastRelayAt.UTC().Format(time.RFC3339)
+		out.LastRelayAt = &at
+	}
+	if h.DisabledAt != nil {
+		at := h.DisabledAt.UTC().Format(time.RFC3339)
+		out.DisabledAt = &at
+	}
+	return out
+}
+
+func derefReason(r *string) string {
+	if r == nil {
+		return ""
+	}
+	return *r
 }
 
 func reasonPtr(s string) *string { return &s }
