@@ -6,13 +6,18 @@ package relay
 // Governing: SPEC-0040 REQ-1 (trigger, sender-gate reasons, the relay-held claim), REQ-4.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stump-wtf/switchboard/internal/a2a"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
 
@@ -29,6 +34,20 @@ type fakeTriggerStore struct {
 	heartbeats []string // "endpoint/todo/owner"
 	ttls       []time.Duration
 	attempt    int // the claimed todo's attempt count
+
+	// outcomes is every finished relay reported to the peer's health (REQ-5); the answer is
+	// scripted, since the counting itself is the store's and is tested there.
+	outcomes     []store.RelayOutcome
+	health       store.RelayHealth
+	justDisabled bool
+	outcomeErr   error
+}
+
+func (f *fakeTriggerStore) RecordRelayOutcome(_ context.Context, o store.RelayOutcome) (store.RelayHealth, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.outcomes = append(f.outcomes, o)
+	return f.health, f.justDisabled, f.outcomeErr
 }
 
 var errFake = errors.New("fake store outage")
@@ -75,11 +94,13 @@ type triggerHarness struct {
 	st   *fakeTriggerStore
 	sent chan Relay
 	m    *counters
+	log  *bytes.Buffer
 }
 
 func newTriggerHarness(t *testing.T, send func(context.Context, Relay, int) (int, error), mutate ...func(*Worker, *Trigger)) *triggerHarness {
 	t.Helper()
-	h := &triggerHarness{st: &fakeTriggerStore{peers: map[string]string{}}, sent: make(chan Relay, 64), m: &counters{relays: map[string]int64{}, attempts: map[string]int64{}}}
+	h := &triggerHarness{st: &fakeTriggerStore{peers: map[string]string{}}, sent: make(chan Relay, 64), m: &counters{relays: map[string]int64{}, attempts: map[string]int64{}},
+		log: &bytes.Buffer{}}
 	w := New(Options{
 		Sender: &fakeSender{fn: func(ctx context.Context, r Relay, attempt int) (int, error) {
 			h.sent <- r
@@ -91,7 +112,8 @@ func newTriggerHarness(t *testing.T, send func(context.Context, Relay, int) (int
 		QueueSize: 8, Workers: 1, AttemptTimeout: time.Second, Backoff: []time.Duration{time.Millisecond, time.Millisecond},
 		Metrics: h.m,
 	})
-	h.t = NewTrigger(TriggerOptions{Store: h.st, Worker: w, Metrics: h.m, ClaimTTL: time.Minute})
+	h.t = NewTrigger(TriggerOptions{Store: h.st, Worker: w, Metrics: h.m, ClaimTTL: time.Minute,
+		Log: slog.New(slog.NewJSONHandler(h.log, nil))})
 	for _, m := range mutate { // applied before Run, so Run sees them
 		m(w, h.t)
 	}
@@ -169,12 +191,13 @@ func (h *triggerHarness) waitReleases(t *testing.T, n int) fakeSnapshot {
 type fakeSnapshot struct {
 	claims, releases, heartbeats []string
 	ttls                         []time.Duration
+	outcomes                     []store.RelayOutcome // finished relays reported to the peer's health
 }
 
 func (h *triggerHarness) snapshot() fakeSnapshot {
 	h.st.mu.Lock()
 	defer h.st.mu.Unlock()
-	return fakeSnapshot{claims: append([]string(nil), h.st.claims...), releases: append([]string(nil), h.st.releases...), heartbeats: append([]string(nil), h.st.heartbeats...),
+	return fakeSnapshot{claims: append([]string(nil), h.st.claims...), releases: append([]string(nil), h.st.releases...), heartbeats: append([]string(nil), h.st.heartbeats...), outcomes: append([]store.RelayOutcome(nil), h.st.outcomes...),
 		ttls: append([]time.Duration(nil), h.st.ttls...)}
 }
 
@@ -396,9 +419,10 @@ func TestTriggerSettlesEveryClaimAtShutdown(t *testing.T) {
 }
 
 // A relay the shutdown cuts off after an attempt was already sent — here waiting out its backoff —
-// has no outcome, and its claim goes back with the others rather than sitting until the lease
-// lapses. It is given back as abandoned (caught between attempts) or as a failed relay, depending on
-// when the cancel lands; either way nothing is held.
+// is ABANDONED, not failed (SPEC-0040 REQ-5): the cancel landed between attempts, the peer was not
+// asked again, and nothing is known about whether it would have answered. Its claim goes back like
+// any abandoned relay's, no failed relay is counted, and nothing is written to the peer's health,
+// so a restart never adds to a peer's run of failures.
 func TestTriggerReleasesClaimOfARelayCutOffAtShutdown(t *testing.T) {
 	h := newTriggerHarness(t, func(context.Context, Relay, int) (int, error) { return 0, ErrRetryable },
 		func(w *Worker, _ *Trigger) {
@@ -410,8 +434,11 @@ func TestTriggerReleasesClaimOfARelayCutOffAtShutdown(t *testing.T) {
 	h.waitSent(t)
 	h.t.Stop()
 	s := h.snapshot()
-	if len(s.releases) != 1 || !strings.HasPrefix(s.releases[0], endpointA+"/"+todoA+"/"+RelayClaimant+":relay not delivered: ") {
-		t.Fatalf("releases = %v, want the cut-off relay's claim given back", s.releases)
+	if len(s.releases) != 1 || !strings.HasSuffix(s.releases[0], ":relay not delivered: shutdown") {
+		t.Fatalf("releases = %v, want the cut-off relay's claim given back as abandoned", s.releases)
+	}
+	if len(s.outcomes) != 0 || h.m.get(h.m.relays, OutcomeFailed) != 0 {
+		t.Fatalf("outcomes %v, failed relays %d: an abandoned relay was counted as a failure", s.outcomes, h.m.get(h.m.relays, OutcomeFailed))
 	}
 }
 
@@ -426,3 +453,178 @@ func TestTriggerReleasesWhenTheWorkerHasStopped(t *testing.T) {
 		t.Fatalf("releases = %v", s.releases)
 	}
 }
+
+// logLines parses every line the trigger logged.
+func (h *triggerHarness) logLines(t *testing.T) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(h.log.String()), "\n") {
+		if l == "" {
+			continue
+		}
+		m := map[string]any{}
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatalf("log line is not JSON: %v", err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// waitOutcomes blocks until n finished relays have been reported to the peer's health.
+func (h *triggerHarness) waitOutcomes(t *testing.T, n int) []store.RelayOutcome {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if o := h.snapshot().outcomes; len(o) >= n {
+			return o
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("outcomes = %v, want %d", h.snapshot().outcomes, n)
+	return nil
+}
+
+// Every finished relay is reported to its peer's health (SPEC-0040 REQ-5) with a classified word
+// and the status, never an error's text: a delivery, a relay out of attempts, and a status REQ-4
+// does not retry. A store that cannot record it is logged and the claim still goes back.
+func TestTriggerReportsEveryFinishedRelayToThePeerHealth(t *testing.T) {
+	status := 0
+	h := newTriggerHarness(t, func(context.Context, Relay, int) (int, error) {
+		status++
+		switch status {
+		case 1, 2, 3:
+			return 0, ErrRetryable // a relay out of attempts: a network error
+		case 4:
+			return 404, nil
+		}
+		return 200, nil
+	})
+	h.addPeer(endpointA)
+	for i := 0; i < 3; i++ {
+		h.t.OnTodoReady(store.Todo{ID: todoA, EndpointID: endpointA, Queue: "inbox"}, store.ReadyCreated)
+		h.waitSent(t)
+	}
+	outcomes := h.waitOutcomes(t, 3)
+	want := []store.RelayOutcome{
+		{EndpointID: endpointA, Delivered: false, Status: 0, ErrorClass: "network"},
+		{EndpointID: endpointA, Delivered: false, Status: 404, ErrorClass: "4xx"},
+		{EndpointID: endpointA, Delivered: true, Status: 200, ErrorClass: "2xx"},
+	}
+	for i := range want {
+		if outcomes[i] != want[i] {
+			t.Fatalf("outcome %d = %+v, want %+v", i, outcomes[i], want[i])
+		}
+	}
+}
+
+// The write that disables a peer logs exactly one warning, with ids and the class and no URL.
+func TestTriggerWarnsOnceWhenItDisablesThePeer(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	h.addPeer(endpointA)
+	h.st.mu.Lock()
+	h.st.justDisabled, h.st.health = true, store.RelayHealth{ConsecutiveFailures: 10, LastError: "tls", DisabledReason: store.PeerDisabledConsecutiveFailures}
+	h.st.mu.Unlock()
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	h.waitSent(t)
+	h.waitOutcomes(t, 1)
+	h.t.Stop() // the log is read below: settle the trigger's writers first
+	var disabled []map[string]any
+	for _, l := range h.logLines(t) {
+		if l["msg"] == "a2a peer disabled: consecutive relay failures" {
+			disabled = append(disabled, l)
+		}
+	}
+	if len(disabled) != 1 || disabled[0]["endpoint"] != endpointA || disabled[0]["last_error"] != "tls" ||
+		disabled[0]["consecutive_failures"].(float64) != 10 || strings.Contains(h.log.String(), cardURL) {
+		t.Fatalf("disable warning = %v, want one line of ids and the class", disabled)
+	}
+}
+
+// A peer the relay disabled is not a relay target: the trigger neither claims nor sends for its
+// todos (SPEC-0040 REQ-5), so they stay pending and claimable.
+func TestTriggerSendsNothingToADisabledPeer(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	h.addPeer(endpointA)
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	h.waitSent(t)
+	// The store answers ErrNotFound for a disabled peer, exactly as for one that is not a peer.
+	h.st.mu.Lock()
+	h.st.peers[endpointA] = ""
+	h.st.mu.Unlock()
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyRequeued)
+	h.assertQuiet(t)
+	if s := h.snapshot(); len(s.claims) != 1 || len(s.outcomes) != 1 {
+		t.Fatalf("claims %v, outcomes %v: a disabled peer's todo was claimed or reported", s.claims, s.outcomes)
+	}
+}
+
+// fakeCardRefresher is the trigger's card-TTL seam: it records the uses and answers whether the
+// card was replaced, moving the peer's work url when it was.
+type fakeCardRefresher struct {
+	mu      sync.Mutex
+	uses    []string
+	changed bool
+	fails   bool
+}
+
+func (f *fakeCardRefresher) EnsureFresh(_ context.Context, endpointID, ownerHumanID string) (a2a.RefreshResult, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.uses = append(f.uses, endpointID+"/"+ownerHumanID)
+	return a2a.RefreshResult{EndpointID: endpointID, Changed: f.changed}, !f.fails
+}
+
+// Before a relay dials a peer its card is re-fetched when past the TTL (SPEC-0039 "Stale card is
+// re-fetched on use"): a replaced card's work url is the one dialed; a failed refresh keeps the
+// old card and the relay goes ahead on it. The check is the system's, with no human to scope to.
+func TestTriggerRefreshesAStaleCardBeforeTheDial(t *testing.T) {
+	const moved = "https://moved.example/a2a"
+	h := newTriggerHarness(t, nil)
+	fr := &fakeCardRefresher{changed: true}
+	h.t.opts.CardRefresher = fr
+	h.addPeer(endpointA)
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	if r := h.waitSent(t); r.URL != cardURL {
+		t.Fatalf("a replaced card did not move the dial: %s", r.URL)
+	}
+	// The refresh runs before the dial: the second read of the peer is what the relay used.
+	h.st.mu.Lock()
+	h.st.peers[endpointA] = moved
+	h.st.mu.Unlock()
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyRequeued)
+	if r := h.waitSent(t); r.URL != moved {
+		t.Fatalf("relay URL = %s, want the refreshed card's %s", r.URL, moved)
+	}
+	// A failed refresh keeps the old card: the relay goes ahead on it.
+	fr.mu.Lock()
+	fr.changed = false
+	fr.mu.Unlock()
+	h.st.mu.Lock()
+	h.st.peers[endpointA] = cardURL
+	h.st.mu.Unlock()
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyRequeued)
+	if r := h.waitSent(t); r.URL != cardURL {
+		t.Fatalf("a failed refresh changed the dial: %s", r.URL)
+	}
+	if uses := append([]string(nil), fr.uses...); len(uses) != 3 || uses[0] != endpointA+"/" {
+		t.Fatalf("refresh uses = %v, want one unscoped check per relay", uses)
+	}
+}
+
+// A hook the caller wired on the worker's OnDelivery before the trigger still sees every finished
+// relay: the trigger chains its own reporting after it rather than replacing it. This is the
+// server's wiring (the post-failure card refresh rides that hook).
+func TestTriggerChainsTheCallersOnDeliveryHook(t *testing.T) {
+	var seen atomic.Int64
+	w := New(Options{Sender: &fakeSender{fn: func(context.Context, Relay, int) (int, error) { return 200, nil }},
+		Workers: 1, OnDelivery: func(Delivery) { seen.Add(1) }})
+	st := &fakeTriggerStore{peers: map[string]string{endpointA: cardURL}}
+	_ = NewTrigger(TriggerOptions{Store: st, Worker: w}) // wires the chain; never Run
+	w.opts.OnDelivery(Delivery{EndpointID: endpointA, Attempts: 1, Delivered: true, Status: intPtr(200), Result: Result2xx})
+	if seen.Load() != 1 || len(st.outcomes) != 1 {
+		t.Fatalf("hook ran %d times, outcomes %d; want the caller's hook AND the health write", seen.Load(), len(st.outcomes))
+	}
+}
+
+func intPtr(i int) *int { return &i }
