@@ -97,8 +97,15 @@ func TestRelayFailureRefreshesTheCardOnce(t *testing.T) {
 	moved.Store(true)
 	hook(relay.Delivery{Delivered: false, EndpointID: ep})
 	await(2)
-	if url, outcome := cardURL(); url != "https://"+peerHost+"/moved/jsonrpc" || outcome != store.CardRefreshOK {
-		t.Fatalf("after a failed relay: card %q, refresh %q", url, outcome)
+	// The fetch is counted before its card is written: wait for the write, not just the fetch.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		url, outcome := cardURL()
+		if (url == "https://"+peerHost+"/moved/jsonrpc" && outcome == store.CardRefreshOK) || time.Now().After(deadline) {
+			if url != "https://"+peerHost+"/moved/jsonrpc" || outcome != store.CardRefreshOK {
+				t.Fatalf("after a failed relay: card %q, refresh %q", url, outcome)
+			}
+			break
+		}
 	}
 
 	// A failed fetch records the outcome and keeps the card: still exactly one fetch per relay.
