@@ -50,6 +50,11 @@ type Endpoint struct {
 	// peer's card URL. Every endpoint vended before A2A peers reads mcp (the column default).
 	// Governing: ADR-0059, SPEC-0039 REQ "Transport Marker".
 	Transport string
+	// Presence is the endpoint's stored presence state — its shift, override and the effective
+	// presence last acted upon — read in the same row, with no join. Effective presence is
+	// derived from it, never stored as a decision: Presence.Effective(now). Governing: ADR-0027,
+	// SPEC-0022 REQ-1 "Presence Model".
+	Presence EndpointPresence
 }
 
 // AuthEndpoint is the minimal view resolved from a presented credential to authorize an agent call.
@@ -453,9 +458,12 @@ func createEndpoint(ctx context.Context, q querier, agentID, credHash, credPrefi
 	err := q.QueryRow(ctx, `
 		INSERT INTO endpoints (agent_id, credential_hash, credential_prefix, slug, scope_queues, scope_verbs, persona_id, expires_at, webhook_max, webhook_source_types, webhook_queues)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING id::text, agent_id::text, slug, credential_prefix, scope_queues, scope_verbs, mutability, state, created_at, expires_at, transport`,
+		RETURNING id::text, agent_id::text, slug, credential_prefix, scope_queues, scope_verbs, mutability, state, created_at, expires_at, transport,`+
+		endpointPresenceColumns,
 		agentID, credHash, credPrefix, slug, queues, verbs, personaID, expiresAt, webhookMax, webhookSourceTypes, webhookQueues,
-	).Scan(&e.ID, &e.AgentID, &e.Slug, &e.CredentialPrefix, &e.ScopeQueues, &e.ScopeVerbs, &e.Mutability, &e.State, &e.CreatedAt, &e.ExpiresAt, &e.Transport)
+	).Scan(&e.ID, &e.AgentID, &e.Slug, &e.CredentialPrefix, &e.ScopeQueues, &e.ScopeVerbs, &e.Mutability, &e.State, &e.CreatedAt, &e.ExpiresAt, &e.Transport,
+		&e.Presence.Shift, &e.Presence.Override, &e.Presence.OverrideUntil, &e.Presence.OverrideSetAt, &e.Presence.OverrideBy,
+		&e.Presence.Seen, &e.Presence.ChangedAt, &e.Presence.ChangedBy)
 	return e, err
 }
 
@@ -584,7 +592,7 @@ func (s *Store) VendAgentEndpoint(ctx context.Context, p VendParams) (VendResult
 func (s *Store) ListEndpoints(ctx context.Context, agentID string) ([]Endpoint, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id::text, agent_id::text, slug, credential_prefix, scope_queues, scope_verbs, mutability, state, created_at, last_seen_at, expires_at,
-		       default_lease_ttl_seconds, transport
+		       default_lease_ttl_seconds, transport, `+endpointPresenceColumns+`
 		FROM endpoints WHERE agent_id = $1 ORDER BY created_at DESC`, agentID)
 	if err != nil {
 		return nil, err
@@ -594,7 +602,9 @@ func (s *Store) ListEndpoints(ctx context.Context, agentID string) ([]Endpoint, 
 	for rows.Next() {
 		var e Endpoint
 		if err := rows.Scan(&e.ID, &e.AgentID, &e.Slug, &e.CredentialPrefix, &e.ScopeQueues, &e.ScopeVerbs, &e.Mutability, &e.State, &e.CreatedAt, &e.LastSeenAt, &e.ExpiresAt,
-			&e.DefaultLeaseTTLSeconds, &e.Transport); err != nil {
+			&e.DefaultLeaseTTLSeconds, &e.Transport, &e.Presence.Shift, &e.Presence.Override,
+			&e.Presence.OverrideUntil, &e.Presence.OverrideSetAt, &e.Presence.OverrideBy, &e.Presence.Seen,
+			&e.Presence.ChangedAt, &e.Presence.ChangedBy); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -629,6 +639,9 @@ type EndpointCard struct {
 	// DefaultLeaseTTLSeconds is the endpoint's default claim lease; nil = the server default.
 	// Governing: ADR-0043, SPEC-0007 REQ "Endpoint Default Lease".
 	DefaultLeaseTTLSeconds *int
+	// Presence is the stored presence state read in the same row as the card, for the board's
+	// presence display (SPEC-0022 REQ "Operator Presence Controls"). Governing: ADR-0027.
+	Presence EndpointPresence
 }
 
 // ListEndpointCards returns every endpoint owned by a human (via its agents), enriched with the
@@ -641,7 +654,9 @@ func (s *Store) ListEndpointCards(ctx context.Context, ownerHumanID string) ([]E
 		SELECT e.id::text, e.agent_id::text, ag.name, COALESCE(p.id::text, ''), COALESCE(p.name, ''),
 		       e.slug, e.credential_prefix, e.scope_queues, e.scope_verbs,
 		       e.state, e.created_at, e.revoked_at, e.last_seen_at, e.expires_at, e.replay_targets,
-		       e.default_lease_ttl_seconds
+		       e.default_lease_ttl_seconds, e.shift, COALESCE(e.presence_override, ''), e.override_until,
+		       e.override_set_at, COALESCE(e.override_by, ''), e.presence_seen, e.presence_changed_at,
+		       COALESCE(e.presence_changed_by, '')
 		FROM endpoints e
 		JOIN agents ag ON ag.id = e.agent_id
 		LEFT JOIN personas p ON p.id = e.persona_id
@@ -656,7 +671,9 @@ func (s *Store) ListEndpointCards(ctx context.Context, ownerHumanID string) ([]E
 		var c EndpointCard
 		if err := rows.Scan(&c.ID, &c.AgentID, &c.AgentName, &c.PersonaID, &c.PersonaName, &c.Slug,
 			&c.CredentialPrefix, &c.ScopeQueues, &c.ScopeVerbs, &c.State, &c.CreatedAt,
-			&c.RevokedAt, &c.LastSeenAt, &c.ExpiresAt, &c.ReplayTargets, &c.DefaultLeaseTTLSeconds); err != nil {
+			&c.RevokedAt, &c.LastSeenAt, &c.ExpiresAt, &c.ReplayTargets, &c.DefaultLeaseTTLSeconds, &c.Presence.Shift,
+			&c.Presence.Override, &c.Presence.OverrideUntil, &c.Presence.OverrideSetAt, &c.Presence.OverrideBy,
+			&c.Presence.Seen, &c.Presence.ChangedAt, &c.Presence.ChangedBy); err != nil {
 			return nil, fmt.Errorf("store: scan endpoint card: %w", err)
 		}
 		out = append(out, c)
