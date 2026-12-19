@@ -193,9 +193,6 @@ type A2APeer struct {
 	Refresh *CardRefresh
 }
 
-// RefreshedBy refresh reports whether the card was last refreshed successfully. It is a method so
-// a nil Refresh reads "never refreshed" without a nil check at every call site.
-
 // setTransportTx is the transaction-scoped half of SetEndpointTransportForHuman: it sets
 // the marker on an endpoint the caller has just created inside tx, with no ownership predicate
 // (the row is not yet visible to anyone else).

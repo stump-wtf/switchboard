@@ -328,6 +328,10 @@ func (s *Store) RecordA2APeerCardRefreshFailure(ctx context.Context, endpointID 
 	if refresh.At.IsZero() {
 		return fmt.Errorf("%w: refresh time is required", ErrInvalidCardCache)
 	}
+	// Cut to microseconds for the same reason the card write is (writeAgentCardCache): the time
+	// travels as jsonb text and as the comparison's parameter, and Postgres rounds the one and
+	// truncates the other.
+	refresh.At = refresh.At.UTC().Truncate(time.Microsecond)
 	state, err := json.Marshal(refresh)
 	if err != nil {
 		return fmt.Errorf("store: encode card refresh: %w", err)
