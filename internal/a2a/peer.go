@@ -1,0 +1,103 @@
+// Governing: ADR-0059 (external A2A agents register by agent card), SPEC-0039 REQ "Card Cache and
+// Refresh"
+//
+// A peer's A2A Agent Card is cached verbatim in `agents.runtime_meta` (the store owns the cache
+// envelope: the card, its source URL and its fetch time) and projected HERE, at use time. Nothing
+// about the card is normalized into columns: the card shape drifts between A2A versions, so storing
+// it whole means an upstream schema change is a re-fetch rather than a migration, and a projection
+// fix never loses data that was fetched.
+//
+// The projection is a pure read of the cached document: it never rewrites the peer's published
+// card, and unknown members — on the card, a skill, or a security scheme — stay untouched in the
+// cached raw bytes. Only the fields switchboard actually reads are surfaced: name, description,
+// skills, capabilities, the work-intake `url`, and the declared security schemes.
+package a2a
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+)
+
+// ErrInvalidCard is returned when a cached document cannot be projected because it is not a card
+// in the A2A Agent Card shape: the document must be a JSON object carrying the two REQUIRED
+// members, a non-empty `name` and `url` (SPEC-0039 REQ "Peer Registration"). It is a sentinel so a
+// caller can tell a malformed cached card apart from a store or transport failure.
+var ErrInvalidCard = errors.New("a2a: invalid agent card")
+
+// PeerSkill is one entry of a card's `skills` array, projected for use: the stable id, the human
+// name, the description, and the tags. Any other member the peer published on a skill stays in the
+// cached raw document; it is simply not read here.
+type PeerSkill struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+}
+
+// PeerCapabilities is the card's `capabilities` object, projected for use: the A2A capability
+// flags switchboard reads when deciding how a relay may talk to the peer (SPEC-0040). Absent
+// members project as false rather than as an error — a minimal card is still a valid card.
+type PeerCapabilities struct {
+	Streaming              bool `json:"streaming"`
+	PushNotifications      bool `json:"pushNotifications"`
+	StateTransitionHistory bool `json:"stateTransitionHistory"`
+}
+
+// PeerCard is the use-time projection of a cached Agent Card: the fields switchboard reads when it
+// lists a peer, routes to it, or dials it. URL is the card's `url` — for a peer that IS the work
+// intake (ADR-0059, "Card URL is the work endpoint"), distinct from the source URL the card
+// document was fetched from, which the cache records alongside the card.
+type PeerCard struct {
+	Name            string
+	Description     string
+	URL             string
+	Skills          []PeerSkill
+	Capabilities    PeerCapabilities
+	SecuritySchemes map[string]json.RawMessage
+}
+
+// cardDocument is the decode target for ProjectPeerCard: the subset of the A2A Agent Card the
+// projection reads. Unknown members are ignored on decode and remain in the cached raw document,
+// which this projection never rewrites. SecuritySchemes values are kept as raw JSON because the
+// scheme shapes (http bearer, apiKey header, openIdConnect, mutualTLS, ...) are the peer's own and
+// are applied verbatim by the auth descriptor story, not normalized here.
+type cardDocument struct {
+	Name            string                     `json:"name"`
+	Description     string                     `json:"description"`
+	URL             string                     `json:"url"`
+	Skills          []PeerSkill                `json:"skills"`
+	Capabilities    PeerCapabilities           `json:"capabilities"`
+	SecuritySchemes map[string]json.RawMessage `json:"securitySchemes"`
+}
+
+// ProjectPeerCard projects a cached A2A Agent Card document into the fields switchboard uses at
+// use time. It is a pure, non-mutating read of raw: the peer's published document is never
+// rewritten, and unknown members are dropped only from the projection, never from the cache.
+//
+// A document that is not a JSON object, or that is missing either REQUIRED member (`name` or
+// `url`), is ErrInvalidCard naming the rejected condition. Everything else — description, skills,
+// capabilities, securitySchemes — is optional and projects to its zero value when absent, so a
+// card both minimal and maximal projects without error. Governing: SPEC-0039 REQ "Card Cache and
+// Refresh", REQ "Peer Registration".
+func ProjectPeerCard(raw json.RawMessage) (PeerCard, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return PeerCard{}, fmt.Errorf("%w: empty document", ErrInvalidCard)
+	}
+	if trimmed[0] != '{' {
+		return PeerCard{}, fmt.Errorf("%w: document is not a JSON object", ErrInvalidCard)
+	}
+	var doc cardDocument
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return PeerCard{}, fmt.Errorf("%w: %v", ErrInvalidCard, err)
+	}
+	if doc.Name == "" {
+		return PeerCard{}, fmt.Errorf("%w: missing required name", ErrInvalidCard)
+	}
+	if doc.URL == "" {
+		return PeerCard{}, fmt.Errorf("%w: missing required url", ErrInvalidCard)
+	}
+	return PeerCard(doc), nil
+}
