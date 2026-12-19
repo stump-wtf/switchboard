@@ -699,6 +699,15 @@ func TestAPIRefreshPeerPicksUpAMovedCardAndRecordsFailures(t *testing.T) {
 	if g.hits < 2 {
 		t.Errorf("the card server saw %d fetches; the refreshes never went through the guard", g.hits)
 	}
+	// The refresh dials with the stored descriptor: the secret reaches the card server (the rig
+	// records the Authorization header of every fetch) and no log line.
+	if !strings.Contains(g.authz, "peer-secret-token-7f3a") {
+		t.Errorf("the refresh did not carry the stored descriptor: %q", g.authz)
+	}
+	if log := g.log.String(); strings.Contains(log, "peer-secret-token-7f3a") || strings.Contains(log, got.Endpoint.Token) ||
+		strings.Contains(log, "/card") {
+		t.Errorf("the log carries a secret or a card URL across register and refresh:\n%s", log)
+	}
 }
 
 // SPEC-0039 REQ "Peer Health and Visibility": a peer whose cached card no longer projects lists

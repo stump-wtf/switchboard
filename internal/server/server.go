@@ -239,19 +239,8 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// very guard the relay failed against.
 	peerGuard := newPeerGuard(cfg, log)
 	cardRefresher := newPeerRefresher(st, peerGuard, nil, cfg, log)
-	relayTrigger := startRelayWorker(ctx, cfg, relayPoster(cfg.BaseURL, hookValidator, st), st, mtr, log, func(dl relay.Delivery) {
-		if dl.Delivered {
-			return
-		}
-		// Off the worker goroutine and off its ctx: the worker must not wait on a card fetch.
-		go func(endpointID string) {
-			fctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if _, err := cardRefresher.Refresh(fctx, endpointID, ""); err != nil {
-				log.Warn("a2a peer card refresh after delivery failure", "endpoint_id", endpointID)
-			}
-		}(dl.EndpointID)
-	})
+	relayTrigger := startRelayWorker(ctx, cfg, relayPoster(cfg.BaseURL, hookValidator, st), st, mtr, log,
+		refreshAfterRelayFailure(cardRefresher, log))
 	r := newRouter(routerDeps{
 		st:          st,
 		peerGuard:   peerGuard,
@@ -1096,6 +1085,28 @@ func newPeerRefresher(st *store.Store, guard *push.Validator, fetch *a2a.CardFet
 		WorkGuard: guard,
 		TTL:       cfg.A2APeerCardTTL,
 		Log:       log,
+	}
+}
+
+// refreshAfterRelayFailure is the relay worker's OnDelivery (relay.Delivery, once per finished
+// relay, after its last attempt): a relay that was NOT delivered re-fetches the peer's card, on the
+// theory that a stale card is a dead peer. It is one fetch per failed relay and nothing feeds back
+// into relay, so a dead peer costs one card fetch per relay it loses and cannot spin. A delivered
+// relay refreshes nothing. The fetch runs off the worker goroutine and off its context, so the
+// worker never waits on a card server, under its own bound. Governing: SPEC-0039 REQ "Card Cache and
+// Refresh".
+func refreshAfterRelayFailure(cardRefresher *a2a.Refresher, log *slog.Logger) func(relay.Delivery) {
+	return func(dl relay.Delivery) {
+		if dl.Delivered || cardRefresher == nil {
+			return
+		}
+		go func(endpointID string) {
+			fctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if _, err := cardRefresher.Refresh(fctx, endpointID, ""); err != nil {
+				log.Warn("a2a peer card refresh after delivery failure", "endpoint_id", endpointID)
+			}
+		}(dl.EndpointID)
 	}
 }
 
