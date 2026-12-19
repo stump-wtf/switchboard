@@ -502,6 +502,8 @@ func newRouter(d routerDeps) chi.Router {
 	if api.peerRefresh == nil {
 		api.peerRefresh = newPeerRefresher(d.st, api.peerGuard, api.peerFetcher(), d.cfg, d.log)
 	}
+	// The SPEC-0039 peer verbs (mcp/a2a_peers.go) ride the API's own register/list/refresh paths.
+	d.mcp.SetPeerManager(api.peerManagerFor())
 	// The board's refresh form and its TTL check ride the API's one refresh path.
 	d.webh.SetPeerRefresher(api.peerRefresh)
 	// The board's register form rides the API's one registration path (web.PeerRegistrar), so

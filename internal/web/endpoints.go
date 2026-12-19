@@ -60,7 +60,7 @@ func vendVerbOptions() []vendVerbOption {
 // outbound HTTP calls, not in any default grant).
 func vendOutboundVerbOptions(chosen []string) []vendVerbOption {
 	var opts []vendVerbOption
-	for _, v := range mcp.NotifyHookVerbs() {
+	for _, v := range append(mcp.NotifyHookVerbs(), mcp.A2APeerVerbs()...) {
 		opts = append(opts, vendVerbOption{Name: v, Checked: slices.Contains(chosen, v)})
 	}
 	return opts

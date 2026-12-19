@@ -431,7 +431,10 @@ func scopeBullets(queues, verbs []string) []string {
 		bullets = append(bullets, "make outbound HTTP calls: register URLs switchboard will POST to ("+strings.Join(hooks, " · ")+")")
 	}
 	// Anything outside the known families renders as itself — truthful, never embellished.
-	known := append(mcp.AllVerbs(), mcp.NotifyHookVerbs()...)
+	if peers := inScope(mcp.A2APeerVerbs()); len(peers) > 0 {
+		bullets = append(bullets, "register and manage A2A peers by agent card URL, which switchboard fetches ("+strings.Join(peers, " · ")+")")
+	}
+	known := append(append(mcp.AllVerbs(), mcp.NotifyHookVerbs()...), mcp.A2APeerVerbs()...)
 	for _, v := range verbs {
 		if !slices.Contains(known, v) {
 			bullets = append(bullets, v)

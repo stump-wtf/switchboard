@@ -64,6 +64,10 @@ func (e *toolError) Error() string { return e.code + ": " + e.msg }
 // the grant); store.ErrNotFound and store.ErrConflict are the not-found and lease-conflict
 // sentinels, and unauthorized is refused by the HTTP middleware before the tool layer runs.
 // Governing: SPEC-0014 REQ "Error Handling Standards" (sentinel errors).
+// a2aPeerVerbs is the SPEC-0039 peer surface (a2a_peers.go); scopeGuard answers an ungranted one
+// with forbidden.
+var a2aPeerVerbs = verbSet(A2APeerVerbs())
+
 var errForbidden = errors.New("mcp: forbidden")
 
 // --- tool input/output shapes (SDK-inferred JSON schemas) ---
@@ -268,7 +272,7 @@ func (h *Handler) scopeGuard(ep store.AuthEndpoint) sdk.Middleware {
 		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
 			if method == "tools/call" {
 				if p, ok := req.GetParams().(*sdk.CallToolParamsRaw); ok &&
-					(agentVerbs[p.Name] || eventVerbs[p.Name] || webhookVerbs[p.Name] || notifyHookVerbs[p.Name] || leaseVerbs[p.Name] || queueOperatorVerbs[p.Name]) && !verbAllowed(ep.ScopeVerbs, p.Name) {
+					(agentVerbs[p.Name] || eventVerbs[p.Name] || webhookVerbs[p.Name] || notifyHookVerbs[p.Name] || a2aPeerVerbs[p.Name] || leaseVerbs[p.Name] || queueOperatorVerbs[p.Name]) && !verbAllowed(ep.ScopeVerbs, p.Name) {
 					h.log.Warn("mcp verb out of scope", "slug", ep.Slug, "tool", p.Name,
 						"err", fmt.Errorf("tools/call %s: %w", p.Name, errForbidden))
 					res := &sdk.CallToolResult{}

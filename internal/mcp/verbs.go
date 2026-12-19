@@ -84,6 +84,16 @@ func NotifyHookVerbs() []string {
 	return []string{"create_notify_hook", "list_notify_hooks", "rotate_notify_hook", "delete_notify_hook"}
 }
 
+// A2APeerVerbs returns the SPEC-0039 A2A peer surface in display order: register an external
+// A2A agent by its Agent Card URL, list the caller's owner's peers, and re-fetch a peer's card.
+// Like the notify-hook verbs they make Switchboard fetch tenant-chosen URLs, so they are grantable
+// per endpoint, never part of AllVerbs or any default grant, and listed with the outbound group.
+// (remove_a2a_peer lands with the removal story.)
+// Governing: SPEC-0039 REQ "Peer Registration", REQ "Card Cache and Refresh"; ADR-0059.
+func A2APeerVerbs() []string {
+	return []string{"register_a2a_peer", "list_a2a_peers", "refresh_a2a_peer"}
+}
+
 // QueueReadVerbs returns the read half of the operator queue-supervision surface in display order:
 // the one call that answers "is this queue stalled or just quiet", with the leases outstanding on
 // it. It is NOT part of AllVerbs and no consumer verb implies it: an endpoint holds it only when a
@@ -171,7 +181,8 @@ func DefaultVendVerbs() []string {
 // order the operator typed them in.
 func VerbOrder() []string {
 	out := append(append([]string{}, AllVerbs()...), QueueOperatorVerbs()...)
-	return append(out, NotifyHookVerbs()...)
+	out = append(out, NotifyHookVerbs()...)
+	return append(out, A2APeerVerbs()...)
 }
 
 // VendVerbGrant resolves a vend verb spec into the grant to store. A spec that names nothing — absent,

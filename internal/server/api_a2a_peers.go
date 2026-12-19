@@ -254,6 +254,102 @@ func (a *apiHandler) registerPeer(ctx context.Context, humanID string, in regist
 	}, nil
 }
 
+// peerManager adapts the operator API's peer paths to the MCP verb family (mcp.PeerManager), so
+// register_a2a_peer, list_a2a_peers and refresh_a2a_peer ARE the API's behaviour and guards:
+// the guarded card fetch before anything is minted, the one registration transaction, the
+// guarded refresh, and no secret on any read. Governing: SPEC-0039 REQ "Peer Registration".
+type peerManager struct{ a *apiHandler }
+
+// peerManagerFor is the MCP verbs' view of this handler.
+func (a *apiHandler) peerManagerFor() mcp.PeerManager { return peerManager{a} }
+
+func (m peerManager) RegisterPeer(ctx context.Context, humanID string, req mcp.PeerRegistration) (mcp.PeerRegistered, error) {
+	in := registerPeerIn{CardURL: req.CardURL, Name: req.Name, Queues: req.Queues, Verbs: req.Verbs}
+	if req.Scheme != "" && !strings.EqualFold(req.Scheme, a2a.PeerAuthNone) {
+		in.Auth = &registerPeerAuthIn{Scheme: req.Scheme, Header: req.Header, Secret: req.Secret}
+	}
+	out, err := m.a.registerPeer(ctx, humanID, in)
+	if err != nil {
+		return mcp.PeerRegistered{}, m.mapPeerErr(ctx, err)
+	}
+	return mcp.PeerRegistered{
+		EndpointID: out.Endpoint.ID, Slug: out.Endpoint.Slug, MCPURL: out.Endpoint.MCPURL, Token: out.Endpoint.Token,
+		Queues: out.Endpoint.Queues, Verbs: out.Endpoint.Verbs, CardName: out.Card.Name, CardURL: out.Card.URL,
+		AuthScheme: out.AuthScheme, AuthSecret: out.AuthSecret,
+	}, nil
+}
+
+func (m peerManager) ListPeers(ctx context.Context, humanID string) ([]mcp.Peer, error) {
+	peers, err := m.a.st.ListA2APeers(ctx, humanID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]mcp.Peer, 0, len(peers))
+	for _, p := range peers {
+		out = append(out, peerFromAPI(peerOutFrom(p, m.a.base)))
+	}
+	return out, nil
+}
+
+func (m peerManager) RefreshPeer(ctx context.Context, humanID, ref string) (mcp.PeerRefreshed, error) {
+	peer, ok := m.a.findPeer(ctx, humanID, ref)
+	if !ok {
+		return mcp.PeerRefreshed{}, mcp.RefusePeer("no peer by that name or id belongs to you")
+	}
+	if m.a.peerRefresh == nil {
+		return mcp.PeerRefreshed{}, mcp.RefusePeer("peer refresh is unavailable on this instance")
+	}
+	res, err := m.a.peerRefresh.Refresh(ctx, peer.EndpointID, humanID)
+	if err != nil {
+		return mcp.PeerRefreshed{}, err
+	}
+	after, err := m.a.st.A2APeerForHuman(ctx, peer.EndpointID, humanID)
+	if err != nil {
+		return mcp.PeerRefreshed{}, err
+	}
+	p := peerFromAPI(peerOutFrom(after, m.a.base))
+	p.CardWorkURL = res.Card.URL
+	return mcp.PeerRefreshed{Peer: p, Changed: res.Changed}, nil
+}
+
+// mapPeerErr turns the API's own errors into the verb's: a refusal or "unavailable" is the
+// caller's to read, the rest is internal.
+func (m peerManager) mapPeerErr(ctx context.Context, err error) error {
+	var refused *peerRefusal
+	switch {
+	case errors.As(err, &refused):
+		return mcp.RefusePeer(refused.msg)
+	case errors.Is(err, errPeerUnavailable):
+		return mcp.ErrPeerUnavailable
+	}
+	m.a.log.Error("mcp register_a2a_peer failed")
+	return err
+}
+
+// peerFromAPI is the listing's shape, minus what only the JSON API shows.
+func peerFromAPI(o peerOut) mcp.Peer {
+	p := mcp.Peer{
+		EndpointID: o.Endpoint.ID, Slug: o.Endpoint.Slug, Name: o.Card.Name, Enabled: o.Enabled,
+		CardURL: o.CardURL, Queues: o.Endpoint.Queues, Verbs: o.Endpoint.Verbs, AuthScheme: o.AuthScheme,
+	}
+	if o.Agent.Name != "" {
+		p.Name = o.Agent.Name
+	}
+	if o.DisabledReason != nil {
+		p.DisabledReason = *o.DisabledReason
+	}
+	if o.Card != nil {
+		p.CardWorkURL = o.Card.URL
+	}
+	if o.FetchedAt != nil {
+		p.FetchedAt = *o.FetchedAt
+	}
+	if o.LastRefresh != nil {
+		p.LastRefresh = &mcp.PeerRefreshOutcome{At: o.LastRefresh.At, Outcome: o.LastRefresh.Outcome, Error: o.LastRefresh.Error}
+	}
+	return p
+}
+
 // peerTargetReason is the caller-safe reason a relay target the guard refused: the refusal's
 // class, or "could not be resolved" for a resolver outage (never the address or the URL).
 func peerTargetReason(err error) string {
@@ -347,7 +443,7 @@ func (a *apiHandler) RefreshPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := chi.URLParam(r, "ref")
-	peer, ok := a.findPeer(r, human.ID, ref)
+	peer, ok := a.findPeer(r.Context(), human.ID, ref)
 	if !ok {
 		writePeerNotFound(w)
 		return
@@ -373,8 +469,8 @@ func (a *apiHandler) RefreshPeer(w http.ResponseWriter, r *http.Request) {
 }
 
 // findPeer resolves a peer by endpoint id or slug among the caller's own.
-func (a *apiHandler) findPeer(r *http.Request, humanID, ref string) (store.A2APeer, bool) {
-	peers, err := a.st.ListA2APeers(r.Context(), humanID)
+func (a *apiHandler) findPeer(ctx context.Context, humanID, ref string) (store.A2APeer, bool) {
+	peers, err := a.st.ListA2APeers(ctx, humanID)
 	if err != nil {
 		return store.A2APeer{}, false
 	}
@@ -412,7 +508,7 @@ func (a *apiHandler) ensurePeerFresh(r *http.Request, humanID string, p store.A2
 func (a *apiHandler) GetPeer(w http.ResponseWriter, r *http.Request) {
 	human, _ := operatorFromContext(r.Context())
 	ref := chi.URLParam(r, "ref")
-	p, ok := a.findPeer(r, human.ID, ref)
+	p, ok := a.findPeer(r.Context(), human.ID, ref)
 	if !ok {
 		writePeerNotFound(w)
 		return
