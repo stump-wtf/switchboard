@@ -157,6 +157,9 @@ type Worker struct {
 	// relay can never land in a queue nobody will drain.
 	enqueueMu sync.RWMutex
 	exited    bool
+	// clock is the clock the shutdown drain's bound is read from; nil is time.Now. It is a seam,
+	// not an option: the bound itself is a duration (DrainTimeout).
+	clock func() time.Time
 }
 
 // New builds a worker; Run starts it.
@@ -273,13 +276,16 @@ func (w *Worker) Run(ctx context.Context) {
 	w.enqueueMu.Lock()
 	defer w.enqueueMu.Unlock()
 	w.exited = true
-	drain, drainCancel := context.WithTimeout(context.Background(), max(w.opts.DrainTimeout, 0))
-	defer drainCancel()
+	// The bound is read off the clock, not a context deadline: a hand-back that outlasts it is
+	// never interrupted (it is a store write that must finish), so what matters is only that the
+	// NEXT relay is not picked up once the bound has passed.
+	bound := max(w.opts.DrainTimeout, 0)
+	start := w.clockNow()
 	undrained := 0
 	for {
 		select {
 		case r := <-w.queue:
-			if drain.Err() != nil {
+			if w.clockNow().Sub(start) >= bound {
 				undrained++
 				continue
 			}
@@ -297,6 +303,14 @@ func (w *Worker) Run(ctx context.Context) {
 // queued when it does. It is safe to call more than once and from any goroutine, and it returns
 // at once when Run was never called. Nothing may Enqueue after Stop, or the relay is queued for
 // a worker that has stopped; the trigger that owns the worker sequences the two.
+// clockNow is the worker's clock; nil is time.Now.
+func (w *Worker) clockNow() time.Time {
+	if w.clock != nil {
+		return w.clock()
+	}
+	return time.Now()
+}
+
 func (w *Worker) Stop() {
 	if !w.started.Load() {
 		return // never ran, so nothing is in flight
@@ -325,8 +339,8 @@ func (w *Worker) Deliver(ctx context.Context, r Relay) Delivery {
 
 // deliver runs one relay's attempts. A shutdown mid-relay abandons it: no attempt is sent after ctx
 // is done, and an abandoned relay has no outcome to count (nothing is persisted, REQ-4). Every
-// abandoned relay — never attempted, caught between attempts, or cut off mid-attempt — is reported
-// through OnAbandon: that report is the only way a caller holding something on its behalf (the
+// abandoned relay — never attempted, caught between attempts (in its backoff or just past it), or
+// cut off mid-attempt — is reported through OnAbandon, never as a failed relay: that report is the only way a caller holding something on its behalf (the
 // relay-held claim, REQ-1) learns it has no outcome.
 func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 	if r.MessageID == "" {
@@ -336,7 +350,11 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 		r.Token = newRelayToken()
 	}
 	out := Delivery{PeerID: r.PeerID, EndpointID: r.EndpointID, TodoID: r.TodoID, MessageID: r.MessageID}
+	// betweenAttempts is set when an attempt failed with a retry pending: the relay has NOT
+	// failed, it was about to try again.
+	betweenAttempts := false
 	for attempt := 1; attempt <= w.opts.MaxAttempts && ctx.Err() == nil; attempt++ {
+		betweenAttempts = false
 		if attempt > 1 && !sleepCtx(ctx, jitter(w.opts.Backoff[min(attempt-2, len(w.opts.Backoff)-1)])) {
 			w.abandon(r) // an attempt was sent, but the shutdown ended the relay with no outcome
 			return out
@@ -369,12 +387,21 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 			break
 		}
 		w.log.Warn("agent relay attempt", attrs...)
+		betweenAttempts = retry
 		if !retry {
 			break
 		}
 	}
 	if out.Attempts == 0 {
 		w.abandon(r) // stopped before anything was sent: no attempt, so no outcome
+		return out
+	}
+	// A shutdown that lands between two attempts ends the relay with no outcome, whatever the
+	// loop condition saw: the last attempt failed with a retry pending, and the retry is the
+	// relay's. Counting the attempt as the relay's failure would charge the peer for a relay
+	// switchboard itself called off (SPEC-0040 REQ-5 keeps the peer's counters true).
+	if betweenAttempts && ctx.Err() != nil {
+		w.abandon(r)
 		return out
 	}
 	if out.Delivered {
