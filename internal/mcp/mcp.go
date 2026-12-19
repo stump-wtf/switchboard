@@ -258,6 +258,9 @@ type Handler struct {
 	// notifyHooks carries the SPEC-0024 notify-hook verbs' store, SSRF validator and ceiling
 	// (SetNotifyHooks). Nil until wired: a granted notify-hook verb then answers unavailable.
 	notifyHooks atomic.Pointer[NotifyHookConfig]
+	// peerManager carries the SPEC-0039 A2A peer surface (SetPeerManager): the operator API's own
+	// register, list and refresh paths. Nil until wired: a granted peer verb then answers unavailable.
+	peerManager atomic.Pointer[PeerManager]
 
 	idleTimeout time.Duration
 
@@ -555,6 +558,9 @@ func (h *Handler) newServer(ep store.AuthEndpoint) *sdk.Server {
 	h.registerTrustedActorTools(srv, ep)
 	// The SPEC-0024 notify-hook verbs (notify_hooks.go): granted separately, never by default.
 	h.registerNotifyHookTools(srv, ep)
+	// The SPEC-0039 A2A peer verbs (a2a_peers.go): granted separately, never by default, like the
+	// notify-hook verbs — they make Switchboard fetch a tenant-chosen URL.
+	h.registerA2APeerTools(srv, ep)
 	h.registerEventResources(srv, ep)
 	// The #102 A2UI resource surface (a2ui.go): queue and todo detail rendered as
 	// application/a2ui+json for A2UI-capable hosts.

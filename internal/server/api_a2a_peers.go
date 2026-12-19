@@ -14,6 +14,7 @@ package server
 // Handling Standards"; SPEC-0023 (the operator API's error shape).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -252,6 +254,100 @@ func (a *apiHandler) registerPeer(ctx context.Context, humanID string, in regist
 	}, nil
 }
 
+// peerManager adapts the operator API's peer paths to the MCP verb family (mcp.PeerManager), so
+// register_a2a_peer, list_a2a_peers and refresh_a2a_peer ARE the API's behaviour and guards:
+// the guarded card fetch before anything is minted, the one registration transaction, the
+// guarded refresh, and no secret on any read. Governing: SPEC-0039 REQ "Peer Registration".
+type peerManager struct{ a *apiHandler }
+
+// peerManagerFor is the MCP verbs' view of this handler.
+func (a *apiHandler) peerManagerFor() mcp.PeerManager { return peerManager{a} }
+
+func (m peerManager) RegisterPeer(ctx context.Context, humanID string, req mcp.PeerRegistration) (mcp.PeerRegistered, error) {
+	in := registerPeerIn{CardURL: req.CardURL, Name: req.Name, Queues: req.Queues, Verbs: req.Verbs}
+	if req.Scheme != "" && !strings.EqualFold(req.Scheme, a2a.PeerAuthNone) {
+		in.Auth = &registerPeerAuthIn{Scheme: req.Scheme, Header: req.Header, Secret: req.Secret}
+	}
+	out, err := m.a.registerPeer(ctx, humanID, in)
+	if err != nil {
+		return mcp.PeerRegistered{}, m.mapPeerErr(ctx, err)
+	}
+	return mcp.PeerRegistered{
+		EndpointID: out.Endpoint.ID, Slug: out.Endpoint.Slug, MCPURL: out.Endpoint.MCPURL, Token: out.Endpoint.Token,
+		Queues: out.Endpoint.Queues, Verbs: out.Endpoint.Verbs, CardName: out.Card.Name, CardURL: out.Card.URL,
+		AuthScheme: out.AuthScheme, AuthSecret: out.AuthSecret,
+	}, nil
+}
+
+func (m peerManager) ListPeers(ctx context.Context, humanID string) ([]mcp.Peer, error) {
+	peers, err := m.a.st.ListA2APeers(ctx, humanID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]mcp.Peer, 0, len(peers))
+	for _, p := range peers {
+		out = append(out, peerFromAPI(peerOutFrom(p, m.a.base)))
+	}
+	return out, nil
+}
+
+func (m peerManager) RefreshPeer(ctx context.Context, humanID, ref string) (mcp.PeerRefreshed, error) {
+	peer, ok := m.a.findPeer(ctx, humanID, ref)
+	if !ok {
+		return mcp.PeerRefreshed{}, mcp.RefusePeer("no peer by that name or id belongs to you")
+	}
+	if m.a.peerRefresh == nil {
+		return mcp.PeerRefreshed{}, mcp.RefusePeer("peer refresh is unavailable on this instance")
+	}
+	res, err := m.a.peerRefresh.Refresh(ctx, peer.EndpointID, humanID)
+	if err != nil {
+		return mcp.PeerRefreshed{}, err
+	}
+	after, err := m.a.st.A2APeerForHuman(ctx, peer.EndpointID, humanID)
+	if err != nil {
+		return mcp.PeerRefreshed{}, err
+	}
+	return mcp.PeerRefreshed{Peer: peerFromAPI(peerOutFrom(after, m.a.base)), Changed: res.Changed}, nil
+}
+
+// mapPeerErr turns the API's own errors into the verb's: a refusal or "unavailable" is the
+// caller's to read, the rest is internal.
+func (m peerManager) mapPeerErr(ctx context.Context, err error) error {
+	var refused *peerRefusal
+	switch {
+	case errors.As(err, &refused):
+		return mcp.RefusePeer(refused.msg)
+	case errors.Is(err, errPeerUnavailable):
+		return mcp.ErrPeerUnavailable
+	}
+	m.a.log.Error("mcp register_a2a_peer failed")
+	return err
+}
+
+// peerFromAPI is the listing's shape, minus what only the JSON API shows.
+func peerFromAPI(o peerOut) mcp.Peer {
+	p := mcp.Peer{
+		EndpointID: o.Endpoint.ID, Slug: o.Endpoint.Slug, Name: o.Card.Name, Enabled: o.Enabled,
+		CardURL: o.CardURL, Queues: o.Endpoint.Queues, Verbs: o.Endpoint.Verbs, AuthScheme: o.AuthScheme,
+	}
+	if o.Agent.Name != "" {
+		p.Name = o.Agent.Name
+	}
+	if o.DisabledReason != nil {
+		p.DisabledReason = *o.DisabledReason
+	}
+	if o.Card != nil {
+		p.CardWorkURL = o.Card.URL
+	}
+	if o.FetchedAt != nil {
+		p.FetchedAt = *o.FetchedAt
+	}
+	if o.LastRefresh != nil {
+		p.LastRefresh = &mcp.PeerRefreshOutcome{At: o.LastRefresh.At, Outcome: o.LastRefresh.Outcome, Error: o.LastRefresh.Error}
+	}
+	return p
+}
+
 // peerTargetReason is the caller-safe reason a relay target the guard refused: the refusal's
 // class, or "could not be resolved" for a resolver outage (never the address or the URL).
 func peerTargetReason(err error) string {
@@ -296,7 +392,7 @@ func (a *apiHandler) ListPeers(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]peerOut, 0, len(peers))
 	for _, p := range peers {
-		out = append(out, peerOutFrom(p, a.base))
+		out = append(out, peerOutFrom(a.ensurePeerFresh(r, human.ID, p), a.base))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -308,26 +404,118 @@ type peerOut struct {
 	Card     *peerCardOut    `json:"card,omitempty"`
 	// AuthScheme is the descriptor's scheme ("none" when the peer has none).
 	AuthScheme string `json:"auth_scheme"`
+	// Enabled: the peer can take delivery — its endpoint is active and its card projects a work
+	// url. DisabledReason says why not (SPEC-0039 REQ "Peer Health and Visibility"): null when
+	// enabled, else "revoked" (the endpoint was revoked), "card_missing" or "card_invalid".
+	Enabled        bool    `json:"enabled"`
+	DisabledReason *string `json:"disabled_reason"`
+	// CardURL is where the card document was fetched from (no userinfo: the guard refuses it).
+	CardURL string `json:"card_url"`
+	// FetchedAt is when the stored card was fetched; null on a row with no cached card.
+	FetchedAt *string `json:"fetched_at"`
+	// LastRefresh is how the last refresh went; null when the peer was never refreshed.
+	LastRefresh *peerRefreshOut `json:"last_refresh,omitempty"`
+	// Refreshed is set only by POST /peers/{ref}/refresh: true when that call replaced the card,
+	// false when it failed and the old card was kept.
+	Refreshed bool `json:"refreshed,omitempty"`
+}
+
+// peerRefreshOut is a refresh outcome: "ok" replaced the card, "failed" kept it.
+type peerRefreshOut struct {
+	At      string `json:"at"` // RFC 3339
+	Outcome string `json:"outcome"`
+	Error   string `json:"error,omitempty"`
+}
+
+// The disabled reasons a listing can show. The relay's own auto-disable (#650) adds its own.
+const (
+	peerDisabledRevoked     = "revoked"
+	peerDisabledCardMissing = "card_missing"
+	peerDisabledCardInvalid = "card_invalid"
+)
+
+// RefreshPeer is POST /api/v1/peers/{ref}/refresh: re-fetch the card through the guarded fetch.
+// The answer is the peer as it stands afterwards: a refresh that failed still answers 200 with
+// last_refresh.outcome = "failed" and the OLD card, because the peer keeps serving on it.
+func (a *apiHandler) RefreshPeer(w http.ResponseWriter, r *http.Request) {
+	human, _ := operatorFromContext(r.Context())
+	if a.peerRefresh == nil {
+		http.Error(w, "peer refresh unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	ref := chi.URLParam(r, "ref")
+	peer, ok := a.findPeer(r.Context(), human.ID, ref)
+	if !ok {
+		writePeerNotFound(w)
+		return
+	}
+	res, err := a.peerRefresh.Refresh(r.Context(), peer.EndpointID, human.ID)
+	if errors.Is(err, a2a.ErrPeerNotRefreshable) {
+		writePeerNotFound(w)
+		return
+	}
+	if err != nil {
+		a.fail(w, "refresh peer", err)
+		return
+	}
+	after, err := a.st.A2APeerForHuman(r.Context(), peer.EndpointID, human.ID)
+	if err != nil {
+		a.fail(w, "refresh peer", err)
+		return
+	}
+	// The row as it stands: after a successful refresh that is the new card, after a failed one
+	// the old one (the write never touched it).
+	out := peerOutFrom(after, a.base)
+	out.Refreshed = res.Changed
+	writeJSON(w, http.StatusOK, out)
+}
+
+// findPeer resolves a peer by endpoint id or slug among the caller's own.
+func (a *apiHandler) findPeer(ctx context.Context, humanID, ref string) (store.A2APeer, bool) {
+	peers, err := a.st.ListA2APeers(ctx, humanID)
+	if err != nil {
+		return store.A2APeer{}, false
+	}
+	for _, p := range peers {
+		if p.EndpointID == ref || p.Slug == ref {
+			return p, true
+		}
+	}
+	return store.A2APeer{}, false
+}
+
+func writePeerNotFound(w http.ResponseWriter) {
+	writeJSON(w, http.StatusNotFound, map[string]any{
+		"error": "no peer by that name or id belongs to you", "code": "not_found"})
+}
+
+// ensurePeerFresh re-fetches the peer's card when it is staler than the TTL, at this use. It
+// never fails the use; the row is re-read only when a refresh replaced the card.
+func (a *apiHandler) ensurePeerFresh(r *http.Request, humanID string, p store.A2APeer) store.A2APeer {
+	if a.peerRefresh == nil || p.FetchedAt == nil {
+		return p
+	}
+	res, ok := a.peerRefresh.EnsureFresh(r.Context(), p.EndpointID, humanID)
+	if !ok || !res.Changed {
+		return p
+	}
+	if after, err := a.st.A2APeerForHuman(r.Context(), p.EndpointID, humanID); err == nil {
+		return after
+	}
+	return p
 }
 
 // GetPeer returns one peer of the caller's own, by endpoint id or slug. Another operator's peer
 // and an unknown id are the same 404.
 func (a *apiHandler) GetPeer(w http.ResponseWriter, r *http.Request) {
 	human, _ := operatorFromContext(r.Context())
-	peers, err := a.st.ListA2APeers(r.Context(), human.ID)
-	if err != nil {
-		a.fail(w, "get peer", err)
+	ref := chi.URLParam(r, "ref")
+	p, ok := a.findPeer(r.Context(), human.ID, ref)
+	if !ok {
+		writePeerNotFound(w)
 		return
 	}
-	ref := chi.URLParam(r, "ref")
-	for _, p := range peers {
-		if p.EndpointID == ref || p.Slug == ref {
-			writeJSON(w, http.StatusOK, peerOutFrom(p, a.base))
-			return
-		}
-	}
-	writeJSON(w, http.StatusNotFound, map[string]any{
-		"error": "no peer by that name or id belongs to you", "code": "not_found"})
+	writeJSON(w, http.StatusOK, peerOutFrom(a.ensurePeerFresh(r, human.ID, p), a.base))
 }
 
 // peerOutFrom projects a stored peer into the API shape. A cached card that no longer projects is
@@ -341,14 +529,35 @@ func peerOutFrom(p store.A2APeer, base string) peerOut {
 	if out.AuthScheme == "" {
 		out.AuthScheme = a2a.PeerAuthNone
 	}
-	if card, err := a2a.ProjectPeerCard(p.Card); err == nil {
+	out.CardURL = p.SourceURL
+	if p.FetchedAt != nil {
+		at := p.FetchedAt.UTC().Format(time.RFC3339)
+		out.FetchedAt = &at
+	}
+	if p.Refresh != nil {
+		out.LastRefresh = &peerRefreshOut{
+			At: p.Refresh.At.UTC().Format(time.RFC3339), Outcome: p.Refresh.Outcome, Error: p.Refresh.Error,
+		}
+	}
+	switch card, err := a2a.ProjectPeerCard(p.Card); {
+	case err != nil && len(bytes.TrimSpace(p.Card)) == 0:
+		out.DisabledReason = reasonPtr(peerDisabledCardMissing)
+	case err != nil:
+		out.DisabledReason = reasonPtr(peerDisabledCardInvalid)
+	default:
 		c := peerCardOutFrom(card)
 		out.Card = &c
 		out.Agent.Name = card.Name
 		out.Agent.Description = card.Description
 	}
+	if p.State != "active" {
+		out.DisabledReason = reasonPtr(peerDisabledRevoked)
+	}
+	out.Enabled = out.DisabledReason == nil
 	return out
 }
+
+func reasonPtr(s string) *string { return &s }
 
 func peerEndpointFrom(e store.Endpoint, mcpURL string) peerEndpointOut {
 	return peerEndpointOut{

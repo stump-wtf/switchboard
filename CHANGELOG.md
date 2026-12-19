@@ -37,6 +37,29 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   v0.3. Peer health and auto-disable (#650) and presence (#651) are still to come. See
   [SPEC-0040](docs/openspec/specs/agent-relay/spec.md) and
   [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #641.
+- **A2A peer cards are refreshed, and peers show their health.** A registered peer's Agent Card
+  is no longer frozen at registration. One guarded path re-fetches it — through the same SSRF guard
+  as registration, with the peer's stored auth descriptor, and refusing a card whose work URL the
+  guard would not dial — on three triggers: `refresh_a2a_peer` (`POST /api/v1/peers/{ref}/refresh`
+  and a Refresh card form on the board's peer page), when the card is staler than
+  `SWITCHBOARD_A2A_PEER_CARD_TTL` (default `24h`) at the peer's next use, and after any relay
+  delivery failure against the peer. A refresh that fails keeps the old card and records the
+  outcome and its reason, so the peer keeps serving; a fetch older than the stored card is
+  discarded, so concurrent refreshes cannot tear the cache (the last successful fetch wins).
+  `list_a2a_peers` (`GET /api/v1/peers`) and the board show, per peer, `enabled` with its
+  `disabled_reason` (revoked, or a card that no longer yields a work URL), the card URL, the card's
+  fetch time and the last refresh outcome — never the auth secret. Relay-driven auto-disable is
+  not part of this change.
+- **The A2A peer MCP verbs: `register_a2a_peer`, `list_a2a_peers` and `refresh_a2a_peer`.** A
+  separately granted verb family, never in a default grant and listed with the outbound group,
+  that calls the operator API's own paths — so the guards, the one-time credential and secret
+  reveal in the register result, and the no-secret listing are the same. Each verb acts only within
+  the calling endpoint's owner scope.
+- **`SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` and `SWITCHBOARD_A2A_PEER_CARD_TTL`.** Card fetches
+  get their own SSRF allowlist instead of borrowing `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS`, whose
+  name and startup warning understated what the list opened once peers existed. Empty (the default)
+  falls back to the notify-hook list, so no deployment changes behaviour on upgrade; the startup
+  warning now says when the fallback is in effect. The TTL tunes when a cached card is re-fetched.
 
 - **Agent relays are sent: the `message/send` POST with its push callback config.** The relay worker
   now has its sender. Each attempt POSTs an A2A JSON-RPC `message/send` to the peer's card `url`,

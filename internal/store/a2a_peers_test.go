@@ -8,7 +8,9 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -261,4 +263,118 @@ func toJSON(t *testing.T, v any) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(b)
+}
+
+// SPEC-0039 REQ "Concurrency Safety", at the store: the write a refresh uses is keyed by the
+// endpoint, keeps the descriptor, discards a fetch older than the stored card (ErrCardCacheStale,
+// nothing written), and is scoped to a2a endpoints. A failed refresh writes only its outcome.
+func TestStoreA2APeerCardDiscardsAnOlderFetchAndKeepsTheDescriptor(t *testing.T) {
+	s, ctx, _ := testStoreWithCipher(t)
+	h := mustHuman(t, s, ctx, "pocket|peer-stale", "Stale Fetch")
+	res, _ := s.RegisterA2APeer(ctx, registerParams(h.ID, "stale-peer"))
+	ep := res.Endpoint.ID
+	newer := AgentCardCache{Card: json.RawMessage(`{"name":"n","url":"https://kagent.example/new"}`),
+		SourceURL: "https://kagent.example/card", FetchedAt: cardCacheTime.Add(2 * time.Hour),
+		Refresh: &CardRefresh{At: cardCacheTime.Add(2 * time.Hour), Outcome: CardRefreshOK}}
+	if err := s.StoreA2APeerCard(ctx, ep, newer); err != nil {
+		t.Fatalf("newer write: %v", err)
+	}
+	older := AgentCardCache{Card: json.RawMessage(`{"name":"o","url":"https://kagent.example/old"}`),
+		SourceURL: "https://kagent.example/card", FetchedAt: cardCacheTime.Add(time.Hour)}
+	if err := s.StoreA2APeerCard(ctx, ep, older); !errors.Is(err, ErrCardCacheStale) {
+		t.Fatalf("older write: err = %v, want ErrCardCacheStale", err)
+	}
+	p, err := s.A2APeerForHuman(ctx, ep, h.ID)
+	var doc struct {
+		Name string `json:"name"`
+		URL  string `json:"url"`
+	}
+	if err != nil || json.Unmarshal(p.Card, &doc) != nil || doc.Name != "n" || doc.URL != "https://kagent.example/new" {
+		t.Fatalf("the older fetch overwrote the newer card: %s (%v)", p.Card, err)
+	}
+	opened, err := s.OpenPeerAuth(ctx, ep)
+	if err != nil || opened.Secret != "peer-bearer-secret-1" || opened.Scheme != PeerAuthSchemeBearer {
+		t.Errorf("the refresh write dropped the descriptor: %+v %v", opened, err)
+	}
+	if p.Refresh == nil || p.Refresh.Outcome != CardRefreshOK {
+		t.Errorf("last refresh = %+v", p.Refresh)
+	}
+	// Unknown endpoints and another human's writes touch nothing.
+	if err := s.StoreA2APeerCard(ctx, "00000000-0000-0000-0000-000000000000", older); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown endpoint: err = %v, want ErrNotFound", err)
+	}
+	if err := s.ReplaceAgentCardCache(ctx, res.Endpoint.AgentID, "11111111-1111-1111-1111-111111111111", older); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another human's write: err = %v, want ErrNotFound", err)
+	}
+	// A failed refresh records its outcome and leaves the card exactly as it was.
+	before := p.Card
+	fail := CardRefresh{At: cardCacheTime.Add(3 * time.Hour), Outcome: CardRefreshFailed, Error: "card url answered status 503"}
+	if err := s.RecordA2APeerCardRefreshFailure(ctx, ep, fail); err != nil {
+		t.Fatalf("record failure: %v", err)
+	}
+	p, _ = s.A2APeerForHuman(ctx, ep, h.ID)
+	if string(p.Card) != string(before) || !p.FetchedAt.Equal(newer.FetchedAt) {
+		t.Errorf("a failed refresh changed the card: %s fetched %v", p.Card, p.FetchedAt)
+	}
+	if p.Refresh == nil || p.Refresh.Outcome != CardRefreshFailed || p.Refresh.Error != fail.Error {
+		t.Errorf("last refresh = %+v", p.Refresh)
+	}
+	// An outcome older than the stored one does not overwrite it.
+	olderFail := CardRefresh{At: cardCacheTime.Add(time.Hour), Outcome: CardRefreshFailed, Error: "stale"}
+	if err := s.RecordA2APeerCardRefreshFailure(ctx, ep, olderFail); err != nil {
+		t.Errorf("a stale failure write: %v", err)
+	}
+	if p, _ = s.A2APeerForHuman(ctx, ep, h.ID); p.Refresh.Error != fail.Error {
+		t.Errorf("a stale failure overwrote the newer outcome: %+v", p.Refresh)
+	}
+}
+
+// SPEC-0039 acceptance: 20 refreshes of one peer race at the store and the stored card is one
+// whole card — the fetch with the newest time — never a mix of two.
+func TestStoreA2APeerCardTwentyConcurrentRefreshes(t *testing.T) {
+	s, ctx, _ := testStoreWithCipher(t)
+	h := mustHuman(t, s, ctx, "pocket|peer-race", "Race Refresh")
+	res, _ := s.RegisterA2APeer(ctx, registerParams(h.ID, "raced-peer"))
+	ep := res.Endpoint.ID
+	base := cardCacheTime.Add(time.Hour)
+	var wg sync.WaitGroup
+	errs := make(chan error, 20)
+	for i := range 20 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			card := fmt.Sprintf(`{"name":"raced-%d","url":"https://kagent.example/rpc-%d"}`, i, i)
+			// Fetch times are distinct; the order they land in is whatever the pool does.
+			errs <- s.StoreA2APeerCard(ctx, ep, AgentCardCache{Card: json.RawMessage(card),
+				SourceURL: "https://kagent.example/card", FetchedAt: base.Add(time.Duration(i) * time.Second),
+				Refresh: &CardRefresh{At: base, Outcome: CardRefreshOK}})
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	landed := 0
+	for err := range errs {
+		if err != nil && !errors.Is(err, ErrCardCacheStale) {
+			t.Errorf("write: %v", err)
+		}
+		if err == nil {
+			landed++
+		}
+	}
+	p, err := s.A2APeerForHuman(ctx, ep, h.ID)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	// Last successful fetch wins: the newest write always lands, and a write that arrives after a
+	// newer one is discarded. Whole card: name and url are the same fetch's.
+	var doc struct {
+		Name string `json:"name"`
+		URL  string `json:"url"`
+	}
+	if err := json.Unmarshal(p.Card, &doc); err != nil || doc.Name != "raced-19" || doc.URL != "https://kagent.example/rpc-19" {
+		t.Errorf("landed %d writes; stored card = %s (%v)", landed, p.Card, err)
+	}
+	if !p.FetchedAt.Equal(base.Add(19 * time.Second)) {
+		t.Errorf("stored fetch time = %v, want the newest", p.FetchedAt)
+	}
 }

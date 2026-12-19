@@ -115,10 +115,11 @@ func TestPeerPageRendersTheStub(t *testing.T) {
 		Title: "Peer", Human: testHuman(), Shell: shell{Active: "peers"},
 		PeerDetail: &peerDetail{Peer: cards[0], Verbs: []string{"claim", "complete"}, Transport: "a2a",
 			WorkURL: "https://peer.example.com/a2a/jsonrpc", FetchedHost: "https://cards.example.com",
+			FetchedURL:    "https://cards.example.com/.well-known/agent-card.json",
 			SecurityNames: []string{"bearer"}},
 	})
 	for _, want := range []string{`data-sb-peer-detail="ep-1"`, "kagent-gateway", "sbk_peer01…", "X-API-Key",
-		"https://peer.example.com/a2a/jsonrpc", "https://cards.example.com", "<code>bearer</code>", "claim", `href="/peers"`} {
+		"https://peer.example.com/a2a/jsonrpc", "https://cards.example.com/.well-known/agent-card.json", "<code>bearer</code>", "claim", `href="/peers"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("peer page missing %q", want)
 		}

@@ -37,7 +37,7 @@ func (s *wiringSender) Send(ctx context.Context, _ relay.Relay, _ int) (int, err
 
 func TestStartRelayWorkerWiring(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if w := startRelayWorker(context.Background(), config.Config{}, nil, &wiringRelayStore{}, metrics.New(metrics.Options{}), log); w != nil {
+	if w := startRelayWorker(context.Background(), config.Config{}, nil, &wiringRelayStore{}, metrics.New(metrics.Options{}), log, nil); w != nil {
 		t.Error("a nil sender must start no worker")
 	}
 
@@ -50,7 +50,7 @@ func TestStartRelayWorkerWiring(t *testing.T) {
 	}()
 	st := &wiringRelayStore{}
 	tr := startRelayWorker(ctx, config.Config{RelayQueueSize: 4, RelayWorkers: 1, RelayAttemptTimeout: time.Second, RelayMaxAttempts: 2},
-		s, st, mtr, log)
+		s, st, mtr, log, nil)
 	w := tr.Worker()
 	if w == nil || w.Enqueue(relay.Relay{PeerID: "peer-1", TodoID: "todo-1"}) == false {
 		t.Fatal("the worker was not started or did not accept a relay")
@@ -96,7 +96,7 @@ func TestStartRelayWorkerStopJoinsInFlightAttempt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tr := startRelayWorker(ctx, config.Config{RelayQueueSize: 4, RelayWorkers: 1, RelayAttemptTimeout: 5 * time.Second},
-		s, &wiringRelayStore{}, metrics.New(metrics.Options{}), log)
+		s, &wiringRelayStore{}, metrics.New(metrics.Options{}), log, nil)
 	w := tr.Worker()
 	if w == nil || !w.Enqueue(relay.Relay{PeerID: "peer-1", TodoID: "todo-1"}) {
 		t.Fatal("the worker was not started or did not accept a relay")

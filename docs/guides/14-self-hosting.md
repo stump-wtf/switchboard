@@ -46,7 +46,9 @@ Everything comes from the environment; `serve` takes no flags.
 | `SWITCHBOARD_WEBHOOK_RATE_RPS` | `10` | Per-client-IP refill rate (requests/second) of the inbound webhook throttle. Raise it if a producer's bursts outrun the bucket: a sender that never retries a `429` — Gitea deliveries among them — loses every event the limiter rejects. Per-webhook bucketing after signature verification is a tracked follow-up. Must be a positive integer. |
 | `SWITCHBOARD_WEBHOOK_BURST` | `20` | Per-client-IP bucket capacity of the same throttle: how many deliveries may arrive at once before throttling starts. Raise it together with the rate for a sender that files batches. Must be a positive integer. |
 | `SWITCHBOARD_NOTIFY_HOOK_MAX` | `5` | Per-endpoint ceiling on outbound notify hooks. `0` turns notify hooks off. Notify hooks also require `SWITCHBOARD_SECRET_ENCRYPTION_KEY`: without it, no hook can be created, because a hook secret is never stored in plaintext. |
-| `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks, and A2A peer Agent Card URLs and work URLs, may target despite the private-address rule. Off by default. **Read the warning below before setting it.** |
+| `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks may target despite the private-address rule. Off by default. Until `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` is set, A2A peer card fetches fall back to this list. **Read the warning below before setting it.** |
+| `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` | empty | Comma-separated CIDRs that A2A peer Agent Card fetches (registration and refresh) and the card's work URL may target despite the private-address rule. Off by default. Empty falls back to `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS`, so a deployment that set only the notify-hook list before peers existed keeps working; **the same warning applies**. |
+| `SWITCHBOARD_A2A_PEER_CARD_TTL` | `24h` | How stale a peer's cached Agent Card may be before its next use re-fetches it. A refresh that fails keeps the old card. Must be a positive duration. |
 | `SWITCHBOARD_RELAY_QUEUE_SIZE` | `1024` | Relays the agent-relay delivery queue holds per instance. A relay produced while it is full is dropped and counted; its todo stays pending and claimable. |
 | `SWITCHBOARD_RELAY_WORKERS` | `8` | Relays one instance delivers at once. |
 | `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` | `5s` | How long one relay attempt may take, connection to response headers. A slower peer is a timeout attempt and is retried. |
@@ -65,12 +67,18 @@ todos interrupted indefinitely). They are read while
 the service runs, so a change needs no restart. See
 [Attempt history](/guides/attempt-history#retention).
 
-:::danger `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` exposes those ranges to every tenant
-Notify hooks (and, through the same list, A2A peer registration) refuse private, loopback, link-local, unique-local, CGNAT and multicast targets, so an
-agent cannot aim Switchboard at your internal network. The allowlist lifts that for the ranges you
-list, **for every endpoint of every human on the instance**, not only yours. Use it only on a
-single-tenant or homelab install, and list the narrowest ranges that work: `127.0.0.1/32` for a
-receiver on the same host, or one LAN host's `/32`.
+:::danger `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` and `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` expose those ranges to every tenant
+Notify hooks and A2A peer card fetches (registering a peer, refreshing its card, and relaying work
+to the card's URL) refuse private, loopback, link-local, unique-local, CGNAT and multicast targets,
+so an agent cannot aim Switchboard at your internal network. Each allowlist lifts that for the
+ranges you list, **for every endpoint of every human on the instance**, not only yours. Use them
+only on a single-tenant or homelab install, and list the narrowest ranges that work: `127.0.0.1/32`
+for a receiver on the same host, or one LAN host's `/32`.
+
+The card-fetch list is its own setting so that opening a range for a LAN notify receiver does not
+silently admit LAN card URLs too. It is empty by default and then falls back to the notify-hook
+list, which is what deployments ran before the setting existed; set it explicitly (even to a
+narrower list) to split the two.
 
 - Loopback and link-local are opened only by an entry that lies wholly inside them, such as
   `127.0.0.1/32`. A broad entry like `0.0.0.0/0` never opens `127.0.0.1` or `169.254.169.254`.
@@ -201,6 +209,8 @@ network, use `sslmode=verify-full`.
 | `config: SWITCHBOARD_METRICS_TOKEN is N bytes; it must be at least 32 …` | The scrape token is too short. It must also be printable ASCII with no spaces. |
 | `config: SWITCHBOARD_NOTIFY_HOOK_MAX="…" must be a non-negative integer` | The notify-hook ceiling is not a whole number. Use `0` to turn notify hooks off. |
 | `config: SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS: … is not a CIDR range or IP address` | An allowlist entry is malformed. Use CIDRs such as `127.0.0.1/32`, separated by commas. |
+| `config: SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS: … is not a CIDR range or IP address` | Same, for the A2A card-fetch allowlist. |
+| `config: SWITCHBOARD_A2A_PEER_CARD_TTL="…" must be a positive duration …` | The card TTL is not a positive duration such as `24h`. Leave it unset for the default. |
 | `config: SWITCHBOARD_WEBHOOK_RATE_RPS="…" must be a positive integer …` | The inbound webhook throttle's refill rate is not a positive whole number. Leave it unset for the default (`10`). |
 | `config: SWITCHBOARD_RELAY_… must be …` | An agent-relay delivery setting is not a positive whole number (`QUEUE_SIZE`, `WORKERS`), a positive duration such as `5s` (`ATTEMPT_TIMEOUT`), or 1 to 3 (`MAX_ATTEMPTS`). Leave it unset for the default. |
 | `config: SWITCHBOARD_WEBHOOK_BURST="…" must be a positive integer …` | The inbound webhook throttle's burst is not a positive whole number. Leave it unset for the default (`20`). |

@@ -599,3 +599,269 @@ func TestPeersViewEscapesPeerSuppliedText(t *testing.T) {
 		}
 	}
 }
+
+// peerListed is the listing's health and card-provenance fields.
+type peerListed struct {
+	EndpointID     string  `json:"endpoint_id"`
+	Enabled        bool    `json:"enabled"`
+	DisabledReason *string `json:"disabled_reason"`
+	CardURL        string  `json:"card_url"`
+	FetchedAt      *string `json:"fetched_at"`
+	LastRefresh    *struct {
+		At      string `json:"at"`
+		Outcome string `json:"outcome"`
+		Error   string `json:"error"`
+	} `json:"last_refresh"`
+	Card struct {
+		URL string `json:"url"`
+	} `json:"card"`
+	AuthSecret any `json:"auth_secret"`
+}
+
+// SPEC-0039 REQ "Card Cache and Refresh": refresh_a2a_peer's API twin re-fetches the card through
+// the guarded fetch, so a moved work url is picked up; the listing shows the fetch time and the
+// outcome; a failed refresh answers with the OLD card and the recorded failure; nothing secret.
+func TestAPIRefreshPeerPicksUpAMovedCardAndRecordsFailures(t *testing.T) {
+	moved := false
+	failing := false
+	g := newPeerRig(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		switch {
+		case failing:
+			http.Error(w, "x", http.StatusServiceUnavailable)
+		case moved:
+			_, _ = io.WriteString(w, strings.ReplaceAll(cardJSON(), peerHost+"/a2a/jsonrpc", peerHost+"/moved/jsonrpc"))
+		default:
+			record(w, nil)
+		}
+	})
+	var got peerReg
+	decodePeer(t, apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody).Body.Bytes(), &got)
+	ep := got.Endpoint.ID
+
+	listed := func() peerListed {
+		var out []peerListed
+		decodePeer(t, apiCall(t, g.r, http.MethodGet, "/api/v1/peers", g.bearer, "").Body.Bytes(), &out)
+		if len(out) != 1 {
+			t.Fatalf("listed %d peers, want 1", len(out))
+		}
+		return out[0]
+	}
+	before := listed()
+	if !before.Enabled || before.DisabledReason != nil || before.CardURL == "" || before.FetchedAt == nil || before.LastRefresh != nil {
+		t.Fatalf("a fresh peer lists as %+v", before)
+	}
+
+	// Refresh: the card's url moved upstream and is picked up.
+	moved = true
+	var refreshed peerListed
+	decodePeer(t, apiCall(t, g.r, http.MethodPost, "/api/v1/peers/"+ep+"/refresh", g.bearer, "").Body.Bytes(), &refreshed)
+	if refreshed.Card.URL != "https://"+peerHost+"/moved/jsonrpc" || refreshed.LastRefresh == nil || refreshed.LastRefresh.Outcome != "ok" {
+		t.Fatalf("refresh = %+v", refreshed)
+	}
+	// By slug too, like GET.
+	if r := apiCall(t, g.r, http.MethodPost, "/api/v1/peers/"+got.Endpoint.Slug+"/refresh", g.bearer, ""); r.Code != http.StatusOK {
+		t.Errorf("refresh by slug %q: %d %s", got.Endpoint.Slug, r.Code, r.Body.String())
+	}
+	// The write bucket refills at 5/s: give the test's own POSTs room, like a human would have.
+	time.Sleep(time.Second)
+
+	// A failed refresh keeps the old card and records the failure; the peer keeps serving.
+	failing = true
+	var failed peerListed
+	rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers/"+ep+"/refresh", g.bearer, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("failed-refresh POST: %d %s\nlog: %s", rec.Code, rec.Body.String(), g.log.String())
+	}
+	decodePeer(t, rec.Body.Bytes(), &failed)
+	if rec.Code != http.StatusOK || failed.Card.URL != "https://"+peerHost+"/moved/jsonrpc" || !failed.Enabled {
+		t.Errorf("a failed refresh: %d %+v", rec.Code, failed)
+	}
+	if failed.LastRefresh == nil || failed.LastRefresh.Outcome != "failed" || !strings.Contains(failed.LastRefresh.Error, "503") {
+		t.Errorf("the failure was not recorded: %+v", failed.LastRefresh)
+	}
+	if after := listed(); after.LastRefresh.Outcome != "failed" || after.Card.URL != "https://"+peerHost+"/moved/jsonrpc" {
+		t.Errorf("the listing after a failed refresh = %+v", after)
+	}
+
+	// No secret anywhere on a read surface, and the fetch's refusal text never carries the URL.
+	for _, body := range []string{rec.Body.String()} {
+		if strings.Contains(body, "peer-secret-token-7f3a") || strings.Contains(body, got.Endpoint.Token) {
+			t.Errorf("a read surface carries a secret: %s", body)
+		}
+	}
+
+	// Another operator's refresh is the same 404 as an unknown peer.
+	other, _ := mintSession(t, g.st, g.ctx, "test|peer-other", "Other", "o@example.com")
+	otherBearer := mintOperatorBearer(t, g.st, g.ctx, other.ID, "cid-peer-other")
+	if r := apiCall(t, g.r, http.MethodPost, "/api/v1/peers/"+ep+"/refresh", otherBearer, ""); r.Code != http.StatusNotFound {
+		t.Errorf("another operator refreshes the peer: %d", r.Code)
+	}
+	if g.hits < 2 {
+		t.Errorf("the card server saw %d fetches; the refreshes never went through the guard", g.hits)
+	}
+	// The refresh dials with the stored descriptor: the secret reaches the card server (the rig
+	// records the Authorization header of every fetch) and no log line.
+	if !strings.Contains(g.authz, "peer-secret-token-7f3a") {
+		t.Errorf("the refresh did not carry the stored descriptor: %q", g.authz)
+	}
+	if log := g.log.String(); strings.Contains(log, "peer-secret-token-7f3a") || strings.Contains(log, got.Endpoint.Token) ||
+		strings.Contains(log, "/card") {
+		t.Errorf("the log carries a secret or a card URL across register and refresh:\n%s", log)
+	}
+}
+
+// SPEC-0039 REQ "Peer Health and Visibility": a peer whose cached card no longer projects lists
+// enabled = false with a reason, and the secret is never on the listing.
+func TestAPIListPeersShowsDisabledReasonAndNoSecret(t *testing.T) {
+	g := newPeerRig(t, nil, record)
+	var got peerReg
+	decodePeer(t, apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody).Body.Bytes(), &got)
+	// A card with no work url cannot be relayed to: it is still the human's endpoint, but disabled.
+	if err := g.st.StoreA2APeerCard(g.ctx, got.Endpoint.ID, store.AgentCardCache{
+		Card: json.RawMessage(`{"name":"kagent-gateway"}`), SourceURL: "http://" + peerHost + "/card",
+		FetchedAt: time.Now().Add(time.Hour).UTC(),
+	}); err != nil {
+		t.Fatalf("store a card without a url: %v", err)
+	}
+	body := apiCall(t, g.r, http.MethodGet, "/api/v1/peers", g.bearer, "").Body.String()
+	var out []peerListed
+	decodePeer(t, []byte(body), &out)
+	if len(out) != 1 || out[0].Enabled || out[0].DisabledReason == nil || *out[0].DisabledReason != "card_invalid" {
+		t.Fatalf("a peer with an unusable card lists as %s", body)
+	}
+	if strings.Contains(body, "peer-secret-token-7f3a") || strings.Contains(body, got.Endpoint.Token) {
+		t.Errorf("the listing carries a secret: %s", body)
+	}
+	one := apiCall(t, g.r, http.MethodGet, "/api/v1/peers/"+got.Endpoint.ID, g.bearer, "").Body.String()
+	if !strings.Contains(one, `"enabled":false`) || !strings.Contains(one, `"card_invalid"`) {
+		t.Errorf("GET one peer = %s", one)
+	}
+}
+
+// The TTL trigger at next use: a card staler than the TTL is re-fetched when the human lists
+// their peers, and a fresh one is not.
+func TestAPIListPeersRefreshesAStaleCardAtNextUse(t *testing.T) {
+	// The refresher's fetcher has its own "peer", so the refresh is told apart from registration.
+	hits, skew := 0, true
+	cardSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		_, _ = io.WriteString(w, strings.ReplaceAll(cardJSON(), peerHost+"/a2a/jsonrpc", peerHost+"/moved/jsonrpc"))
+	}))
+	t.Cleanup(cardSrv.Close)
+	// The card URL registration stores is the rig's host; the refresh dials the refresher's seam.
+	g := newPeerRig(t, func(d *routerDeps) {
+		d.peerRefresh = &a2a.Refresher{
+			Store: d.st, WorkGuard: d.peerGuard, TTL: time.Hour,
+			// The clock starts two TTLs ahead (the card is stale), then returns to real time.
+			Now: func() time.Time {
+				if skew {
+					return time.Now().Add(2 * time.Hour)
+				}
+				return time.Now()
+			},
+			Fetcher: &a2a.CardFetcher{
+				Validator: push.New(push.WithAllowHTTP(true), push.WithResolver(peerResolver{})),
+				Connect: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					var dl net.Dialer
+					return dl.DialContext(ctx, network, strings.TrimPrefix(cardSrv.URL, "http://"))
+				},
+			},
+		}
+	}, record)
+	var got peerReg
+	decodePeer(t, apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody).Body.Bytes(), &got)
+	if got.Card.URL != "https://"+peerHost+"/a2a/jsonrpc" || hits != 0 {
+		t.Fatalf("registration: card %q, refresh hits %d", got.Card.URL, hits)
+	}
+	// The clock is two TTLs ahead, so the card is stale: listing the peers is the "next use".
+	var out []peerListed
+	decodePeer(t, apiCall(t, g.r, http.MethodGet, "/api/v1/peers", g.bearer, "").Body.Bytes(), &out)
+	if len(out) != 1 || out[0].Card.URL != "https://"+peerHost+"/moved/jsonrpc" {
+		t.Fatalf("a stale card was not refreshed at next use: %+v", out)
+	}
+	if out[0].LastRefresh == nil || out[0].LastRefresh.Outcome != "ok" || hits != 1 {
+		t.Errorf("refresh = %+v hits %d", out[0].LastRefresh, hits)
+	}
+	// Back on real time the refreshed card (fetched "now") is fresh: no further fetch.
+	skew = false
+	apiCall(t, g.r, http.MethodGet, "/api/v1/peers/"+got.Endpoint.ID, g.bearer, "")
+	if hits != 1 {
+		t.Errorf("a fresh card was re-fetched at the next use (%d hits)", hits)
+	}
+}
+
+// The board's peer page: it shows the card URL, the fetch time, the health and the last refresh,
+// and its form re-fetches the card through the API's one refresh path. A failed refresh re-renders
+// the page with the reason and the OLD card; neither carries a secret. Governing: SPEC-0039 REQ
+// "Card Cache and Refresh", REQ "Peer Health and Visibility".
+func TestPeersViewRefreshesTheCardAndShowsWhyWhenItFails(t *testing.T) {
+	moved, failing := false, false
+	g := newPeerRig(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		switch {
+		case failing:
+			http.Error(w, "x", http.StatusServiceUnavailable)
+		case moved:
+			_, _ = io.WriteString(w, strings.ReplaceAll(cardJSON(), peerHost+"/a2a/jsonrpc", peerHost+"/moved/jsonrpc"))
+		default:
+			record(w, nil)
+		}
+	})
+	aliceHuman, alice := mintSession(t, g.st, g.ctx, "test|peers-refresh", "Alice", "a@example.com")
+	page := getAs(t, g.r, alice, "/peers")
+	csrf := scrapeCSRF(t, page.Body.String())
+	res := peerForm(g.r, alice, url.Values{"csrf_token": {csrf}, "card_url": {"http://" + peerHost + "/card"}}, true)
+	if res.Code != http.StatusCreated {
+		t.Fatalf("POST /peers: %d %s", res.Code, res.Body.String())
+	}
+	peers, _ := g.st.ListA2APeers(g.ctx, aliceHuman.ID)
+	id := peers[0].EndpointID
+	if body := getAs(t, g.r, alice, "/peers/"+id).Body.String(); !strings.Contains(body, `action="/peers/`+id+`/refresh"`) ||
+		!strings.Contains(body, `data-sb-peer-health="enabled"`) || !strings.Contains(body, "never refreshed") ||
+		!strings.Contains(body, peerHost+"/card") {
+		t.Errorf("the peer page lacks the card's provenance or the refresh form: %.600s", body)
+	}
+
+	refresh := func() string {
+		req := httptest.NewRequest(http.MethodPost, "/peers/"+id+"/refresh", strings.NewReader(url.Values{"csrf_token": {csrf}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: alice})
+		rec := httptest.NewRecorder()
+		g.r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST refresh: %d %s", rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	// No CSRF: refused.
+	if rec := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/peers/"+id+"/refresh", strings.NewReader(""))
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: alice})
+		rec := httptest.NewRecorder()
+		g.r.ServeHTTP(rec, req)
+		return rec
+	}(); rec.Code < 400 {
+		t.Errorf("a refresh without a CSRF token: %d", rec.Code)
+	}
+
+	moved = true
+	if body := refresh(); !strings.Contains(body, peerHost+"/moved/jsonrpc") || !strings.Contains(body, "card refreshed") {
+		t.Errorf("a successful refresh's page: %.600s", body)
+	}
+	failing = true
+	body := refresh()
+	if !strings.Contains(body, "could not be refreshed") || !strings.Contains(body, "status 503") ||
+		!strings.Contains(body, peerHost+"/moved/jsonrpc") || !strings.Contains(body, `data-sb-peer-health="enabled"`) {
+		t.Errorf("a failed refresh's page does not keep the card and name the reason: %.600s", body)
+	}
+	// The listing shows the outcome too, and no page carries a secret.
+	if body := getAs(t, g.r, alice, "/peers").Body.String(); !strings.Contains(body, "refresh failed") {
+		t.Errorf("the Peers view lacks the refresh outcome: %.600s", body)
+	}
+	_, bob := mintSession(t, g.st, g.ctx, "test|peers-refresh-bob", "Bob", "b@example.com")
+	req := httptest.NewRequest(http.MethodPost, "/peers/"+id+"/refresh", strings.NewReader(url.Values{"csrf_token": {scrapeCSRF(t, getAs(t, g.r, bob, "/peers").Body.String())}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: bob})
+	if rec := httptest.NewRecorder(); func() bool { g.r.ServeHTTP(rec, req); return rec.Code != http.StatusNotFound }() {
+		t.Errorf("another operator refreshes the peer: %d", rec.Code)
+	}
+}

@@ -158,9 +158,21 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		log.Warn("notify hooks unavailable", "reason", "SWITCHBOARD_SECRET_ENCRYPTION_KEY is empty",
 			"impact", "create_notify_hook and rotate_notify_hook are refused; a hook secret is never stored in plaintext")
 	}
+	if cfg.A2ACardFetchAllowCIDRs != "" {
+		// Its own list, set or not beside the notify-hook one: same blast radius, same warning. (The
+		// fallback case is warned below, under the notify-hook line that would understate it.)
+		log.Warn("a2a peer card fetch SSRF allowlist is set", "cidrs", cfg.A2ACardFetchAllowCIDRs,
+			"impact", "every tenant can point a peer card URL at these ranges")
+	}
 	if len(hookAllow) > 0 {
 		log.Warn("notify hook SSRF allowlist is set", "cidrs", cfg.NotifyHookAllowCIDRs,
 			"impact", "every tenant can point a notify hook at these ranges")
+		if cfg.A2ACardFetchAllowCIDRs == "" {
+			// The fallback (config.CardFetchAllowCIDRs): say so, because the line above understates
+			// what the list opens once peers exist.
+			log.Warn("a2a peer card fetches use the notify-hook SSRF allowlist",
+				"impact", "every tenant can also point a peer card URL at these ranges; set SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS to split them")
+		}
 	}
 	if cfg.PushAllowHTTP {
 		log.Warn("plain http push and notify hook targets are allowed", "reason", "SWITCHBOARD_PUSH_ALLOW_HTTP=1",
@@ -221,15 +233,23 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// The agent-relay trigger and its delivery worker (SPEC-0040 REQ-1, REQ-4) branch at the same
 	// ready hook, beside the dispatcher, and stop on this same lifecycle context. Its sender is the
 	// message/send POST (SPEC-0040 REQ-2), behind the same SSRF guard the notify hooks use.
-	relayTrigger := startRelayWorker(ctx, cfg, relayPoster(cfg.BaseURL, hookValidator, st), st, mtr, log)
-
+	// A delivery failure against a peer is the third card-refresh trigger (SPEC-0039 REQ "Card
+	// Cache and Refresh"): the peer may have moved, and its card is where the new url would be.
+	// peerGuard is also handed to the router, so its registration path refreshes through the
+	// very guard the relay failed against.
+	peerGuard := newPeerGuard(cfg, log)
+	cardRefresher := newPeerRefresher(st, peerGuard, nil, cfg, log)
+	relayTrigger := startRelayWorker(ctx, cfg, relayPoster(cfg.BaseURL, hookValidator, st), st, mtr, log,
+		refreshAfterRelayFailure(cardRefresher, log))
 	r := newRouter(routerDeps{
-		st:    st,
-		cfg:   cfg,
-		authr: authr,
-		webh:  webh,
-		ing:   ing,
-		mcp:   mcph,
+		st:          st,
+		peerGuard:   peerGuard,
+		peerRefresh: cardRefresher,
+		cfg:         cfg,
+		authr:       authr,
+		webh:        webh,
+		ing:         ing,
+		mcp:         mcph,
 		// The A2A task surface (ADR-0021, SPEC-0018) authenticates against the SAME vended-endpoint
 		// credential the MCP surface uses — *store.Store satisfies both EndpointStore interfaces, so an
 		// A2A call and an MCP call resolve a credential identically.
@@ -329,6 +349,9 @@ type routerDeps struct {
 	peerGuard *push.Validator
 	// peerFetch overrides the API's card fetcher wholesale (the dial seam); nil builds it on the guard.
 	peerFetch *a2a.CardFetcher
+	// peerRefresh overrides the card refresher wholesale (api_a2a_peers.go). Nil builds it on the
+	// guard, the fetcher and the configured TTL.
+	peerRefresh *a2a.Refresher
 }
 
 // newRouter builds the full switchboard route table. Route grouping is the security baseline:
@@ -472,7 +495,20 @@ func newRouter(d routerDeps) chi.Router {
 	// Run already refuses to start on a malformed list, so a parse failure here (a bare test
 	// router) keeps the guard without the allowlist rather than failing the route table.
 	api.peerGuard = d.peerGuard
+	if api.peerGuard == nil {
+		api.peerGuard = newPeerGuard(d.cfg, d.log)
+	}
 	api.peerFetch = d.peerFetch
+	api.peerRefresh = d.peerRefresh
+	if api.peerRefresh == nil {
+		api.peerRefresh = newPeerRefresher(d.st, api.peerGuard, api.peerFetcher(), d.cfg, d.log)
+	}
+	// The SPEC-0039 peer verbs (mcp/a2a_peers.go) ride the API's own register/list/refresh paths.
+	if d.mcp != nil {
+		d.mcp.SetPeerManager(api.peerManagerFor())
+	}
+	// The board's refresh form and its TTL check ride the API's one refresh path.
+	d.webh.SetPeerRefresher(api.peerRefresh)
 	// The board's register form rides the API's one registration path (web.PeerRegistrar), so
 	// the two surfaces cannot disagree about what a registration is.
 	d.webh.SetPeerRegistrar(func(ctx context.Context, humanID string, req web.PeerRegistrationRequest) (web.PeerRegistrationResult, error) {
@@ -499,17 +535,6 @@ func newRouter(d routerDeps) chi.Router {
 			AuthScheme: out.AuthScheme, AuthSecret: out.AuthSecret,
 		}, nil
 	})
-	if api.peerGuard == nil {
-		allow, err := push.ParseCIDRList(d.cfg.NotifyHookAllowCIDRs)
-		if err != nil {
-			d.log.Warn("peer card SSRF allowlist not applied", "err", err)
-		}
-		api.peerGuard = push.New(
-			push.WithAllowHTTP(d.cfg.PushAllowHTTP),
-			push.WithAllowCIDRs(allow...),
-			push.WithOwnListenAddrs(d.cfg.Addr),
-		)
-	}
 	r.Mount("/api/v1", api.Routes())
 
 	// Native A2A task RPC surface (ADR-0021; SPEC-0018) mounted per vended endpoint at
@@ -714,6 +739,9 @@ func newRouter(d routerDeps) chi.Router {
 		prr.Use(humanRL.postMiddleware)
 		prr.Use(d.authr.RequireCSRF)
 		prr.Post("/peers", d.webh.RegisterPeer)
+		// The peer page's refresh form re-fetches the card through the API's one refresh path (SPEC-0039
+		// REQ "Card Cache and Refresh"): same session + CSRF group, body cap and limiter.
+		prr.Post("/peers/{id}/refresh", d.webh.RefreshPeer)
 	})
 
 	// Quarantine actions (SPEC-0026 REQ-9, REQ-7): release, discard, and trust-this-actor-and-release.
@@ -1027,6 +1055,61 @@ func startNotifyDispatcher(ctx context.Context, st notifyDispatchStore, v *push.
 // and records what an attempt produced, and switchboard's own base URL, which the per-relay
 // callback URL the peer is given is built from. It is a function of its inputs so a test proves the
 // wiring rather than a sender it built itself. Governing: SPEC-0040 REQ-2, REQ-3.
+// newPeerGuard builds the SSRF guard every peer card fetch and every card's work url go through:
+// the operator's http opt-in, listen addresses, and the card-fetch CIDR allowlist — its own
+// setting, falling back to the notify-hook list so no deployment changes on upgrade
+// (config.CardFetchAllowCIDRs). Run already refuses to start on a malformed list, so a parse
+// failure here (a bare test router) keeps the guard without the allowlist.
+func newPeerGuard(cfg config.Config, log *slog.Logger) *push.Validator {
+	allow, err := push.ParseCIDRList(cfg.CardFetchAllowCIDRs())
+	if err != nil {
+		log.Warn("peer card SSRF allowlist not applied", "err", err)
+	}
+	return push.New(
+		push.WithAllowHTTP(cfg.PushAllowHTTP),
+		push.WithAllowCIDRs(allow...),
+		push.WithOwnListenAddrs(cfg.Addr),
+	)
+}
+
+// newPeerRefresher builds the card refresher from the operator's configuration: the same guarded
+// fetch registration uses, the same guard for a refreshed card's work url, and the card TTL
+// (SWITCHBOARD_A2A_PEER_CARD_TTL). Governing: SPEC-0039 REQ "Card Cache and Refresh".
+func newPeerRefresher(st *store.Store, guard *push.Validator, fetch *a2a.CardFetcher, cfg config.Config, log *slog.Logger) *a2a.Refresher {
+	if fetch == nil {
+		fetch = &a2a.CardFetcher{Validator: guard}
+	}
+	return &a2a.Refresher{
+		Fetcher:   fetch,
+		Store:     st,
+		WorkGuard: guard,
+		TTL:       cfg.A2APeerCardTTL,
+		Log:       log,
+	}
+}
+
+// refreshAfterRelayFailure is the relay worker's OnDelivery (relay.Delivery, once per finished
+// relay, after its last attempt): a relay that was NOT delivered re-fetches the peer's card, on the
+// theory that a stale card is a dead peer. It is one fetch per failed relay and nothing feeds back
+// into relay, so a dead peer costs one card fetch per relay it loses and cannot spin. A delivered
+// relay refreshes nothing. The fetch runs off the worker goroutine and off its context, so the
+// worker never waits on a card server, under its own bound. Governing: SPEC-0039 REQ "Card Cache and
+// Refresh".
+func refreshAfterRelayFailure(cardRefresher *a2a.Refresher, log *slog.Logger) func(relay.Delivery) {
+	return func(dl relay.Delivery) {
+		if dl.Delivered || cardRefresher == nil {
+			return
+		}
+		go func(endpointID string) {
+			fctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if _, err := cardRefresher.Refresh(fctx, endpointID, ""); err != nil {
+				log.Warn("a2a peer card refresh after delivery failure", "endpoint_id", endpointID)
+			}
+		}(dl.EndpointID)
+	}
+}
+
 func relayPoster(baseURL string, v *push.Validator, st *store.Store) *relay.Poster {
 	return &relay.Poster{Validator: v, Store: st, CallbackBaseURL: baseURL}
 }
@@ -1045,13 +1128,13 @@ type relayStore interface {
 // A nil sender (no SSRF guard could be built) means nothing can be relayed, so nothing starts,
 // nothing subscribes and no series are created. It is split out of Run so a test drives the real wiring rather than a trigger
 // it built itself. Governing: SPEC-0040 REQ-1, REQ-4, REQ-9.
-func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, st relayStore, mtr *metrics.Metrics, log *slog.Logger) *relay.Trigger {
+func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, st relayStore, mtr *metrics.Metrics, log *slog.Logger, onDelivery func(relay.Delivery)) *relay.Trigger {
 	if sender == nil {
 		return nil
 	}
 	mtr.InitRelaySeries()
 	w := relay.New(relay.Options{
-		Sender: sender, Log: log, Metrics: mtr,
+		Sender: sender, Log: log, Metrics: mtr, OnDelivery: onDelivery,
 		QueueSize: cfg.RelayQueueSize, Workers: cfg.RelayWorkers, AttemptTimeout: cfg.RelayAttemptTimeout,
 		MaxAttempts: cfg.RelayMaxAttempts,
 	})

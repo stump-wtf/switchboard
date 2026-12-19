@@ -99,6 +99,9 @@ type Handler struct {
 	// registerPeer is the ONE registration path (the operator API's), handed in by the router
 	// (SetPeerRegistrar). Nil leaves the register form answering "unavailable".
 	registerPeer PeerRegistrar
+	// peerRefresh re-fetches a peer's cached card (peers.go): on the board's request and when the
+	// card is staler than the TTL at a view. Nil until SetPeerRefresher.
+	peerRefresh PeerRefresher
 }
 
 // SetEndpointRevokedHook registers fn to observe successful endpoint revocations. Wire it before
