@@ -188,7 +188,13 @@ type A2APeer struct {
 	// header name.
 	AuthScheme string
 	AuthHeader string
+	// Refresh is how the last refresh went: nil on a peer registered but never refreshed (the
+	// registration fetch is then the card's whole history).
+	Refresh *CardRefresh
 }
+
+// RefreshedBy refresh reports whether the card was last refreshed successfully. It is a method so
+// a nil Refresh reads "never refreshed" without a nil check at every call site.
 
 // setTransportTx is the transaction-scoped half of SetEndpointTransportForHuman: it sets
 // the marker on an endpoint the caller has just created inside tx, with no ownership predicate
@@ -212,15 +218,19 @@ const a2aPeerColumns = `e.id::text, ag.id::text, ag.name, e.slug, e.credential_p
 	COALESCE(ag.runtime_meta->'a2a'->>'card_url', ''),
 	NULLIF(ag.runtime_meta->'a2a'->>'fetched_at', '')::timestamptz,
 	COALESCE(ag.runtime_meta->'a2a'->'auth'->>'scheme', ''),
-	COALESCE(ag.runtime_meta->'a2a'->'auth'->>'header', '')`
+	COALESCE(ag.runtime_meta->'a2a'->'auth'->>'header', ''),
+	ag.runtime_meta->'a2a'->'refresh'`
 
 func scanA2APeer(row pgx.Row) (A2APeer, error) {
 	var p A2APeer
 	err := row.Scan(&p.EndpointID, &p.AgentID, &p.Name, &p.Slug, &p.CredentialPrefix, &p.ScopeQueues, &p.ScopeVerbs,
 		&p.State, &p.Transport, &p.CreatedAt, &p.Card, &p.SourceURL, &p.FetchedAt,
-		&p.AuthScheme, &p.AuthHeader)
+		&p.AuthScheme, &p.AuthHeader, &p.Refresh)
 	if p.ScopeQueues == nil {
 		p.ScopeQueues = []string{}
+	}
+	if err == nil && p.Refresh != nil && (p.Refresh.At.IsZero() || p.Refresh.Outcome != CardRefreshOK && p.Refresh.Outcome != CardRefreshFailed) {
+		return A2APeer{}, fmt.Errorf("store: scan a2a peer: malformed card refresh state")
 	}
 	return p, err
 }
@@ -266,17 +276,45 @@ func (s *Store) A2APeerForHuman(ctx context.Context, endpointID, ownerHumanID st
 	return p, nil
 }
 
+// A2APeerByID returns one peer by its ENDPOINT id with NO owner predicate, for code that holds only
+// the endpoint a delivery names (the relay's post-failure card refresh). It is never a read
+// surface: callers answer for a human go through A2APeerForHuman.
+func (s *Store) A2APeerByID(ctx context.Context, endpointID string) (A2APeer, error) {
+	p, err := scanA2APeer(s.pool.QueryRow(ctx, `
+		SELECT `+a2aPeerColumns+`
+		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
+		WHERE e.id = $1 AND e.transport = 'a2a'`, endpointID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return A2APeer{}, ErrNotFound
+	}
+	if err != nil {
+		return A2APeer{}, fmt.Errorf("store: get a2a peer by id: %w", err)
+	}
+	return p, nil
+}
+
 // PeerAuthForHuman opens a peer's auth descriptor for an outbound call to it: the plaintext
 // secret, for the caller about to dial. Keyed by the peer's endpoint id and scoped to its owner.
 // A peer with no descriptor is a zero PeerAuthSecret and no error. Like a notify-hook secret, a
 // descriptor that is not sealed ciphertext is refused (ErrSecretNotSealed): nothing in this
 // package writes one.
 func (s *Store) PeerAuthForHuman(ctx context.Context, endpointID, ownerHumanID string) (PeerAuthSecret, error) {
+	// The ownership check first: another human's endpoint is ErrNotFound before anything is opened.
+	if _, err := s.A2APeerForHuman(ctx, endpointID, ownerHumanID); err != nil {
+		return PeerAuthSecret{}, err
+	}
+	return s.OpenPeerAuth(ctx, endpointID)
+}
+
+// OpenPeerAuth is PeerAuthForHuman with no owner predicate, for the caller that already holds the
+// endpoint a delivery named: the card refresher (internal/a2a.Refresher), which re-fetches the card
+// with the peer's descriptor. It is never a read surface for a human.
+func (s *Store) OpenPeerAuth(ctx context.Context, endpointID string) (PeerAuthSecret, error) {
 	var stored *string
 	err := s.pool.QueryRow(ctx, `
 		SELECT ag.runtime_meta->'a2a'->'auth'->>'secret'
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
-		WHERE e.id = $1 AND ag.owner_human_id = $2 AND e.transport = 'a2a'`, endpointID, ownerHumanID,
+		WHERE e.id = $1 AND e.transport = 'a2a'`, endpointID,
 	).Scan(&stored)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PeerAuthSecret{}, ErrNotFound
@@ -297,9 +335,18 @@ func (s *Store) PeerAuthForHuman(ctx context.Context, endpointID, ownerHumanID s
 	if err != nil {
 		return PeerAuthSecret{}, fmt.Errorf("store: open peer auth secret: %w", err)
 	}
-	p, err := s.A2APeerForHuman(ctx, endpointID, ownerHumanID)
+	p, err := s.A2APeerByID(ctx, endpointID)
 	if err != nil {
 		return PeerAuthSecret{}, err
 	}
 	return PeerAuthSecret{Scheme: p.AuthScheme, Header: p.AuthHeader, Secret: plaintext}, nil
+}
+
+// PeerForRefresh is the refresher's peer read: scoped to the human when ownerHumanID is set, by
+// endpoint id alone when it is empty (internal/a2a.Refresher).
+func (s *Store) PeerForRefresh(ctx context.Context, endpointID, ownerHumanID string) (A2APeer, error) {
+	if ownerHumanID == "" {
+		return s.A2APeerByID(ctx, endpointID)
+	}
+	return s.A2APeerForHuman(ctx, endpointID, ownerHumanID)
 }

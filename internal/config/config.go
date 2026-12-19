@@ -142,6 +142,21 @@ type Config struct {
 	// (SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS)
 	// Governing: SPEC-0024 REQ-3, design.md "Private ranges are an operator bound, off by default".
 	NotifyHookAllowCIDRs string
+	// A2ACardFetchAllowCIDRs is the operator's comma-separated CIDR allowlist exempting ranges from
+	// the SSRF guard for A2A peer CARD FETCHES (registering a peer, refreshing its card) and for the
+	// card's work url the relay POSTs to. It has the same shape, bounds and blast radius as
+	// NotifyHookAllowCIDRs — every tenant may point a card URL at the listed ranges — but it is a
+	// separate setting, because a list opened for a LAN notify receiver should not silently admit
+	// LAN card URLs too. Empty (the default) falls back to SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS, so
+	// an upgrade changes no deployment's behaviour.
+	// (SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRs)
+	// Governing: ADR-0059, SPEC-0039 REQ "Peer Registration", REQ "Card Cache and Refresh".
+	A2ACardFetchAllowCIDRs string
+	// A2APeerCardTTL is how long a peer's cached Agent Card is served before its next use
+	// re-fetches it. Unset means DefaultA2APeerCardTTL.
+	// (SWITCHBOARD_A2A_PEER_CARD_TTL)
+	// Governing: SPEC-0039 REQ "Card Cache and Refresh".
+	A2APeerCardTTL time.Duration
 	// notifyHookMaxRaw keeps the env value so Validate can reject a malformed one instead of
 	// silently applying the default to a typo.
 	notifyHookMaxRaw string
@@ -206,7 +221,9 @@ const (
 	DefaultRelayQueueSize      = 1024
 	DefaultRelayWorkers        = 8
 	DefaultRelayAttemptTimeout = 5 * time.Second
-	DefaultRelayMaxAttempts    = 3
+	// DefaultA2APeerCardTTL is how stale a peer's cached card may be before the next use re-fetches it.
+	DefaultA2APeerCardTTL   = 24 * time.Hour
+	DefaultRelayMaxAttempts = 3
 )
 
 // DefaultWebhookRateRPS and DefaultWebhookBurst are the inbound webhook limiter's per-client-IP
@@ -346,6 +363,16 @@ func parsePositiveDuration(raw string, def time.Duration) time.Duration {
 	return d
 }
 
+// CardFetchAllowCIDRs is the CIDR list the A2A card-fetch guard exempts: the card fetch's own
+// setting when it names one, else the notify-hook list, so a deployment that set only
+// SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRs before peers existed keeps working.
+func (c Config) CardFetchAllowCIDRs() string {
+	if c.A2ACardFetchAllowCIDRs != "" {
+		return c.A2ACardFetchAllowCIDRs
+	}
+	return c.NotifyHookAllowCIDRs
+}
+
 // Validate rejects configuration that must fail startup rather than run degraded. It never echoes
 // a secret value into its error.
 func (c Config) Validate() error {
@@ -363,7 +390,14 @@ func (c Config) Validate() error {
 		}
 	}
 	if _, err := push.ParseCIDRList(c.NotifyHookAllowCIDRs); err != nil {
-		return fmt.Errorf("config: SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS: %w", err)
+		return fmt.Errorf("config: SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRs: %w", err)
+	}
+	if _, err := push.ParseCIDRList(c.A2ACardFetchAllowCIDRs); err != nil {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS: %w", err)
+	}
+	if c.A2APeerCardTTL < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_PEER_CARD_TTL=%q must be a positive duration such as 24h (the default is %s)",
+			os.Getenv("SWITCHBOARD_A2A_PEER_CARD_TTL"), DefaultA2APeerCardTTL)
 	}
 	if c.RelayQueueSize < 0 {
 		return fmt.Errorf("config: SWITCHBOARD_RELAY_QUEUE_SIZE=%q must be a positive integer (relays held per instance; the default is %d)", c.relayRaw["SWITCHBOARD_RELAY_QUEUE_SIZE"], DefaultRelayQueueSize)

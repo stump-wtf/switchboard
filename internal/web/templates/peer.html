@@ -22,16 +22,34 @@
     <dt class="sb-microlabel">Endpoint</dt><dd class="sb-mono">{{$d.Peer.ID}}</dd>
     <dt class="sb-microlabel">Credential</dt><dd class="sb-mono"><code>{{$d.Peer.CredentialPrefix}}…</code> · revealed once at registration</dd>
     <dt class="sb-microlabel">Auth descriptor</dt><dd class="sb-mono"><code>{{$d.Peer.AuthScheme}}</code>{{if and $d.Peer.AuthHeader (ne $d.Peer.AuthScheme "none")}} · header <code>{{$d.Peer.AuthHeader}}</code>{{end}} · secret never shown</dd>
+    <dt class="sb-microlabel">Health</dt><dd>{{if $d.Peer.Enabled}}<span class="sb-chip sb-chip--hook-on" data-sb-peer-health="enabled">enabled</span>{{else}}<span class="sb-chip sb-chip--hook-off" data-sb-peer-health="disabled">disabled · {{$d.Peer.DisabledReason}}</span>{{end}}</dd>
   </dl>
 </section>
 
 <section class="sb-card" aria-label="Cached card">
   <h2 class="sb-modal__title">Cached agent card</h2>
-  <p class="sb-muted">Cached verbatim from <span class="sb-mono">{{$d.FetchedHost}}</span>. Refresh lands in a following story.</p>
+  <p class="sb-muted">Cached verbatim from <span class="sb-mono">{{$d.FetchedURL}}</span>.</p>
+  {{if $d.Notice}}<p class="sb-form-error{{if not $d.NoticeIsError}} sb-muted{{end}}" role="status" data-sb-peer-refresh-notice>{{$d.Notice}}</p>{{end}}
   <dl class="sb-epcard__meta">
+    <dt class="sb-microlabel">Card URL</dt><dd class="sb-mono">{{$d.FetchedURL}}</dd>
+    <dt class="sb-microlabel">Card fetched</dt><dd class="sb-mono">{{if $d.Peer.FetchedAt}}{{$d.Peer.FetchedAt}}{{else}}unknown{{end}}</dd>
+    <dt class="sb-microlabel">Last refresh</dt><dd>{{if $d.Peer.LastRefresh}}{{$d.Peer.LastRefresh}}{{else}}never refreshed{{end}}</dd>
     <dt class="sb-microlabel">Work URL</dt><dd class="sb-mono">{{$d.WorkURL}}</dd>
     {{if $d.SecurityNames}}<dt class="sb-microlabel">Card security schemes</dt><dd class="sb-mono">{{range $d.SecurityNames}}<code>{{.}}</code> {{end}}</dd>{{end}}
   </dl>
+</section>
+
+<section class="sb-card" aria-label="Refresh card">
+  <h2 class="sb-modal__title">Refresh the card</h2>
+  {{if $d.RefreshUnavailable}}
+  <p class="sb-help">card refresh is unavailable on this instance</p>
+  {{else}}
+  <form method="post" action="/peers/{{$d.Peer.ID}}/refresh" data-sb-peer-refresh>
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <button class="sb-btn" type="submit">Refresh card</button>
+    <p class="sb-help">re-fetches the card from its URL; if that fails the cached card is kept</p>
+  </form>
+  {{end}}
 </section>
 
 <section class="sb-card" aria-label="Granted scope">

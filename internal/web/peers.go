@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -82,6 +83,34 @@ type PeerRegistrationResult struct {
 // nil leaves the form answering "unavailable" and the view listing only.
 func (h *Handler) SetPeerRegistrar(fn PeerRegistrar) { h.registerPeer = fn }
 
+// PeerRefresher re-fetches a peer's cached card (internal/a2a.Refresher): on the human's request,
+// and when the card is staler than the TTL at this view. It is the operator API's refresh path,
+// handed in by the router so the board and the API cannot disagree.
+type PeerRefresher interface {
+	Refresh(ctx context.Context, endpointID, ownerHumanID string) (a2a.RefreshResult, error)
+	EnsureFresh(ctx context.Context, endpointID, ownerHumanID string) (a2a.RefreshResult, bool)
+}
+
+// SetPeerRefresher installs the card refresh path. Before it is called the board lists only and
+// the refresh form answers unavailable.
+func (h *Handler) SetPeerRefresher(fn PeerRefresher) { h.peerRefresh = fn }
+
+// peerRefreshText is the caller-safe line a listing shows for the last refresh: "" when the peer
+// was never refreshed.
+func peerRefreshText(r *store.CardRefresh) string {
+	if r == nil {
+		return ""
+	}
+	at := r.At.UTC().Format(time.RFC3339)
+	if r.Outcome == store.CardRefreshOK {
+		return "refreshed " + at
+	}
+	if r.Error == "" {
+		return "refresh failed " + at
+	}
+	return "refresh failed " + at + " · " + r.Error
+}
+
 // peerCardView is one peer row: the endpoint it IS, plus what its card says. No secret field by
 // construction; the descriptor appears as its scheme name (SPEC-0039 REQ "Peer Auth Descriptor").
 type peerCardView struct {
@@ -98,6 +127,14 @@ type peerCardView struct {
 	AuthHeader       string // the api_key header name (not a secret)
 	CredentialPrefix string
 	DetailURL        string
+	// Enabled and DisabledReason mirror the listing's health (SPEC-0039 REQ "Peer Health and
+	// Visibility"): the endpoint is active and the card projects a work url.
+	Enabled        bool
+	DisabledReason string // "" when enabled
+	// FetchedAt is when the stored card was fetched (RFC 3339; "" on a row with no card).
+	FetchedAt string
+	// LastRefresh is how the last refresh went ("" when never refreshed).
+	LastRefresh string
 }
 
 // peersView is the render model for templates/peers.html.
@@ -123,8 +160,14 @@ type peerDetail struct {
 	Verbs         []string
 	WorkURL       string // the card's url, shown to its owner
 	FetchedHost   string
+	FetchedURL    string // the card URL: scheme, host and path — never its query
 	Transport     string
 	SecurityNames []string
+	// Notice is the line the refresh form's POST answers with (fixed prose, no secret).
+	Notice        string
+	NoticeIsError bool
+	// RefreshUnavailable: no refresher wired (a bare handler), so the form explains rather than fails.
+	RefreshUnavailable bool
 }
 
 // peerCardFrom projects a stored peer. The card is projected here (never rewritten), and a cached
@@ -133,7 +176,14 @@ func peerCardFrom(p store.A2APeer) peerCardView {
 	v := peerCardView{
 		ID: p.EndpointID, Slug: p.Slug, Name: p.Name, State: p.State, Queues: p.ScopeQueues,
 		AuthScheme: p.AuthScheme, AuthHeader: p.AuthHeader, CredentialPrefix: p.CredentialPrefix,
-		DetailURL: "/peers/" + p.EndpointID, CardHost: urlHost(p.SourceURL),
+		DetailURL: "/peers/" + p.EndpointID, CardHost: urlHost(p.SourceURL), Enabled: true,
+	}
+	if p.FetchedAt != nil {
+		v.FetchedAt = p.FetchedAt.UTC().Format(time.RFC3339)
+	}
+	v.LastRefresh = peerRefreshText(p.Refresh)
+	if p.State != "active" {
+		v.DisabledReason = "revoked"
 	}
 	if v.AuthScheme == "" {
 		v.AuthScheme = a2a.PeerAuthNone
@@ -143,7 +193,10 @@ func peerCardFrom(p store.A2APeer) peerCardView {
 		for _, s := range card.Skills {
 			v.Skills = append(v.Skills, s.ID)
 		}
+	} else if v.DisabledReason == "" {
+		v.DisabledReason = "card has no usable work url"
 	}
+	v.Enabled = v.DisabledReason == ""
 	return v
 }
 
@@ -243,6 +296,13 @@ func (h *Handler) renderPeers(w http.ResponseWriter, r *http.Request, human *sto
 			h.log.Warn("peers list", "err", err)
 		}
 		for _, p := range peers {
+			// A card staler than the TTL is re-fetched at this use; the view never fails on it.
+			if h.peerRefresh != nil {
+				h.peerRefresh.EnsureFresh(r.Context(), p.EndpointID, human.ID)
+				if after, err := h.store.A2APeerForHuman(r.Context(), p.EndpointID, human.ID); err == nil {
+					p = after
+				}
+			}
 			cards = append(cards, peerCardFrom(p))
 		}
 	}
@@ -258,24 +318,94 @@ func (h *Handler) renderPeers(w http.ResponseWriter, r *http.Request, human *sto
 // signed-in human does not own is a 404 that says nothing about why. Requires human.
 func (h *Handler) PeerPage(w http.ResponseWriter, r *http.Request) {
 	human, _ := auth.FromContext(r.Context())
-	p, err := h.store.A2APeerForHuman(r.Context(), chi.URLParam(r, "id"), human.ID)
+	p, err := h.peerPageFresh(r, human.ID, chi.URLParam(r, "id"))
 	if err != nil {
 		h.notFoundOr(w, err)
 		return
 	}
 	hp := &human
+	h.renderPeerPage(w, r, hp, p, a2a.RefreshResult{})
+}
+
+// renderPeerPage draws the per-peer page. res is the refresh the POST just ran, if any: a failed
+// one is the page's error line, a successful one its notice naming what changed.
+func (h *Handler) renderPeerPage(w http.ResponseWriter, r *http.Request, human *store.Human, p store.A2APeer, res a2a.RefreshResult) {
 	d := peerDetail{Peer: peerCardFrom(p), Verbs: p.ScopeVerbs, Transport: p.Transport,
-		WorkURL: peerWorkURL(p), FetchedHost: urlHost(p.SourceURL)}
+		WorkURL: peerWorkURL(p), FetchedHost: urlHost(p.SourceURL), FetchedURL: peerCardURL(p),
+		RefreshUnavailable: h.peerRefresh == nil}
 	if card, err := a2a.ProjectPeerCard(p.Card); err == nil {
 		for name := range card.SecuritySchemes {
 			d.SecurityNames = append(d.SecurityNames, name)
 		}
 	}
-	sh, _ := h.buildShell(r.Context(), "peers", hp)
+	switch {
+	case res.Refresh.Outcome == store.CardRefreshFailed:
+		d.Notice, d.NoticeIsError = "the card could not be refreshed; the cached card is kept · "+res.Refresh.Error, true
+	case res.Changed:
+		d.Notice = "card refreshed " + res.Refresh.At.UTC().Format(time.RFC3339)
+	}
+	sh, _ := h.buildShell(r.Context(), "peers", human)
 	h.render(w, "peer", view{
-		Title: "Peer · " + d.Peer.Name, Human: hp, CSRF: auth.CSRFFromContext(r.Context()),
+		Title: "Peer · " + d.Peer.Name, Human: human, CSRF: auth.CSRFFromContext(r.Context()),
 		Shell: sh, PeerDetail: &d,
 	})
+}
+
+// peerPageFresh reads the peer for its page, re-fetching its card first when it is staler than
+// the TTL (SPEC-0039 REQ "Card Cache and Refresh": the page is a use). A refresh that fails keeps
+// the old card, so the page still renders.
+func (h *Handler) peerPageFresh(r *http.Request, humanID, id string) (store.A2APeer, error) {
+	p, err := h.store.A2APeerForHuman(r.Context(), id, humanID)
+	if err != nil || h.peerRefresh == nil {
+		return p, err
+	}
+	if res, ok := h.peerRefresh.EnsureFresh(r.Context(), p.EndpointID, humanID); !ok || !res.Changed {
+		return p, nil
+	}
+	if after, aerr := h.store.A2APeerForHuman(r.Context(), p.EndpointID, humanID); aerr == nil {
+		return after, nil
+	}
+	return p, nil
+}
+
+// RefreshPeer handles the peer page's refresh form (POST /peers/{id}): one guarded re-fetch of the
+// card, then the page with the outcome inline. A failed refresh is NOT an error page — the old
+// card is kept and the page says so. Requires human + CSRF (the router's group).
+// Governing: SPEC-0039 REQ "Card Cache and Refresh".
+func (h *Handler) RefreshPeer(w http.ResponseWriter, r *http.Request) {
+	human, _ := auth.FromContext(r.Context())
+	id := chi.URLParam(r, "id")
+	p, err := h.store.A2APeerForHuman(r.Context(), id, human.ID)
+	if err != nil {
+		h.notFoundOr(w, err)
+		return
+	}
+	if h.peerRefresh == nil {
+		http.Error(w, "peer refresh is unavailable on this instance", http.StatusServiceUnavailable)
+		return
+	}
+	res, err := h.peerRefresh.Refresh(r.Context(), p.EndpointID, human.ID)
+	if err != nil {
+		// The refresher logs ids and the class only; the reason never reaches a log line here.
+		h.log.Error("peer refresh failed", "endpoint_id", p.EndpointID)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if p, err = h.store.A2APeerForHuman(r.Context(), p.EndpointID, human.ID); err != nil {
+		h.notFoundOr(w, err)
+		return
+	}
+	h.renderPeerPage(w, r, &human, p, res)
+}
+
+// peerCardURL is the card URL for the owner's peer page: scheme, host and path — a query is
+// where a peer may put a token, so it is never rendered.
+func peerCardURL(p store.A2APeer) string {
+	u, err := url.Parse(p.SourceURL)
+	if err != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host + u.Path
 }
 
 // peerWorkURL is the card's work url for the owner's peer page: scheme, host and path.

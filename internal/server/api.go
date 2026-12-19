@@ -65,6 +65,10 @@ type apiHandler struct {
 	// peerFetch overrides the card fetcher's dial step, so a DB suite can reach a local listener
 	// after the guard has approved a public address. Nil is the production fetcher.
 	peerFetch *a2a.CardFetcher
+	// peerRefresh re-fetches a peer's cached card: on request, when staler than the TTL at next use,
+	// and after a delivery failure (api_a2a_peers.go). Nil leaves refresh answering unavailable and
+	// the TTL check off.
+	peerRefresh *a2a.Refresher
 	// rules is the rule-management code the MCP rule verbs also run (internal/manage), driven here by
 	// the calling human (api_webhooks.go). Its Router is the MCP handler's sandbox when one is wired
 	// (newRouter), and unavailable otherwise. Governing: SPEC-0035 REQ "Shared Implementation With MCP".
@@ -169,6 +173,7 @@ func (a *apiHandler) Routes() chi.Router {
 		// Registering a peer is an operator write that makes switchboard an outbound HTTP client:
 		// same write bucket, same 64 KiB cap (SPEC-0039 "Rate Limiting", "Request Body Size Limits").
 		r.Post("/peers", a.RegisterPeer)
+		r.Post("/peers/{ref}/refresh", a.RefreshPeer)
 	})
 	a.webhookRoutes(r)
 	return r
