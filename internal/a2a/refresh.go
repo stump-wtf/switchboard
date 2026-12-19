@@ -44,6 +44,8 @@ type PeerCardStore interface {
 	StoreA2APeerCard(ctx context.Context, endpointID string, cache store.AgentCardCache) error
 	// RecordA2APeerCardRefreshFailure records a failed refresh, leaving the card in place.
 	RecordA2APeerCardRefreshFailure(ctx context.Context, endpointID string, refresh store.CardRefresh) error
+	// ReenableA2APeerRelay lifts the relay's disable of a peer (SPEC-0040 REQ-5).
+	ReenableA2APeerRelay(ctx context.Context, endpointID string) error
 }
 
 // RefreshResult is how one refresh went. On failure Changed is false and Error is the caller-safe
@@ -56,6 +58,10 @@ type RefreshResult struct {
 	Card PeerCard
 	// Refresh is the outcome, as the listings show it.
 	Refresh store.CardRefresh
+	// Reenabled: this refresh was a human's (refresh_a2a_peer, the API's POST) and it lifted the
+	// relay's disable of the peer (SPEC-0040 REQ-5). A refresh that runs on its own — the TTL at
+	// use, or a delivery failure — never re-enables: only a successful manual action does.
+	Reenabled bool
 }
 
 // Refresher re-fetches peers' cards. Construct it once and share it; it is safe for concurrent use.
@@ -208,7 +214,18 @@ func (r *Refresher) refresh(ctx context.Context, endpointID, ownerHumanID string
 		return RefreshResult{}, fmt.Errorf("a2a: refresh peer card: %w", werr)
 	}
 	r.log().Info("a2a peer card refreshed", "endpoint_id", peer.EndpointID)
-	return RefreshResult{EndpointID: peer.EndpointID, Changed: true, Card: fetched.Card, Refresh: *cache.Refresh}, nil
+	res := RefreshResult{EndpointID: peer.EndpointID, Changed: true, Card: fetched.Card, Refresh: *cache.Refresh}
+	// A peer the relay disabled is re-enabled by a SUCCESSFUL manual refresh and nothing else
+	// (SPEC-0040 REQ-5): ownerHumanID is set only when a human asked. The write comes after the
+	// card's, so a peer is never re-enabled onto a card the refresh failed to replace.
+	if ownerHumanID != "" {
+		if err := r.Store.ReenableA2APeerRelay(ctx, peer.EndpointID); err != nil {
+			return RefreshResult{}, fmt.Errorf("a2a: refresh peer card: re-enable relay: %w", err)
+		}
+		res.Reenabled = true
+		r.log().Info("a2a peer relay re-enabled by refresh", "endpoint_id", peer.EndpointID)
+	}
+	return res, nil
 }
 
 func (r *Refresher) log() *slog.Logger {
