@@ -1,0 +1,149 @@
+package relay
+
+// The relay-held claim (SPEC-0040 REQ-1, the amendment). Before its first attempt the relay claims
+// the todo in the peer endpoint's scope under a relay claimant identity, so the peer's work runs
+// against a `claimed` todo like any worker's and the callback frames (REQ-3) can close it through
+// the store's existing transitions. A todo the relay cannot claim is somebody else's — a session
+// that pulled it with the peer's credential, or a terminal or interrupt state — and is sent for by
+// nobody. Every path by which a relay ends without being delivered gives the claim back, so the
+// todo is `pending` and claimable by pull and by the next wake: all attempts failed, the delivery
+// queue was full, or the worker was stopped before it could attempt.
+//
+// The claim is held in the store, not in process memory: it is the todo's owner column, so a
+// callback on another instance or after a restart finds it by the todo alone. It carries no lease
+// token; the claimant identity is the fence.
+//
+// Governing: ADR-0060 ("The relay holds the claim"), SPEC-0040 REQ-1, REQ-4.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/stump-wtf/switchboard/internal/lease"
+	"github.com/stump-wtf/switchboard/internal/store"
+)
+
+// RelayClaimant is the owner the relay claims under: the claimant identity of every relay-held
+// claim, whatever instance or peer endpoint it is for. It is a fixed label rather than a per-relay
+// one because a callback resolves its claim through the store and must be able to name it.
+const RelayClaimant = "relay"
+
+// releaseTimeout bounds the store write that gives a failed relay's claim back. It runs on a fresh
+// context, since the one the relay ran on is usually cancelled by then.
+const releaseTimeout = 5 * time.Second
+
+// TriggerStore is the slice of the store the trigger needs. *store.Store satisfies it.
+type TriggerStore interface {
+	// RelayPeer resolves the peer behind an endpoint: ErrNotFound unless it is a live `a2a`
+	// endpoint with a cached card `url`.
+	RelayPeer(ctx context.Context, endpointID string) (store.RelayPeer, error)
+	ClaimTodoWith(ctx context.Context, endpointID, id, owner string, o store.ClaimOpts) (store.Todo, store.ClaimedAttempt, error)
+	ReleaseTodoWith(ctx context.Context, endpointID, id, owner string, r store.Report) (store.Todo, error)
+	HeartbeatTodoWith(ctx context.Context, endpointID, id, owner string, ttl time.Duration, tokenHash []byte) (store.Todo, error)
+}
+
+// prepare resolves one staged todo: is its endpoint a peer, and can the relay hold the todo? Only
+// then is a relay handed to the delivery worker. Every other outcome is quiet by design — the todo
+// is `pending` and the queue loses nothing (REQ-1's lossless contract).
+func (t *Trigger) prepare(ctx context.Context, n notice) {
+	todo := n.todo
+	// The transport branch (ADR-0060 "Transport selection"): an `mcp` endpoint, or one that is gone,
+	// is not a relay target. The doorbell has already been rung for it by the same commit.
+	peer, err := t.opts.Store.RelayPeer(ctx, todo.EndpointID)
+	if errors.Is(err, store.ErrNotFound) {
+		return
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			t.log.Error("agent relay: resolve peer", "endpoint", todo.EndpointID, "todo", todo.ID, "err", err)
+		}
+		return
+	}
+	ttl := t.opts.ClaimTTL
+	if ttl <= 0 {
+		ttl = lease.TTL(0, peer.DefaultLeaseTTLSeconds)
+	}
+	claimed, _, err := t.opts.Store.ClaimTodoWith(ctx, todo.EndpointID, todo.ID, RelayClaimant,
+		store.ClaimOpts{TTL: ttl, Claimant: RelayClaimant})
+	if err != nil {
+		// ErrConflict: claimed by another owner (a session that pulled it first), terminal, or
+		// interrupt. ErrNotFound: gone. Either way it is not the relay's to send for.
+		if ctx.Err() == nil && !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrNotFound) {
+			t.log.Error("agent relay: claim", "peer", peer.AgentID, "endpoint", todo.EndpointID, "todo", todo.ID, "err", err)
+		}
+		return
+	}
+	r := Relay{
+		PeerID: peer.AgentID, EndpointID: todo.EndpointID, TodoID: todo.ID, Queue: todo.Queue, URL: peer.URL,
+		Work: WorkItem{
+			TodoID: todo.ID, Queue: todo.Queue, Kind: todo.Kind, Source: todo.Source, Title: todo.Title,
+			RoutingTrace: todo.RoutingTrace, WorkOrder: todo.WorkOrder, Payload: todo.Payload,
+			Attempt: claimed.Attempt,
+		},
+	}
+	// REQ-4: the hand-off never blocks. A full delivery queue sheds the relay, and a shed relay
+	// must not keep its claim: the todo goes straight back to pending.
+	if !t.opts.Worker.Enqueue(r) {
+		reason := "queue_full"
+		if t.opts.Worker.Stopped() {
+			reason = "shutdown"
+		}
+		t.release(r, reason)
+	}
+}
+
+// onDelivery gives back the claim of a relay the worker finished without delivering — every
+// attempt failed, or a status REQ-4 does not retry. A delivered relay keeps its claim: the peer's
+// frames heartbeat it and close it (REQ-3), and a peer that never calls back is recovered by the
+// lease reaper, which re-queues the todo and re-fires the relay with the next attempt.
+func (t *Trigger) onDelivery(d Delivery) {
+	if d.Delivered {
+		return
+	}
+	t.release(Relay{PeerID: d.PeerID, EndpointID: d.EndpointID, TodoID: d.TodoID}, d.Result)
+}
+
+// onAbandon gives back the claim of a relay the worker dropped without an outcome at shutdown.
+func (t *Trigger) onAbandon(r Relay) {
+	t.release(r, "shutdown")
+}
+
+// release returns a relay-held claim to pending, recording why on the attempt it opened. A release
+// that finds the todo no longer claimed by the relay — the reaper re-queued it, or a frame closed
+// it — is ErrConflict and changes nothing, which is the right outcome.
+func (t *Trigger) release(r Relay, reason string) {
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	summary := fmt.Sprintf("relay not delivered: %s", reason)
+	if _, err := t.opts.Store.ReleaseTodoWith(ctx, r.EndpointID, r.TodoID, RelayClaimant, store.Report{Summary: summary}); err != nil {
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+			return
+		}
+		t.log.Warn("agent relay: release claim", "peer", r.PeerID, "endpoint", r.EndpointID, "todo", r.TodoID, "err", err)
+		return
+	}
+	t.log.Info("agent relay released its claim", "peer", r.PeerID, "endpoint", r.EndpointID, "todo", r.TodoID, "reason", reason)
+}
+
+// HeartbeatClaim extends the lease of the claim the relay holds on todoID for endpointID, for the
+// callback's `working`, `submitted` and artifact frames (REQ-1, REQ-3). It resolves the claim
+// through the store, so it works on any instance; a todo the relay does not hold is ErrConflict
+// and a frame that cannot satisfy the claim is answered 409 and leaves the todo alone. The lease
+// is extended by the same TTL the claim took.
+func (t *Trigger) HeartbeatClaim(ctx context.Context, endpointID, todoID string) (store.Todo, error) {
+	return t.opts.Store.HeartbeatTodoWith(ctx, endpointID, todoID, RelayClaimant, t.claimTTL(ctx, endpointID), nil)
+}
+
+// claimTTL is the lease a claim or heartbeat of the relay takes for endpointID.
+func (t *Trigger) claimTTL(ctx context.Context, endpointID string) time.Duration {
+	if t.opts.ClaimTTL > 0 {
+		return t.opts.ClaimTTL
+	}
+	peer, err := t.opts.Store.RelayPeer(ctx, endpointID)
+	if err != nil {
+		return lease.DefaultTTL
+	}
+	return lease.TTL(0, peer.DefaultLeaseTTLSeconds)
+}

@@ -44,6 +44,7 @@ var quarantineAllowlist = map[string]string{
 	"SetTodoDoorbellHook":       "hook registration, no todo access (fireDoorbell refuses quarantine itself)",
 	"SetTodoTransitionHook":     "hook registration, no todo access",
 	"SetTodoReadyHook":          "hook registration, no todo access (fireReady refuses quarantine itself)",
+	"AddTodoReadyHook":          "hook registration, no todo access (fireReady refuses quarantine itself)",
 	"SetTodoRequeuedHook":       "hook registration, no todo access",
 	"SetTodoDeadLetteredHook":   "hook registration, no todo access (fireDeadLettered refuses quarantine itself)",
 	"ListLaneItems":             "the owner's Board lanes",

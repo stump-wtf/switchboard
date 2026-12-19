@@ -15,6 +15,22 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **Agent relays fire from the ready hook and hold the claim on the peer's behalf.** A todo pinned to
+  an `a2a` endpoint now branches at the store's ready hook, the same committed-transition seam and
+  SPEC-0011 sender gate the channel doorbell and notify hooks use: a verified (or token-trust) delivery
+  that creates or re-queues it is relayed, whether or not any MCP session is attached, while an unverified
+  delivery, a deduped redelivery and a heartbeat re-ring produce none, and an `mcp` endpoint still only
+  rings the doorbell. Before the first attempt the relay claims the todo in the peer endpoint's scope
+  under a `relay` claimant identity, so a todo a session already pulled is left to that session and a
+  todo the relay cannot claim is sent for by nobody. A relay whose every attempt fails, that is dropped
+  from a full queue, or that is cut off by shutdown gives its claim back, leaving the todo `pending` and
+  claimable; `working` and artifact frames heartbeat the claim through the relay trigger; lease expiry
+  re-queues and re-fires with the attempt count. The store's ready hook accepts more than one subscriber
+  (`AddTodoReadyHook`), the relay worker joins its in-flight attempt on shutdown, and nothing is relayed
+  yet in a stock build, since the `message/send` sender is still unimplemented (#648). See
+  [SPEC-0040](docs/openspec/specs/agent-relay/spec.md) and
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #641.
+
 - **Agent relays get a bounded delivery queue, worker, config and metrics.** The delivery half of
   the agent relay (SPEC-0040, ADR-0060) lands without a caller yet: a new `internal/relay` worker
   hands each relay to a per-instance in-process queue and gives it at most 3 attempts on a ~1s/~5s

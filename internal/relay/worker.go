@@ -9,10 +9,10 @@
 //   - Retry: the classification of REQ-4 (retry.go).
 //   - Persistence: none. The worker writes no table; a restart loses in-flight relays and nothing
 //     else. What a finished relay means for the todo (the claim it holds, REQ-1) is its caller's
-//     business, reached through OnDelivery.
+//     business, reached through OnDelivery and OnAbandon.
 //
-// This story ships the worker and no caller: nothing enqueues yet, and the Sender is the seam the
-// message/send POST plugs into.
+// The caller is the Trigger (trigger.go): it enqueues only a relay whose todo it claimed on the
+// peer's behalf (claim.go). The Sender is the seam the message/send POST plugs into.
 //
 // Governing: ADR-0060, SPEC-0040 REQ-4, REQ-7, REQ-9; design.md "Delivery is best-effort and off the
 // ingest path".
@@ -75,14 +75,15 @@ type Relay struct {
 
 // Delivery is the outcome of one relay, after all its attempts.
 type Delivery struct {
-	PeerID    string
-	TodoID    string
-	MessageID string
-	Delivered bool
-	Attempts  int
-	Status    *int   // the last HTTP status, nil when the attempt failed before a response
-	Result    string // the last attempt's result (Result*)
-	Err       error  // the last attempt's classified error; nil when delivered
+	PeerID     string
+	EndpointID string // the peer endpoint the relay is for; with TodoID it names the claim it held
+	TodoID     string
+	MessageID  string
+	Delivered  bool
+	Attempts   int
+	Status     *int   // the last HTTP status, nil when the attempt failed before a response
+	Result     string // the last attempt's result (Result*)
+	Err        error  // the last attempt's classified error; nil when delivered
 }
 
 // Metrics is the SPEC-0040 REQ-7 counter seam; *metrics.Metrics satisfies it and is nil-safe.
@@ -124,6 +125,10 @@ type Options struct {
 	OnDelivery func(Delivery)
 	// OnDrop observes a relay dropped before any attempt.
 	OnDrop func()
+	// OnAbandon observes a relay that leaves the worker with no outcome because it was stopped:
+	// one still queued at shutdown, or one a worker picked up and could not attempt. It is how a
+	// caller that held something on the relay's behalf (the claim, SPEC-0040 REQ-1) gives it back.
+	OnAbandon func(Relay)
 }
 
 // Worker owns the bounded queue and its delivery goroutines.
@@ -133,6 +138,14 @@ type Worker struct {
 	queue   chan Relay
 	dropped atomic.Int64
 	started atomic.Bool
+	// stop cancels Run's delivery goroutines and running ends when they have all returned, so
+	// Stop can wait for an in-flight attempt. Both exist once Run has been called.
+	stop    chan struct{}
+	running chan struct{}
+	// exited is set, under enqueueMu, once Run has returned; Enqueue holds the read side so a
+	// relay can never land in a queue nobody will drain.
+	enqueueMu sync.RWMutex
+	exited    bool
 }
 
 // New builds a worker; Run starts it.
@@ -160,38 +173,68 @@ func New(o Options) *Worker {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Worker{opts: o, log: log, queue: make(chan Relay, o.QueueSize)}
+	return &Worker{opts: o, log: log, queue: make(chan Relay, o.QueueSize), stop: make(chan struct{}), running: make(chan struct{})}
 }
 
 // Dropped reports how many relays were dropped before any attempt.
 func (w *Worker) Dropped() int64 { return w.dropped.Load() }
 
 // Enqueue hands a relay to the workers. It never blocks and never fails the caller: it runs on the
-// ingest path (REQ-4). A full queue drops the relay: counted, and logged with the peer and todo ids
-// only, never the URL. It returns whether the relay was queued.
+// ingest path (REQ-4). A full queue — or a worker that has stopped — drops the relay: counted, and
+// logged with the peer and todo ids only, never the URL. It returns whether the relay was queued;
+// a caller holding something on the relay's behalf gives it back when it was not.
 func (w *Worker) Enqueue(r Relay) bool {
+	w.enqueueMu.RLock()
+	defer w.enqueueMu.RUnlock()
+	if w.exited {
+		w.drop(r, "stopped")
+		return false
+	}
 	select {
 	case w.queue <- r:
 		return true
 	default:
-		w.dropped.Add(1)
-		w.opts.Metrics.RelayRelay(OutcomeDropped)
-		if w.opts.OnDrop != nil {
-			w.opts.OnDrop()
-		}
-		w.log.Warn("agent relay dropped", "reason", "queue_full", "peer", r.PeerID, "todo", r.TodoID)
+		w.drop(r, "queue_full")
 		return false
 	}
 }
 
-// Run starts the delivery goroutines and blocks until ctx is done and every one has returned.
-// Cancelling ctx aborts in-flight attempts through their context and ends any pending backoff
-// wait, so shutdown is bounded by one attempt's teardown. Nothing is persisted, so an abandoned
-// relay is simply lost. Run may be called once.
+// Stopped reports whether Run has returned, so nothing Enqueue accepts would be delivered.
+func (w *Worker) Stopped() bool {
+	w.enqueueMu.RLock()
+	defer w.enqueueMu.RUnlock()
+	return w.exited
+}
+
+// drop counts a relay shed before any attempt.
+func (w *Worker) drop(r Relay, reason string) {
+	w.dropped.Add(1)
+	w.opts.Metrics.RelayRelay(OutcomeDropped)
+	if w.opts.OnDrop != nil {
+		w.opts.OnDrop()
+	}
+	w.log.Warn("agent relay dropped", "reason", reason, "peer", r.PeerID, "todo", r.TodoID)
+}
+
+// Run starts the delivery goroutines and blocks until Stop is called (or ctx is done) and every
+// one has returned, then refuses further Enqueue. A worker that is mid-relay finishes what it can: cancelling aborts in-flight
+// attempts through their context and ends any pending backoff wait, so shutdown is bounded by one
+// attempt's teardown. Nothing is persisted, so an abandoned relay is simply lost — reported
+// through OnAbandon, with every relay still queued. Run may be called once.
 func (w *Worker) Run(ctx context.Context) {
+	defer close(w.running)
 	if !w.started.CompareAndSwap(false, true) {
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-w.stop:
+		}
+		cancel()
+	}()
 	var wg sync.WaitGroup
 	for i := 0; i < w.opts.Workers; i++ {
 		wg.Add(1)
@@ -208,6 +251,42 @@ func (w *Worker) Run(ctx context.Context) {
 		}()
 	}
 	wg.Wait()
+	// Nothing is delivering any more, so whatever is left in the queue will never be attempted.
+	// Under the write side of enqueueMu, so no relay can slip in behind the drain.
+	w.enqueueMu.Lock()
+	defer w.enqueueMu.Unlock()
+	w.exited = true
+	for {
+		select {
+		case r := <-w.queue:
+			w.abandon(r)
+		default:
+			return
+		}
+	}
+}
+
+// Stop ends Run and blocks until it has returned: no attempt is in flight and no relay is left
+// queued when it does. It is safe to call more than once and from any goroutine, and it returns
+// at once when Run was never called. Nothing may Enqueue after Stop, or the relay is queued for
+// a worker that has stopped; the trigger that owns the worker sequences the two.
+func (w *Worker) Stop() {
+	if !w.started.Load() {
+		return // never ran, so nothing is in flight
+	}
+	select {
+	case <-w.stop:
+	default:
+		close(w.stop)
+	}
+	<-w.running
+}
+
+// abandon reports a relay that leaves the worker without an outcome.
+func (w *Worker) abandon(r Relay) {
+	if w.opts.OnAbandon != nil {
+		w.opts.OnAbandon(r)
+	}
 }
 
 // Deliver runs one relay's attempts synchronously and returns its outcome. It is what a worker
@@ -218,23 +297,30 @@ func (w *Worker) Deliver(ctx context.Context, r Relay) Delivery {
 }
 
 // deliver runs one relay's attempts. A shutdown mid-relay abandons it: no attempt is sent after ctx
-// is done, and an abandoned relay has no outcome to count (nothing is persisted, REQ-4).
+// is done, and an abandoned relay has no outcome to count (nothing is persisted, REQ-4). Every
+// abandoned relay — never attempted, caught between attempts, or cut off mid-attempt — is reported
+// through OnAbandon: that report is the only way a caller holding something on its behalf (the
+// relay-held claim, REQ-1) learns it has no outcome.
 func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 	if r.MessageID == "" {
 		r.MessageID = newMessageID()
 	}
-	out := Delivery{PeerID: r.PeerID, TodoID: r.TodoID, MessageID: r.MessageID}
+	out := Delivery{PeerID: r.PeerID, EndpointID: r.EndpointID, TodoID: r.TodoID, MessageID: r.MessageID}
 	for attempt := 1; attempt <= w.opts.MaxAttempts && ctx.Err() == nil; attempt++ {
 		if attempt > 1 && !sleepCtx(ctx, jitter(w.opts.Backoff[min(attempt-2, len(w.opts.Backoff)-1)])) {
-			return out // shutting down: abandon
+			w.abandon(r) // an attempt was sent, but the shutdown ended the relay with no outcome
+			return out
 		}
 		start := time.Now()
 		attemptCtx, cancel := context.WithTimeout(ctx, w.opts.AttemptTimeout)
 		status, err := send(attemptCtx, w.opts.Sender, r, attempt)
 		cancel()
-		if ctx.Err() != nil {
-			return out // shutdown, not a peer failure: nothing to count
+		if err != nil && ctx.Err() != nil {
+			w.abandon(r) // cut off with no answer from the peer: reported, so what the relay held goes back
+			return out   // shutdown cut the attempt short: not a peer failure, nothing to count
 		}
+		// An attempt the sender finished is counted for what it was, even at shutdown: the peer
+		// has the relay, and a caller holding its claim must hear that it was delivered.
 		result, classed, retry := classify(ctx, status, err)
 		out.Attempts, out.Result, out.Err = attempt, result, classed
 		out.Status = nil
@@ -258,7 +344,8 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 		}
 	}
 	if out.Attempts == 0 {
-		return out // stopped before anything was sent: no attempt, so no outcome
+		w.abandon(r) // stopped before anything was sent: no attempt, so no outcome
+		return out
 	}
 	if out.Delivered {
 		w.opts.Metrics.RelayRelay(OutcomeDelivered)
