@@ -268,7 +268,8 @@ const cardCacheWriteSQL = `
 		CASE WHEN ag.runtime_meta->'a2a'->'auth' IS NULL THEN '{}'::jsonb
 		     ELSE jsonb_build_object('auth', ag.runtime_meta->'a2a'->'auth') END || $N::jsonb, true)
 	WHERE (SELPRED)
-		-- A fetch older than the stored card is discarded: last successful fetch wins.
+		-- A fetch older than the stored card is discarded: last successful fetch wins. The same
+		-- instant (cut to microseconds above) is a legitimate replace, not an older fetch.
 		AND (ag.runtime_meta->'a2a'->>'fetched_at' IS NULL
 			OR (ag.runtime_meta->'a2a'->>'fetched_at')::timestamptz <= $T::timestamptz)`
 
@@ -278,6 +279,11 @@ func (s *Store) writeAgentCardCache(ctx context.Context, cache AgentCardCache, s
 	if err := validateAgentCardCache(cache); err != nil {
 		return err
 	}
+	// Postgres keeps microseconds. The fetch time travels twice — as jsonb text inside the envelope
+	// and as the comparison's parameter — so it is cut to microseconds HERE: text with nanoseconds
+	// is rounded on the way in while the parameter is truncated, and the same instant would read as
+	// "older than itself" and be discarded.
+	cache.FetchedAt = cache.FetchedAt.Truncate(time.Microsecond)
 	envelope, err := json.Marshal(cache)
 	if err != nil {
 		return fmt.Errorf("store: encode agent card cache: %w", err)
