@@ -71,7 +71,7 @@ func TestRelayStateMigration(t *testing.T) {
 	if err == nil || !errors.As(err, &pgErr) || pgErr.Code != "23505" {
 		t.Fatalf("a second todo took the same token hash: %v", err)
 	}
-	_, err = pool.Exec(ctx, `UPDATE todos SET a2a_task_id = repeat('a', 1025) WHERE id = 'td_relay_a'`)
+	_, err = pool.Exec(ctx, `UPDATE todos SET a2a_task_id = repeat('a', 257) WHERE id = 'td_relay_a'`)
 	if err == nil || !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "todos_a2a_task_id_check" {
 		t.Fatalf("an oversize task id passed the CHECK: %v", err)
 	}
