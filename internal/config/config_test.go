@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFromEnvDefaults(t *testing.T) {
@@ -160,6 +161,41 @@ func TestNotifyHookMax(t *testing.T) {
 		if err := cfg.Validate(); (err == nil) != tc.ok {
 			t.Errorf("%s: Validate() = %v, want ok=%v", name, err, tc.ok)
 		}
+	}
+}
+
+// TestA2ACardFetchAllowCIDRs: the card-fetch allowlist is its own setting, empty by default, and
+// falls back to the notify-hook list so an upgrade changes no deployment (SPEC-0039 REQ "Peer
+// Registration"). A malformed entry or TTL fails startup naming it.
+func TestA2ACardFetchAllowCIDRs(t *testing.T) {
+	t.Setenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS", "")
+	t.Setenv("SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS", "")
+	cfg := FromEnv()
+	if cfg.CardFetchAllowCIDRs() != "" || cfg.A2APeerCardTTL != DefaultA2APeerCardTTL || cfg.Validate() != nil {
+		t.Fatalf("defaults: list %q ttl %s err %v", cfg.CardFetchAllowCIDRs(), cfg.A2APeerCardTTL, cfg.Validate())
+	}
+	// Fallback: a deployment that set only the notify-hook list keeps admitting those ranges.
+	t.Setenv("SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS", "10.0.0.0/8")
+	if cfg := FromEnv(); cfg.CardFetchAllowCIDRs() != "10.0.0.0/8" || cfg.Validate() != nil {
+		t.Fatalf("fallback: %q %v", cfg.CardFetchAllowCIDRs(), cfg.Validate())
+	}
+	// The card-fetch list wins when set, and leaves the notify-hook list alone.
+	t.Setenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS", " 192.168.1.0/24 ")
+	if cfg := FromEnv(); cfg.CardFetchAllowCIDRs() != "192.168.1.0/24" || cfg.NotifyHookAllowCIDRs != "10.0.0.0/8" || cfg.Validate() != nil {
+		t.Fatalf("own list: %q %v", cfg.CardFetchAllowCIDRs(), cfg.Validate())
+	}
+	t.Setenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS", "10.0.0.0/8, lan")
+	if err := FromEnv().Validate(); err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS") {
+		t.Fatalf("malformed list: %v", err)
+	}
+	t.Setenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS", "")
+	t.Setenv("SWITCHBOARD_A2A_PEER_CARD_TTL", "6h")
+	if cfg := FromEnv(); cfg.A2APeerCardTTL != 6*time.Hour || cfg.Validate() != nil {
+		t.Fatalf("ttl: %s %v", cfg.A2APeerCardTTL, cfg.Validate())
+	}
+	t.Setenv("SWITCHBOARD_A2A_PEER_CARD_TTL", "soon")
+	if err := FromEnv().Validate(); err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_A2A_PEER_CARD_TTL") {
+		t.Fatalf("bad ttl: %v", err)
 	}
 }
 

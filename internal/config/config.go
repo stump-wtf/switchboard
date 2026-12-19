@@ -149,7 +149,7 @@ type Config struct {
 	// separate setting, because a list opened for a LAN notify receiver should not silently admit
 	// LAN card URLs too. Empty (the default) falls back to SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS, so
 	// an upgrade changes no deployment's behaviour.
-	// (SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRs)
+	// (SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS)
 	// Governing: ADR-0059, SPEC-0039 REQ "Peer Registration", REQ "Card Cache and Refresh".
 	A2ACardFetchAllowCIDRs string
 	// A2APeerCardTTL is how long a peer's cached Agent Card is served before its next use
@@ -250,6 +250,7 @@ func FromEnv() Config {
 		"SWITCHBOARD_RELAY_WORKERS":         strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_WORKERS")),
 		"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT": strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT")),
 		"SWITCHBOARD_RELAY_MAX_ATTEMPTS":    strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_MAX_ATTEMPTS")),
+		"SWITCHBOARD_A2A_PEER_CARD_TTL":     strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_PEER_CARD_TTL")),
 	}
 	redirect := os.Getenv("SWITCHBOARD_OIDC_REDIRECT_URL")
 	if redirect == "" {
@@ -285,6 +286,8 @@ func FromEnv() Config {
 		MetricsToken:               strings.TrimSpace(os.Getenv("SWITCHBOARD_METRICS_TOKEN")),
 		NotifyHookMax:              notifyHookMax,
 		NotifyHookAllowCIDRs:       strings.TrimSpace(os.Getenv("SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS")),
+		A2ACardFetchAllowCIDRs:     strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS")),
+		A2APeerCardTTL:             parsePositiveDuration(envRaw["SWITCHBOARD_A2A_PEER_CARD_TTL"], DefaultA2APeerCardTTL),
 		notifyHookMaxRaw:           notifyHookMaxRaw,
 		WebhookRateRPS:             parsePositiveInt(webhookRateRaw, DefaultWebhookRateRPS),
 		WebhookBurst:               parsePositiveInt(webhookBurstRaw, DefaultWebhookBurst),

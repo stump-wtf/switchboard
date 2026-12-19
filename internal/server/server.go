@@ -161,6 +161,12 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if len(hookAllow) > 0 {
 		log.Warn("notify hook SSRF allowlist is set", "cidrs", cfg.NotifyHookAllowCIDRs,
 			"impact", "every tenant can point a notify hook at these ranges")
+		if cfg.A2ACardFetchAllowCIDRs == "" {
+			// The fallback (config.CardFetchAllowCIDRs): say so, because the line above understates
+			// what the list opens once peers exist.
+			log.Warn("a2a peer card fetches use the notify-hook SSRF allowlist",
+				"impact", "every tenant can also point a peer card URL at these ranges; set SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS to split them")
+		}
 	}
 	if cfg.PushAllowHTTP {
 		log.Warn("plain http push and notify hook targets are allowed", "reason", "SWITCHBOARD_PUSH_ALLOW_HTTP=1",
