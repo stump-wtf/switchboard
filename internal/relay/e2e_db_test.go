@@ -379,17 +379,19 @@ func TestE2ETwoInstancesOneRelay(t *testing.T) {
 	for _, tr := range []*Trigger{one.tr, two.tr, one.tr, two.tr} {
 		tr.OnTodoReady(td2, store.ReadyCreated)
 	}
+	// Either instance's sender may win the claim. Neither waiter may fail the test from its
+	// goroutine: the loser's waiter would otherwise call Fatal five seconds later, after the test
+	// has moved on, and take the whole package down as a panic.
 	sent := make(chan Relay, 8)
-	go func() { // either instance's sender may win the claim
-		sent <- one.waitRelay(t)
-	}()
-	go func() {
+	waitInstance := func(e *e2eRelay) {
 		select {
-		case r := <-two.relays:
+		case r := <-e.relays:
 			sent <- r
 		case <-time.After(5 * time.Second):
 		}
-	}()
+	}
+	go waitInstance(one)
+	go waitInstance(two)
 	third := <-sent
 	one.assertNoRelay(t)
 	two.assertNoRelay(t)
