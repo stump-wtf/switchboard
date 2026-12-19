@@ -1,0 +1,407 @@
+package relay
+
+// Trigger tests against a fake TriggerStore and a fake Sender: what decides whether a ready todo
+// becomes a relay, and what happens to the claim the relay holds on its behalf.
+//
+// Governing: SPEC-0040 REQ-1 (trigger, sender-gate reasons, the relay-held claim), REQ-4.
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stump-wtf/switchboard/internal/store"
+)
+
+const endpointA = "33333333-3333-4333-8333-333333333333"
+
+// fakeTriggerStore is the slice of the store the trigger reads. peers maps an endpoint to its
+// card URL, or "" for an endpoint that is not a relay target; claimErr is what a claim answers.
+type fakeTriggerStore struct {
+	mu         sync.Mutex
+	peers      map[string]string
+	claimErr   error
+	claims     []string // "endpoint/todo/owner"
+	releases   []string // "endpoint/todo/owner:summary"
+	heartbeats []string // "endpoint/todo/owner"
+	ttls       []time.Duration
+	attempt    int // the claimed todo's attempt count
+}
+
+var errFake = errors.New("fake store outage")
+
+func (f *fakeTriggerStore) RelayPeer(_ context.Context, endpointID string) (store.RelayPeer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	url, ok := f.peers[endpointID]
+	if !ok || url == "" {
+		return store.RelayPeer{}, store.ErrNotFound
+	}
+	return store.RelayPeer{AgentID: peerA, URL: url}, nil
+}
+
+func (f *fakeTriggerStore) ClaimTodoWith(_ context.Context, endpointID, id, owner string, o store.ClaimOpts) (store.Todo, store.ClaimedAttempt, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.claims = append(f.claims, endpointID+"/"+id+"/"+owner)
+	f.ttls = append(f.ttls, o.TTL)
+	if f.claimErr != nil {
+		return store.Todo{}, store.ClaimedAttempt{}, f.claimErr
+	}
+	return store.Todo{ID: id, EndpointID: endpointID, State: "claimed", Owner: owner, Attempt: f.attempt}, store.ClaimedAttempt{}, nil
+}
+
+func (f *fakeTriggerStore) ReleaseTodoWith(_ context.Context, endpointID, id, owner string, r store.Report) (store.Todo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releases = append(f.releases, endpointID+"/"+id+"/"+owner+":"+r.Summary)
+	return store.Todo{ID: id, State: "pending"}, nil
+}
+
+func (f *fakeTriggerStore) HeartbeatTodoWith(_ context.Context, endpointID, id, owner string, ttl time.Duration, _ []byte) (store.Todo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.heartbeats = append(f.heartbeats, endpointID+"/"+id+"/"+owner)
+	f.ttls = append(f.ttls, ttl)
+	return store.Todo{ID: id, State: "claimed"}, nil
+}
+
+// triggerHarness is a trigger over a fake store and a worker whose sender records relays.
+type triggerHarness struct {
+	t    *Trigger
+	st   *fakeTriggerStore
+	sent chan Relay
+	m    *counters
+}
+
+func newTriggerHarness(t *testing.T, send func(context.Context, Relay, int) (int, error), mutate ...func(*Worker, *Trigger)) *triggerHarness {
+	t.Helper()
+	h := &triggerHarness{st: &fakeTriggerStore{peers: map[string]string{}}, sent: make(chan Relay, 64), m: &counters{relays: map[string]int64{}, attempts: map[string]int64{}}}
+	w := New(Options{
+		Sender: &fakeSender{fn: func(ctx context.Context, r Relay, attempt int) (int, error) {
+			h.sent <- r
+			if send != nil {
+				return send(ctx, r, attempt)
+			}
+			return 200, nil
+		}},
+		QueueSize: 8, Workers: 1, AttemptTimeout: time.Second, Backoff: []time.Duration{time.Millisecond, time.Millisecond},
+		Metrics: h.m,
+	})
+	h.t = NewTrigger(TriggerOptions{Store: h.st, Worker: w, Metrics: h.m, ClaimTTL: time.Minute})
+	for _, m := range mutate { // applied before Run, so Run sees them
+		m(w, h.t)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	go func() { h.t.Run(ctx); close(ended) }()
+	t.Cleanup(func() {
+		h.t.Stop()
+		cancel()
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Error("trigger did not stop within 5s")
+		}
+	})
+	return h
+}
+
+func (h *triggerHarness) addPeer(endpointID string) {
+	h.st.mu.Lock()
+	defer h.st.mu.Unlock()
+	h.st.peers[endpointID] = cardURL
+}
+
+// waitSent returns the next relay the sender was handed.
+func (h *triggerHarness) waitSent(t *testing.T) Relay {
+	t.Helper()
+	select {
+	case r := <-h.sent:
+		return r
+	case <-time.After(5 * time.Second):
+		t.Fatal("no relay was sent")
+		return Relay{}
+	}
+}
+
+// assertQuiet asserts no relay is sent for a moment. It does not look at claims: whether a claim
+// was attempted is the test's own business, since a refused claim is not a relay either.
+func (h *triggerHarness) assertQuiet(t *testing.T) {
+	t.Helper()
+	select {
+	case r := <-h.sent:
+		t.Fatalf("unexpected relay for todo %s", r.TodoID)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// waitClaimCount blocks until n claims have been attempted.
+func (h *triggerHarness) waitClaimCount(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.snapshot().claims) >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("claims = %v, want %d", h.snapshot().claims, n)
+}
+
+// waitReleases blocks until n claims have been given back.
+func (h *triggerHarness) waitReleases(t *testing.T, n int) fakeSnapshot {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if s := h.snapshot(); len(s.releases) >= n {
+			return s
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("releases = %v, want %d", h.snapshot().releases, n)
+	return fakeSnapshot{}
+}
+
+type fakeSnapshot struct {
+	claims, releases, heartbeats []string
+	ttls                         []time.Duration
+}
+
+func (h *triggerHarness) snapshot() fakeSnapshot {
+	h.st.mu.Lock()
+	defer h.st.mu.Unlock()
+	return fakeSnapshot{claims: append([]string(nil), h.st.claims...), releases: append([]string(nil), h.st.releases...), heartbeats: append([]string(nil), h.st.heartbeats...),
+		ttls: append([]time.Duration(nil), h.st.ttls...)}
+}
+
+func readyA2A(todo store.Todo) store.Todo {
+	todo.EndpointID, todo.Queue, todo.State, todo.Title = endpointA, "inbox", "pending", "PR #482 opened"
+	todo.ID = todoA
+	return todo
+}
+
+// Scenario "Two instances, one relay" minus the instances: one transition, one claim in the peer
+// endpoint's scope under the relay claimant, one message/send carrying the card URL and the work
+// item, and the claim kept because the relay was delivered.
+func TestTriggerClaimsThenRelaysOnce(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	h.addPeer(endpointA)
+	td := readyA2A(store.Todo{Kind: "pull_request", Source: "gitea", Payload: []byte(`{"body":"x"}`), RoutingTrace: []byte(`{}`)})
+
+	h.t.OnTodoReady(td, store.ReadyCreated)
+	r := h.waitSent(t)
+	if r.PeerID != peerA || r.EndpointID != endpointA || r.TodoID != todoA || r.Queue != "inbox" || r.URL != cardURL {
+		t.Fatalf("relay = %+v", r)
+	}
+	wi, ok := r.Work.(WorkItem)
+	if !ok || wi.TodoID != todoA || wi.Queue != "inbox" || wi.Kind != "pull_request" || wi.Source != "gitea" ||
+		string(wi.Payload) != `{"body":"x"}` || string(wi.RoutingTrace) != `{}` || wi.Title != "PR #482 opened" || wi.Attempt != 0 {
+		t.Fatalf("work item = %+v", r.Work)
+	}
+	s := h.snapshot()
+	if len(s.claims) != 1 || s.claims[0] != endpointA+"/"+todoA+"/"+RelayClaimant || s.claims[0] == "" {
+		t.Fatalf("claims = %v", s.claims)
+	}
+	if len(s.releases) != 0 {
+		t.Fatalf("a delivered relay gave back its claim: %v", s.releases)
+	}
+	h.assertQuiet(t)
+	if s := h.snapshot(); len(s.claims) != 1 {
+		t.Fatalf("claims = %v, want exactly one for one transition", s.claims)
+	}
+}
+
+// Scenario "the same delivery to an mcp endpoint produces none": an endpoint that is not a peer
+// is never claimed and never sent for.
+func TestTriggerSkipsNonPeerEndpoints(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	h.assertQuiet(t)
+	if s := h.snapshot(); len(s.claims) != 0 {
+		t.Fatalf("a non-peer endpoint was claimed: %v", s.claims)
+	}
+}
+
+// Only the two transitions relay. A stall or resume wake, an unknown reason, and a todo with no
+// endpoint are all ignored before anything is read.
+func TestTriggerRelaysOnlyTransitions(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	h.addPeer(endpointA)
+	for _, reason := range []string{store.ReadyStalled, store.ReadyResumed, "something_new"} {
+		h.t.OnTodoReady(readyA2A(store.Todo{}), reason)
+	}
+	noEndpoint := readyA2A(store.Todo{})
+	noEndpoint.EndpointID = ""
+	h.t.OnTodoReady(noEndpoint, store.ReadyCreated)
+	h.assertQuiet(t)
+}
+
+// Scenario "An already-claimed todo is not relayed": a todo a session holds is the session's.
+func TestTriggerDoesNotSendForAnotherOwnersTodo(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	h.addPeer(endpointA)
+	h.st.mu.Lock()
+	h.st.claimErr = store.ErrConflict
+	h.st.mu.Unlock()
+
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyRequeued)
+	h.assertQuiet(t)
+	if s := h.snapshot(); len(s.claims) != 1 || len(s.releases) != 0 {
+		t.Fatalf("claims %v releases %v, want one refused claim and no release", s.claims, s.releases)
+	}
+}
+
+// A store outage on the claim is not a relay and not a release: the todo is untouched.
+func TestTriggerStoreOutageIsQuiet(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	h.addPeer(endpointA)
+	h.st.mu.Lock()
+	h.st.claimErr = errFake
+	h.st.mu.Unlock()
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	h.assertQuiet(t)
+}
+
+// Scenario "A failed relay releases the todo": three failed attempts give the claim back with the
+// failure recorded on the attempt, and nothing is released before the last attempt.
+func TestTriggerReleasesClaimWhenEveryAttemptFails(t *testing.T) {
+	attempts := 0
+	var h *triggerHarness
+	h = newTriggerHarness(t, func(_ context.Context, _ Relay, n int) (int, error) {
+		attempts++
+		if n < 3 && len(h.snapshot().releases) != 0 {
+			t.Errorf("the claim was released before the relay gave up")
+		}
+		return 0, ErrRetryable
+	})
+	h.addPeer(endpointA)
+	h.t.OnTodoReady(readyA2A(store.Todo{Attempt: 1}), store.ReadyRequeued)
+	h.waitSent(t)
+	s := h.waitReleases(t, 1)
+	if attempts != 3 || len(s.releases) != 1 || s.releases[0] != endpointA+"/"+todoA+"/"+RelayClaimant+":relay not delivered: network" {
+		t.Fatalf("attempts %d, releases %v", attempts, s.releases)
+	}
+	if h.m.get(h.m.relays, OutcomeFailed) != 1 {
+		t.Fatalf("failed relays counted = %d", h.m.get(h.m.relays, OutcomeFailed))
+	}
+}
+
+// A status REQ-4 does not retry ends the relay on its first attempt and releases the claim too.
+func TestTriggerReleasesClaimOnPermanentStatus(t *testing.T) {
+	h := newTriggerHarness(t, func(context.Context, Relay, int) (int, error) { return 404, nil })
+	h.addPeer(endpointA)
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	h.waitSent(t)
+	if s := h.waitReleases(t, 1); s.releases[0] != endpointA+"/"+todoA+"/"+RelayClaimant+":relay not delivered: 4xx" {
+		t.Fatalf("releases = %v", s.releases)
+	}
+}
+
+// Scenario "Queue overflow": a delivery queue with no room sheds the relay, counts it, and the
+// claim goes back at once so the todo stays claimable. One worker holds the first relay; eight
+// more fill the queue; the last one finds no room.
+func TestTriggerReleasesClaimWhenDeliveryQueueIsFull(t *testing.T) {
+	block := make(chan struct{})
+	h := newTriggerHarness(t, func(context.Context, Relay, int) (int, error) { <-block; return 200, nil },
+		func(w *Worker, _ *Trigger) { w.opts.Workers = 1 })
+	h.addPeer(endpointA)
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	h.waitSent(t)
+	for i := 0; i < 8; i++ {
+		h.t.OnTodoReady(store.Todo{ID: todoA, EndpointID: endpointA, Queue: "inbox"}, store.ReadyCreated)
+	}
+	h.t.OnTodoReady(store.Todo{ID: todoA, EndpointID: endpointA, Queue: "inbox"}, store.ReadyCreated)
+	s := h.waitReleases(t, 1)
+	if len(s.releases) != 1 || s.releases[0] != endpointA+"/"+todoA+"/"+RelayClaimant+":relay not delivered: queue_full" {
+		t.Fatalf("releases = %v", s.releases)
+	}
+	if h.t.Worker().Dropped() != 1 || h.m.get(h.m.relays, OutcomeDropped) != 1 {
+		t.Fatalf("dropped = %d, counted %d", h.t.Worker().Dropped(), h.m.get(h.m.relays, OutcomeDropped))
+	}
+	close(block)
+}
+
+// A full staging queue sheds the todo before anything is read: counted as a dropped relay, and the
+// todo is untouched.
+func TestTriggerDropsWhenStageIsFull(t *testing.T) {
+	h := newTriggerHarness(t, nil, func(_ *Worker, tr *Trigger) { tr.opts.StageWorkers = 0 }) // nobody resolves
+	for i := 0; i < h.t.opts.StageSize; i++ {
+		h.t.OnTodoReady(store.Todo{ID: todoA, EndpointID: endpointA}, store.ReadyCreated)
+	}
+	h.t.OnTodoReady(store.Todo{ID: todoA, EndpointID: endpointA}, store.ReadyCreated)
+	if h.t.Dropped() != 1 || h.m.get(h.m.relays, OutcomeDropped) != 1 {
+		t.Fatalf("dropped = %d, counted %d", h.t.Dropped(), h.m.get(h.m.relays, OutcomeDropped))
+	}
+}
+
+// The lease the relay's claim takes is the endpoint's default, or the server default without one.
+func TestTriggerClaimTTL(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	h.t.opts.ClaimTTL = 0
+	h.addPeer(endpointA)
+	td := readyA2A(store.Todo{})
+	h.t.OnTodoReady(td, store.ReadyCreated)
+	h.waitSent(t)
+	if _, err := h.t.HeartbeatClaim(context.Background(), endpointA, todoA); err != nil {
+		t.Fatal(err)
+	}
+	s := h.snapshot()
+	if len(s.ttls) != 2 {
+		t.Fatalf("ttls = %v", s.ttls)
+	}
+}
+
+// The claim is held in the store, so a frame heartbeat names it by todo alone.
+func TestHeartbeatClaimUsesTheRelayClaimant(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	if _, err := h.t.HeartbeatClaim(context.Background(), endpointA, todoA); err != nil {
+		t.Fatal(err)
+	}
+	if s := h.snapshot(); len(s.heartbeats) != 1 || s.heartbeats[0] != endpointA+"/"+todoA+"/"+RelayClaimant || s.ttls[0] != time.Minute {
+		t.Fatalf("heartbeats = %v ttls = %v", s.heartbeats, s.ttls)
+	}
+}
+
+// A relay the worker never got to attempt is abandoned at stop, and its claim goes back; the one
+// whose attempt was cut off is failed, and its claim goes back too. Stop returns only once every
+// claim has been settled.
+func TestTriggerSettlesEveryClaimAtShutdown(t *testing.T) {
+	block := make(chan struct{})
+	h := newTriggerHarness(t, func(context.Context, Relay, int) (int, error) { <-block; return 200, nil },
+		func(w *Worker, _ *Trigger) { w.opts.Workers = 1 })
+	h.addPeer(endpointA)
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	h.waitSent(t)
+	for i := 0; i < 2; i++ {
+		h.t.OnTodoReady(store.Todo{ID: todoA, EndpointID: endpointA, Queue: "inbox"}, store.ReadyCreated)
+	}
+	h.waitClaimCount(t, 3)
+	stopped := make(chan struct{})
+	go func() { h.t.Stop(); close(stopped) }()
+	time.Sleep(50 * time.Millisecond)
+	close(block)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return")
+	}
+	// The in-flight attempt finished as delivered (its claim is kept); the two queued are abandoned.
+	if s := h.snapshot(); len(s.releases) != 2 || s.releases[0] != endpointA+"/"+todoA+"/"+RelayClaimant+":relay not delivered: shutdown" {
+		t.Fatalf("releases = %v", s.releases)
+	}
+}
+
+// A worker that has already stopped takes nothing: the relay is refused at the hand-off and the
+// claim goes back rather than sitting in a queue nobody drains.
+func TestTriggerReleasesWhenTheWorkerHasStopped(t *testing.T) {
+	h := newTriggerHarness(t, nil, func(w *Worker, _ *Trigger) { w.opts.Workers = 0 })
+	h.addPeer(endpointA)
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	s := h.waitReleases(t, 1)
+	if s.releases[0] != endpointA+"/"+todoA+"/"+RelayClaimant+":relay not delivered: shutdown" {
+		t.Fatalf("releases = %v", s.releases)
+	}
+}

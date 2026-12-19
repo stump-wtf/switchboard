@@ -218,10 +218,11 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if cfg.NotifyHookMax > 0 {
 		wireNotifyHookMetrics(webh, mtr)
 	}
-	// The agent-relay delivery worker (SPEC-0040 REQ-4, REQ-9) starts and stops on this same
-	// lifecycle context. It has no sender until the message/send story lands, so this starts
-	// nothing yet and the relay series stay honestly absent until then.
-	relayWorker := startRelayWorker(ctx, cfg, relaySender, mtr, log)
+	// The agent-relay trigger and its delivery worker (SPEC-0040 REQ-1, REQ-4) branch at the same
+	// ready hook, beside the dispatcher, and stop on this same lifecycle context. It has no sender
+	// until the message/send story lands, so this starts nothing yet and the relay series stay
+	// honestly absent until then.
+	relayTrigger := startRelayWorker(ctx, cfg, relaySender, st, mtr, log)
 
 	r := newRouter(routerDeps{
 		st:    st,
@@ -285,8 +286,8 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 	// The HTTP surface is down; let the relay worker finish the attempt it is on before the
 	// process goes, so a relay is not cut off mid-dial (SPEC-0040 REQ-4).
-	if relayWorker != nil {
-		relayWorker.Stop()
+	if relayTrigger != nil {
+		relayTrigger.Stop()
 	}
 	return nil
 }
@@ -944,12 +945,21 @@ func startNotifyDispatcher(ctx context.Context, st notifyDispatchStore, v *push.
 	return d
 }
 
-// startRelayWorker builds the agent-relay delivery worker from the operator's configuration and
-// runs it on ctx, returning it. Run calls its Stop at shutdown, which waits for an in-flight
-// attempt. A nil sender means nothing can be relayed yet, so nothing starts and no series is
-// created. It is split out of Run so a test drives the real wiring rather than a
-// worker it built itself. Governing: SPEC-0040 REQ-4, REQ-9.
-func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, mtr *metrics.Metrics, log *slog.Logger) *relay.Worker {
+// relayStore is the store surface the relay wiring needs: what the trigger reads and claims
+// through, plus the ready hook it branches at.
+type relayStore interface {
+	relay.TriggerStore
+	AddTodoReadyHook(store.TodoReadyHook)
+}
+
+// startRelayWorker builds the agent-relay trigger and its delivery worker from the operator's
+// configuration, subscribes the trigger to st's ready hook beside the notify-hook dispatcher, and
+// runs it on ctx, returning it. Run calls its Stop at shutdown, which waits for the trigger's
+// staging, the attempt in flight and the worker's queue, so every relay-held claim is settled.
+// A nil sender means nothing can be relayed yet, so nothing starts, nothing subscribes and no
+// series is created. It is split out of Run so a test drives the real wiring rather than a trigger
+// it built itself. Governing: SPEC-0040 REQ-1, REQ-4, REQ-9.
+func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, st relayStore, mtr *metrics.Metrics, log *slog.Logger) *relay.Trigger {
 	if sender == nil {
 		return nil
 	}
@@ -959,12 +969,15 @@ func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sende
 		QueueSize: cfg.RelayQueueSize, Workers: cfg.RelayWorkers, AttemptTimeout: cfg.RelayAttemptTimeout,
 		MaxAttempts: cfg.RelayMaxAttempts,
 	})
-	go w.Run(ctx)
-	return w
+	tr := relay.NewTrigger(relay.TriggerOptions{Store: st, Worker: w, Log: log, Metrics: mtr, StageSize: cfg.RelayQueueSize})
+	st.AddTodoReadyHook(tr.OnTodoReady)
+	go tr.Run(ctx)
+	return tr
 }
 
 // relaySender is the seam the message/send POST plugs into (SPEC-0040 REQ-2). No implementation
-// ships with the worker, so it is nil until that story lands.
+// ships with the trigger, so it is nil until that story lands: until then nothing is claimed or
+// relayed, and a peer endpoint's todos stay pending and claimable by pull.
 var relaySender relay.Sender
 
 // notifyHookValidator builds the SSRF guard the notify-hook verbs (and later the dispatcher) share

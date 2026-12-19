@@ -9,6 +9,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/stump-wtf/switchboard/internal/config"
 	"github.com/stump-wtf/switchboard/internal/metrics"
 	"github.com/stump-wtf/switchboard/internal/relay"
+	"github.com/stump-wtf/switchboard/internal/store"
 )
 
 type wiringSender struct {
@@ -34,7 +36,7 @@ func (s *wiringSender) Send(ctx context.Context, _ relay.Relay, _ int) (int, err
 
 func TestStartRelayWorkerWiring(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if w := startRelayWorker(context.Background(), config.Config{}, nil, metrics.New(metrics.Options{}), log); w != nil {
+	if w := startRelayWorker(context.Background(), config.Config{}, nil, &wiringRelayStore{}, metrics.New(metrics.Options{}), log); w != nil {
 		t.Error("a nil sender must start no worker")
 	}
 
@@ -45,12 +47,17 @@ func TestStartRelayWorkerWiring(t *testing.T) {
 		cancel()
 		time.Sleep(50 * time.Millisecond)
 	}()
-	w := startRelayWorker(ctx, config.Config{RelayQueueSize: 4, RelayWorkers: 1, RelayAttemptTimeout: time.Second, RelayMaxAttempts: 2},
-		s, mtr, log)
+	st := &wiringRelayStore{}
+	tr := startRelayWorker(ctx, config.Config{RelayQueueSize: 4, RelayWorkers: 1, RelayAttemptTimeout: time.Second, RelayMaxAttempts: 2},
+		s, st, mtr, log)
+	w := tr.Worker()
 	if w == nil || w.Enqueue(relay.Relay{PeerID: "peer-1", TodoID: "todo-1"}) == false {
 		t.Fatal("the worker was not started or did not accept a relay")
 	}
-	if w.Dropped() != 0 {
+	if n := st.subscribers(); n != 1 { // the trigger is subscribed to the store's ready hook, beside the dispatcher
+		t.Fatalf("ready-hook subscribers = %d, want the trigger", n)
+	}
+	if tr.Dropped() != 0 {
 		t.Error("a queued relay was dropped")
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -87,8 +94,9 @@ func TestStartRelayWorkerStopJoinsInFlightAttempt(t *testing.T) {
 	s := &wiringSender{block: release}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	w := startRelayWorker(ctx, config.Config{RelayQueueSize: 4, RelayWorkers: 1, RelayAttemptTimeout: 5 * time.Second},
-		s, metrics.New(metrics.Options{}), log)
+	tr := startRelayWorker(ctx, config.Config{RelayQueueSize: 4, RelayWorkers: 1, RelayAttemptTimeout: 5 * time.Second},
+		s, &wiringRelayStore{}, metrics.New(metrics.Options{}), log)
+	w := tr.Worker()
 	if w == nil || !w.Enqueue(relay.Relay{PeerID: "peer-1", TodoID: "todo-1"}) {
 		t.Fatal("the worker was not started or did not accept a relay")
 	}
@@ -101,7 +109,7 @@ func TestStartRelayWorkerStopJoinsInFlightAttempt(t *testing.T) {
 	}
 
 	stopped := make(chan struct{})
-	go func() { w.Stop(); close(stopped) }()
+	go func() { tr.Stop(); close(stopped) }()
 	select {
 	case <-stopped:
 		t.Fatal("Stop returned while the attempt was in flight")
@@ -113,4 +121,39 @@ func TestStartRelayWorkerStopJoinsInFlightAttempt(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Stop did not return after the attempt ended")
 	}
+}
+
+// wiringRelayStore records the ready-hook subscribers startRelayWorker adds. Its store reads are
+// never reached here: these tests hand the worker a relay directly, so they refuse everything.
+type wiringRelayStore struct {
+	mu    sync.Mutex
+	hooks []store.TodoReadyHook
+}
+
+func (s *wiringRelayStore) AddTodoReadyHook(fn store.TodoReadyHook) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hooks = append(s.hooks, fn)
+}
+
+func (s *wiringRelayStore) subscribers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.hooks)
+}
+
+func (*wiringRelayStore) RelayPeer(context.Context, string) (store.RelayPeer, error) {
+	return store.RelayPeer{}, store.ErrNotFound
+}
+
+func (*wiringRelayStore) ClaimTodoWith(context.Context, string, string, string, store.ClaimOpts) (store.Todo, store.ClaimedAttempt, error) {
+	return store.Todo{}, store.ClaimedAttempt{}, store.ErrConflict
+}
+
+func (*wiringRelayStore) ReleaseTodoWith(context.Context, string, string, string, store.Report) (store.Todo, error) {
+	return store.Todo{}, store.ErrConflict
+}
+
+func (*wiringRelayStore) HeartbeatTodoWith(context.Context, string, string, string, time.Duration, []byte) (store.Todo, error) {
+	return store.Todo{}, store.ErrConflict
 }
