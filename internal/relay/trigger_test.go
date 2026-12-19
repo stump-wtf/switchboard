@@ -627,4 +627,18 @@ func TestTriggerChainsTheCallersOnDeliveryHook(t *testing.T) {
 	}
 }
 
+// OnAbandon is chained the same way, so a caller's hook on it is not replaced by the trigger's
+// claim release either.
+func TestTriggerChainsTheCallersOnAbandonHook(t *testing.T) {
+	var seen atomic.Int64
+	w := New(Options{Sender: &fakeSender{fn: func(context.Context, Relay, int) (int, error) { return 200, nil }},
+		Workers: 1, OnAbandon: func(Relay) { seen.Add(1) }})
+	st := &fakeTriggerStore{peers: map[string]string{endpointA: cardURL}}
+	_ = NewTrigger(TriggerOptions{Store: st, Worker: w}) // wires the chain; never Run
+	w.opts.OnAbandon(Relay{PeerID: "p", EndpointID: endpointA, TodoID: todoA})
+	if seen.Load() != 1 || len(st.releases) != 1 {
+		t.Fatalf("hook ran %d times, releases %d; want the caller's hook AND the claim release", seen.Load(), len(st.releases))
+	}
+}
+
 func intPtr(i int) *int { return &i }

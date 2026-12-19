@@ -122,7 +122,12 @@ func NewTrigger(o TriggerOptions) *Trigger {
 		} else {
 			o.Worker.opts.OnDelivery = t.onDelivery
 		}
-		o.Worker.opts.OnAbandon = t.onAbandon
+		// OnAbandon the same way: the caller's hook, if any, still sees every relay handed back.
+		if prev := o.Worker.opts.OnAbandon; prev != nil {
+			o.Worker.opts.OnAbandon = func(r Relay) { t.onAbandon(r); prev(r) }
+		} else {
+			o.Worker.opts.OnAbandon = t.onAbandon
+		}
 	}
 	return t
 }
