@@ -1,0 +1,600 @@
+// A2A peer registration on the operator API (issue #643): a public, well-formed card creates one
+// agent and one a2a endpoint with the descriptor sealed; a card that does not parse, a private
+// target, and a rejected descriptor each fail with their class and leave no row; the descriptor's
+// secret appears in the one response that stored it, in no other response, and in no log line.
+// Through the real router, the real OAuth guard and PostgreSQL; skipped without
+// SWITCHBOARD_TEST_DATABASE_URL. Governing: ADR-0059, SPEC-0039 REQ "Peer Registration", REQ "Peer
+// Auth Descriptor".
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/stump-wtf/switchboard/internal/a2a"
+	"github.com/stump-wtf/switchboard/internal/push"
+	"github.com/stump-wtf/switchboard/internal/store"
+)
+
+// peerHost is the public name every well-formed test card lives on, and the host a private
+// registration rebinds it to.
+const (
+	peerHost        = "peer.example.com"
+	privatePeerHost = "private.peer.example.com"
+	publicPeerIP    = "93.184.216.34"
+)
+
+// peerResolver answers the public card host with a public address and the private one with a
+// loopback address, so the SSRF refusal is driven without real DNS.
+type peerResolver struct{}
+
+func (peerResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	switch host {
+	case peerHost:
+		return []net.IPAddr{{IP: net.ParseIP(publicPeerIP)}}, nil
+	case privatePeerHost:
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+	}
+	return nil, errors.New("lookup " + host + ": no such host")
+}
+
+// peerRig is the production router over PostgreSQL with the card fetch's dial seam pointed at a
+// local listener and its log captured.
+type peerRig struct {
+	r      chi.Router
+	st     *store.Store
+	ctx    context.Context
+	owner  store.Human
+	bearer string
+	log    *bytes.Buffer
+	// hits counts card GETs and records the Authorization header the fetch carried.
+	hits  int
+	authz string
+	srv   *httptest.Server
+}
+
+// cardJSON is a well-formed card whose work url is on the same public host.
+func cardJSON() string {
+	return `{"name":"kagent-gateway","description":"runs turns","url":"https://` + peerHost + `/a2a/jsonrpc",` +
+		`"version":"1.0","protocolVersion":"0.3","capabilities":{"streaming":true},` +
+		`"skills":[{"id":"deploy","name":"Deploy","tags":["k8s"]}],` +
+		`"securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}}}`
+}
+
+// newPeerRig starts a local card server answering with handler and builds the router around it.
+func newPeerRig(t *testing.T, mutate func(*routerDeps), handler http.HandlerFunc) *peerRig {
+	t.Helper()
+	g := &peerRig{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.hits++
+		g.authz = r.Header.Get("Authorization")
+		if handler != nil {
+			handler(w, r)
+			return
+		}
+		http.Error(w, "x", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	logBuf := &bytes.Buffer{}
+	g.log, g.srv = logBuf, srv
+	mutate = compose(mutate, func(d *routerDeps) {
+		d.log = slog.New(slog.NewTextHandler(logBuf, nil))
+		d.peerGuard = push.New(push.WithAllowHTTP(true), push.WithResolver(peerResolver{}))
+		d.peerFetch = &a2a.CardFetcher{
+			Validator: push.New(push.WithAllowHTTP(true), push.WithResolver(peerResolver{})),
+			Connect: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var dl net.Dialer
+				return dl.DialContext(ctx, network, strings.TrimPrefix(srv.URL, "http://"))
+			},
+		}
+	})
+	g.r, g.st, g.ctx, _, _ = newDBRouterFullDeps(t, mutate)
+	g.owner, _ = mintSession(t, g.st, g.ctx, "test|peer-owner", "Owner", "o@example.com")
+	g.bearer = mintOperatorBearer(t, g.st, g.ctx, g.owner.ID, "cid-peer-owner")
+	return g
+}
+
+func compose(a, b func(*routerDeps)) func(*routerDeps) {
+	if a == nil {
+		return b
+	}
+	return func(d *routerDeps) { a(d); b(d) }
+}
+
+type peerReg struct {
+	Agent struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"agent"`
+	Endpoint struct {
+		ID        string   `json:"id"`
+		Transport string   `json:"transport"`
+		Queues    []string `json:"queues"`
+		Verbs     []string `json:"verbs"`
+		Token     string   `json:"token"`
+		State     string   `json:"state"`
+	} `json:"endpoint"`
+	Card struct {
+		Name            string   `json:"name"`
+		URL             string   `json:"url"`
+		Skills          []string `json:"-"`
+		SecuritySchemes []string `json:"security_schemes"`
+		Capabilities    struct {
+			Streaming bool `json:"streaming"`
+		} `json:"capabilities"`
+	} `json:"card"`
+	AuthScheme string `json:"auth_scheme"`
+	AuthSecret string `json:"auth_secret"`
+	Class      string `json:"class"`
+	Code       string `json:"code"`
+	Error      string `json:"error"`
+}
+
+const goodCardBody = `{"card_url":"http://` + peerHost + `/.well-known/agent-card.json",` +
+	`"queues":["inbox","deploys"],"auth":{"scheme":"bearer","secret":"peer-secret-token-7f3a"}}`
+
+// Recording the card GET: status and Authorization header.
+// record serves the well-formed card. The rig records the Authorization header of every fetch.
+func record(w http.ResponseWriter, _ *http.Request) {
+	_, _ = io.WriteString(w, cardJSON())
+}
+
+// A public, well-formed card creates exactly one agent and one endpoint with transport a2a, in the
+// owner's endpoint grants, with the granted queues; the fetch carried the descriptor; the card and
+// a SEALED descriptor sit on the agent.
+func TestAPIRegisterPeerCreatesAgentAndEndpoint(t *testing.T) {
+	g := newPeerRig(t, nil, record)
+	rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register: %d %s", rec.Code, rec.Body.String())
+	}
+	var got peerReg
+	decodePeer(t, rec.Body.Bytes(), &got)
+
+	agents, err := g.st.ListAgents(g.ctx, g.owner.ID)
+	if err != nil || len(agents) != 1 || agents[0].ID != got.Agent.ID {
+		t.Fatalf("agents = %v %v, want exactly the registered one %s", agents, err, got.Agent.ID)
+	}
+	if got.Agent.Name != "kagent-gateway" || got.Card.Name != "kagent-gateway" {
+		t.Errorf("agent/card name = %q / %q, want the card's", got.Agent.Name, got.Card.Name)
+	}
+	cards, err := g.st.ListEndpointCards(g.ctx, g.owner.ID)
+	if err != nil || len(cards) != 1 || cards[0].ID != got.Endpoint.ID {
+		t.Fatalf("owner's endpoints = %v %v, want exactly the peer's %s", cards, err, got.Endpoint.ID)
+	}
+	if tr, err := g.st.EndpointTransport(g.ctx, got.Endpoint.ID); err != nil || tr != store.TransportA2A {
+		t.Errorf("transport = %q %v, want a2a", tr, err)
+	}
+	if got.Endpoint.Transport != "a2a" || got.Endpoint.State != "active" ||
+		strings.Join(got.Endpoint.Queues, ",") != "inbox,deploys" || got.Endpoint.Token == "" {
+		t.Errorf("endpoint = %+v, want a2a, active, granted queues, a one-time token", got.Endpoint)
+	}
+	if got.Card.URL != "https://peer.example.com/a2a/jsonrpc" || !got.Card.Capabilities.Streaming ||
+		strings.Join(got.Card.SecuritySchemes, ",") != "bearer" {
+		t.Errorf("card projection = %+v", got.Card)
+	}
+	if g.hits != 1 || g.authz != "Bearer peer-secret-token-7f3a" {
+		t.Errorf("card fetch ran %d time(s) with Authorization %q, want once with the descriptor", g.hits, g.authz)
+	}
+	cache, err := g.st.GetAgentCardCache(g.ctx, got.Agent.ID, g.owner.ID)
+	if err != nil || cache.SourceURL == "" || cache.Auth == nil {
+		t.Fatalf("card cache = %+v %v, want card, source url and descriptor", cache, err)
+	}
+	if !strings.HasPrefix(cache.Auth.Secret, "enc:v1:") {
+		t.Errorf("descriptor secret is stored as %q, want sealed ciphertext", cache.Auth.Secret)
+	}
+	opened, err := g.st.PeerAuthForHuman(g.ctx, got.Endpoint.ID, g.owner.ID)
+	if err != nil || opened.Secret != "peer-secret-token-7f3a" || opened.Scheme != "bearer" {
+		t.Errorf("opened descriptor = %+v %v, want the bearer secret", opened, err)
+	}
+	if _, err := a2a.ProjectPeerCard(cache.Card); err != nil {
+		t.Errorf("cached card does not project: %v", err)
+	}
+}
+
+// The descriptor's secret is in the registration response and nowhere else: no later read of the
+// peer returns it, and no log line carries it or the card URL. Neither does the endpoint's token.
+func TestAPIRegisterPeerSecretIsShownOnceAndNeverLogged(t *testing.T) {
+	g := newPeerRig(t, nil, record)
+	rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register: %d %s", rec.Code, rec.Body.String())
+	}
+	var got peerReg
+	decodePeer(t, rec.Body.Bytes(), &got)
+	const secret = "peer-secret-token-7f3a"
+	if got.AuthSecret != secret || got.AuthScheme != "bearer" {
+		t.Fatalf("registration response = auth %q %q, want the scheme and the secret revealed once", got.AuthScheme, got.AuthSecret)
+	}
+
+	for name, path := range map[string]string{
+		"list": "/api/v1/peers", "detail": "/api/v1/peers/" + got.Endpoint.ID,
+		"by slug": "/api/v1/peers/" + got.Endpoint.ID, "endpoints": "/api/v1/endpoints", "agents": "/api/v1/agents",
+	} {
+		r := apiCall(t, g.r, http.MethodGet, path, g.bearer, "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", name, path, r.Code, r.Body.String())
+		}
+		for _, leak := range []string{secret, got.Endpoint.Token} {
+			if strings.Contains(r.Body.String(), leak) {
+				t.Errorf("%s response carries a secret", name)
+			}
+		}
+		if r := apiCall(t, g.r, http.MethodGet, "/api/v1/peers", g.bearer, ""); strings.Contains(r.Body.String(), "peer-secret") {
+			t.Errorf("list echoes a fragment of the secret")
+		}
+	}
+
+	// The log: grepped for the secret, the endpoint token, and the card URL.
+	if !strings.Contains(g.log.String(), "api peer registered") {
+		t.Fatalf("registration was not logged; captured:\n%s", g.log.String())
+	}
+	for _, leak := range []string{secret, got.Endpoint.Token, "agent-card.json", peerHost} {
+		if strings.Contains(g.log.String(), leak) {
+			t.Errorf("captured log carries %q:\n%s", leak, g.log.String())
+		}
+	}
+}
+
+// A card that does not parse, a private target, and a card whose work url is private are each
+// refused with their class's reason and leave no agent, endpoint or card behind.
+func TestAPIRegisterPeerRefusesBadCardsAndLeavesNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body   string
+		status int
+		handle http.HandlerFunc
+		reason string
+		want   string
+		// noDial: the guard must refuse before any connection is opened.
+		noDial bool
+	}{
+		"not json": {
+			body:   `{"card_url":"http://` + peerHost + `/card"}`,
+			status: http.StatusOK, handle: func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "<html>not a card</html>") },
+			reason: "document is not a JSON object", want: "invalid",
+		},
+		"json without name": {
+			body:   `{"card_url":"http://` + peerHost + `/card"}`,
+			status: http.StatusOK, handle: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"url":"https://peer.example.com/rpc"}`)
+			},
+			reason: "missing required name", want: "invalid",
+		},
+		"two json values": {
+			body:   `{"card_url":"http://` + peerHost + `/card"}`,
+			status: http.StatusOK, handle: func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, cardJSON()+" {}") },
+			reason: "after top-level value", want: "invalid",
+		},
+		"oversized": {
+			body:   `{"card_url":"http://` + peerHost + `/card"}`,
+			status: http.StatusOK, handle: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"name":"x","url":"https://peer.example.com/","pad":"`+strings.Repeat("a", a2a.MaxCardBytes)+`"}`)
+			},
+			reason: "card is over 1 MiB", want: "invalid",
+		},
+		"private address": {
+			body: `{"card_url":"http://` + privatePeerHost + `/card"}`,
+			// never dialed: the guard refuses first
+			reason: "resolves to a loopback address", want: "refused", noDial: true,
+		},
+		"private work url": {
+			body:   `{"card_url":"http://` + peerHost + `/card"}`,
+			status: http.StatusOK, handle: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"name":"x","url":"https://private.peer.example.com/rpc"}`)
+			},
+			reason: "resolves to a loopback address", want: "refused",
+		},
+		"unreachable": {
+			body:   `{"card_url":"http://` + peerHost + `/card"}`,
+			status: http.StatusNotFound, handle: func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "gone", http.StatusNotFound) },
+			reason: "answered status 404", want: "unreachable",
+		},
+		"redirect": {
+			body:   `{"card_url":"http://` + peerHost + `/card"}`,
+			status: http.StatusFound, handle: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", "/elsewhere")
+				w.WriteHeader(http.StatusFound)
+			},
+			reason: "answered a redirect", want: "unreachable",
+		},
+		"auth rejected": {
+			body:   `{"card_url":"http://` + peerHost + `/card","auth":{"scheme":"api_key","header":"X-API-Key","secret":"k-9"}}`,
+			status: http.StatusForbidden, handle: func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "no", http.StatusForbidden) },
+			reason: "rejected the auth descriptor", want: "auth_rejected",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newPeerRig(t, nil, tc.handle)
+			body := tc.body
+			if body == "" {
+				body = goodCardBody
+			}
+			rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("register: %d %s, want 400", rec.Code, rec.Body.String())
+			}
+			var got peerReg
+			decodePeer(t, rec.Body.Bytes(), &got)
+			if got.Code != "invalid_argument" || !strings.Contains(got.Error, tc.reason) || got.Class != tc.want {
+				t.Errorf("error = %q %q, want invalid_argument naming %q", got.Code, got.Error, tc.reason)
+			}
+			assertNoPeerRows(t, g)
+			if tc.noDial && g.hits != 0 {
+				t.Errorf("a refused card URL was dialed %d time(s)", g.hits)
+			}
+		})
+	}
+}
+
+func assertNoPeerRows(t *testing.T, g *peerRig) {
+	t.Helper()
+	if agents, err := g.st.ListAgents(g.ctx, g.owner.ID); err != nil || len(agents) != 0 {
+		t.Errorf("a refused registration left %d agent(s): %v", len(agents), err)
+	}
+	if cards, err := g.st.ListEndpointCards(g.ctx, g.owner.ID); err != nil || len(cards) != 0 {
+		t.Errorf("a refused registration left %d endpoint(s): %v", len(cards), err)
+	}
+	if peers, err := g.st.ListA2APeers(g.ctx, g.owner.ID); err != nil || len(peers) != 0 {
+		t.Errorf("a refused registration left %d peer(s): %v", len(peers), err)
+	}
+}
+
+// The sentinels behind the classes: a caller telling the four apart gets four distinct answers.
+func TestPeerCardFetchSentinels(t *testing.T) {
+	cases := map[string]struct {
+		url    string
+		handle http.HandlerFunc
+		auth   a2a.PeerAuth
+		want   error
+	}{
+		"invalid":     {url: "http://" + peerHost + "/c", handle: func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{}`) }, want: a2a.ErrPeerCardInvalid},
+		"refused":     {url: "http://" + privatePeerHost + "/c", want: a2a.ErrPeerCardRefused},
+		"unreachable": {url: "http://" + peerHost + "/c", handle: func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "x", http.StatusBadGateway) }, want: a2a.ErrPeerCardUnreachable},
+		"auth": {
+			url: "http://" + peerHost + "/c", want: a2a.ErrPeerAuthRejected,
+			auth:   a2a.PeerAuth{Scheme: a2a.PeerAuthBearer, Secret: "tok-secret-1"},
+			handle: func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "x", http.StatusUnauthorized) },
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := newPeerRig(t, nil, tc.handle)
+			f := &a2a.CardFetcher{Validator: push.New(push.WithAllowHTTP(true), push.WithResolver(peerResolver{}))}
+			// reuse the rig's dial seam
+			f.Connect = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var dl net.Dialer
+				return dl.DialContext(ctx, network, strings.TrimPrefix(g.srv.URL, "http://"))
+			}
+			_, err := f.Fetch(g.ctx, tc.url, tc.auth)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Fetch error = %v, want the sentinel %v", err, tc.want)
+			}
+			for _, other := range []error{a2a.ErrPeerCardInvalid, a2a.ErrPeerCardRefused, a2a.ErrPeerCardUnreachable, a2a.ErrPeerAuthRejected} {
+				if other != tc.want && errors.Is(err, other) {
+					t.Errorf("error also matches %v", other)
+				}
+			}
+			if strings.Contains(err.Error(), peerHost) || strings.Contains(err.Error(), tc.auth.Secret) && tc.auth.Secret != "" {
+				t.Errorf("error text leaks the host or the secret: %v", err)
+			}
+		})
+	}
+}
+
+// Input validation on the register route: unknown fields, a bad descriptor and a body over the
+// cap are refused before any fetch or write.
+func TestAPIRegisterPeerInputValidation(t *testing.T) {
+	g := newPeerRig(t, nil, record)
+	for name, body := range map[string]string{
+		"unknown field":  `{"card_url":"x","nope":1}`,
+		"no card url":    `{}`,
+		"bad scheme":     `{"card_url":"http://` + peerHost + `/c","auth":{"scheme":"basic","secret":"s"}}`,
+		"empty secret":   `{"card_url":"http://` + peerHost + `/c","auth":{"scheme":"bearer"}}`,
+		"none w/ secret": `{"card_url":"http://` + peerHost + `/c","auth":{"scheme":"none","secret":"s"}}`,
+		"crlf secret":    `{"card_url":"http://` + peerHost + `/c","auth":{"scheme":"bearer","secret":"a\r\nb"}}`,
+		"bad api header": `{"card_url":"http://` + peerHost + `/c","auth":{"scheme":"api_key","header":"X: Y","secret":"s"}}`,
+	} {
+		rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s, want 400", name, rec.Code, rec.Body.String())
+		}
+	}
+	big := `{"card_url":"http://` + peerHost + `/c","name":"` + strings.Repeat("n", 70<<10) + `"}`
+	rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, big)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized body: %d, want 413", rec.Code)
+	}
+	if g.hits != 0 {
+		t.Errorf("a refused body reached the card server %d time(s)", g.hits)
+	}
+	assertNoPeerRows(t, g)
+	// Anonymous: the operator guard.
+	if rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", "", goodCardBody); rec.Code != http.StatusUnauthorized {
+		t.Errorf("anonymous register: %d, want 401", rec.Code)
+	}
+}
+
+// The register route draws from the per-human write bucket: a frozen clock makes the burst
+// deterministic — exactly the burst passes, every later call is a 429 with Retry-After.
+func TestAPIRegisterPeerIsRateLimitedPerHuman(t *testing.T) {
+	const burst = 3
+	frozen := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	rl := newRateLimiter(5, burst)
+	rl.SetClock(func() time.Time { return frozen })
+	g := newPeerRig(t, func(d *routerDeps) { d.writeRL = rl }, record)
+	for i := 0; i < burst+2; i++ {
+		rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody)
+		if i < burst {
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("register %d: %d %s", i, rec.Code, rec.Body.String())
+			}
+			continue
+		}
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("register %d: %d %v, want 429 with Retry-After", i, rec.Code, rec.Header())
+		}
+	}
+}
+
+// Another operator's peer is not found, on the API and in the store.
+func TestAPIPeersAreScopedToTheirOwner(t *testing.T) {
+	g := newPeerRig(t, nil, record)
+	rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody)
+	var got peerReg
+	decodePeer(t, rec.Body.Bytes(), &got)
+	other, _ := mintSession(t, g.st, g.ctx, "test|peer-other", "Other", "o@example.com")
+	otherBearer := mintOperatorBearer(t, g.st, g.ctx, other.ID, "cid-peer-other")
+	if r := apiCall(t, g.r, http.MethodGet, "/api/v1/peers", otherBearer, ""); strings.Contains(r.Body.String(), got.Endpoint.ID) {
+		t.Errorf("another operator lists the peer: %s", r.Body.String())
+	}
+	if r := apiCall(t, g.r, http.MethodGet, "/api/v1/peers/"+got.Endpoint.ID, otherBearer, ""); r.Code != http.StatusNotFound {
+		t.Errorf("another operator reads the peer: %d", r.Code)
+	}
+	if _, err := g.st.PeerAuthForHuman(g.ctx, got.Endpoint.ID, other.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("another operator opens the descriptor: %v", err)
+	}
+}
+
+func decodePeer(t *testing.T, body []byte, v any) {
+	t.Helper()
+	if err := json.Unmarshal(body, v); err != nil {
+		t.Fatalf("decode %s: %v", body, err)
+	}
+}
+
+// peerForm posts the register form as a session, with or without a CSRF token.
+func peerForm(r chi.Router, as string, form url.Values, withCSRF bool) *httptest.ResponseRecorder {
+	if !withCSRF {
+		form.Del("csrf_token")
+	}
+	req := httptest.NewRequest(http.MethodPost, "/peers", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: as})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
+
+// The board's Peers view: the register form mints through the same path and renders the one-time
+// reveal (both secrets, once); a reload of the view and the peer's page carry neither; a refused
+// card re-renders the form with its message and preserves the non-secret values; another
+// operator's session sees none of it; the POST needs the CSRF token and caps the body at 64 KiB.
+func TestPeersViewRegistersRevealsOnceAndIsOwnerScoped(t *testing.T) {
+	g := newPeerRig(t, nil, record)
+	aliceHuman, alice := mintSession(t, g.st, g.ctx, "test|peers-alice", "Alice", "a@example.com")
+	_, bob := mintSession(t, g.st, g.ctx, "test|peers-bob", "Bob", "b@example.com")
+	const secret = "peer-secret-token-7f3a"
+
+	page := getAs(t, g.r, alice, "/peers")
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `action="/peers"`) {
+		t.Fatalf("GET /peers: %d", page.Code)
+	}
+	csrf := scrapeCSRF(t, page.Body.String())
+	good := url.Values{"csrf_token": {csrf}, "card_url": {"http://" + peerHost + "/card"}, "queues": {"inbox, deploys"},
+		"auth_scheme": {"bearer"}, "auth_secret": {secret}}
+	res := peerForm(g.r, alice, good, true)
+	if res.Code != http.StatusCreated {
+		t.Fatalf("POST /peers: %d %s", res.Code, res.Body.String())
+	}
+	if body := res.Body.String(); !strings.Contains(body, secret) || !strings.Contains(body, "data-sb-peer-reveal") ||
+		!strings.Contains(body, "kagent-gateway") {
+		t.Errorf("the registering response does not render the one-time reveal: %.400s", body)
+	}
+
+	peers, err := g.st.ListA2APeers(g.ctx, aliceHuman.ID)
+	if err != nil || len(peers) != 1 {
+		t.Fatalf("the form did not register exactly one peer for the session human: %v %v", peers, err)
+	}
+	id := peers[0].EndpointID
+
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"view after": getAs(t, g.r, alice, "/peers"),
+		"peer page":  getAs(t, g.r, alice, "/peers/"+id),
+		"bob's view": getAs(t, g.r, bob, "/peers"),
+		"bob's page": getAs(t, g.r, bob, "/peers/"+id),
+	} {
+		if strings.Contains(rec.Body.String(), secret) {
+			t.Errorf("%s carries the descriptor secret", name)
+		}
+	}
+	if rec := getAs(t, g.r, alice, "/peers/"+id); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "kagent-gateway") {
+		t.Errorf("the owner's peer page: %d", rec.Code)
+	}
+	if rec := getAs(t, g.r, bob, "/peers"); strings.Contains(rec.Body.String(), "kagent-gateway") {
+		t.Errorf("another operator's Peers view lists the peer")
+	}
+	if rec := getAs(t, g.r, bob, "/peers/"+id); rec.Code != http.StatusNotFound {
+		t.Errorf("another operator's peer page: %d, want 404", rec.Code)
+	}
+	if strings.Contains(g.log.String(), secret) || strings.Contains(g.log.String(), "/card") {
+		t.Errorf("the captured log carries a secret or a URL:\n%s", g.log.String())
+	}
+
+	// A refused card re-renders the form with the message and the entered non-secret values.
+	bad := url.Values{"csrf_token": {csrf}, "card_url": {"http://" + privatePeerHost + "/card"}, "name": {"kept-name"},
+		"auth_scheme": {"bearer"}, "auth_secret": {secret}}
+	rec := peerForm(g.r, alice, bad, true)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "resolves to a loopback address") {
+		t.Fatalf("refused form: %d %.300s", rec.Code, rec.Body.String())
+	}
+	for _, kept := range []string{`value="kept-name"`, "private.peer.example.com/card", `value="bearer" checked`} {
+		if !strings.Contains(rec.Body.String(), kept) {
+			t.Errorf("refused form lost %s", kept)
+		}
+	}
+	if strings.Contains(rec.Body.String(), secret) {
+		t.Errorf("refused form echoes the secret")
+	}
+
+	// Without the CSRF token the group refuses before the form is read; over the cap it is 413.
+	if rec := peerForm(g.r, alice, good, false); rec.Code < 400 {
+		t.Errorf("a POST without the CSRF token was accepted: %d", rec.Code)
+	}
+	big := url.Values{"csrf_token": {csrf}, "card_url": {"http://" + peerHost + "/card"}, "name": {strings.Repeat("n", 70<<10)}}
+	if rec := peerForm(g.r, alice, big, true); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized form: %d, want 413", rec.Code)
+	}
+}
+
+// A card whose name and description carry markup, and a typed name carrying markup, render
+// escaped on the reveal, the view and the peer's page.
+func TestPeersViewEscapesPeerSuppliedText(t *testing.T) {
+	g := newPeerRig(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"name":"<script>alert(1)</script>","description":"<img src=x onerror=alert(2)>","url":"https://`+peerHost+`/rpc"}`)
+	})
+	aliceHuman, alice := mintSession(t, g.st, g.ctx, "test|peers-esc", "Alice", "a@example.com")
+	csrf := scrapeCSRF(t, getAs(t, g.r, alice, "/peers").Body.String())
+	form := url.Values{"csrf_token": {csrf}, "card_url": {"http://" + peerHost + "/card"}, "name": {"<b>peer</b>"}}
+	res := peerForm(g.r, alice, form, true)
+	peers, err := g.st.ListA2APeers(g.ctx, aliceHuman.ID)
+	if err != nil || len(peers) != 1 {
+		t.Fatalf("register: %d %s %v", res.Code, res.Body.String(), err)
+	}
+	pages := map[string]string{"reveal": res.Body.String()}
+	for name, r := range map[string]*httptest.ResponseRecorder{
+		"view": getAs(t, g.r, alice, "/peers"),
+		"page": getAs(t, g.r, alice, "/peers/"+peers[0].EndpointID),
+	} {
+		pages[name] = r.Body.String()
+	}
+	for name, body := range pages {
+		for _, raw := range []string{"<script>alert(1)", "<img src=x", "<b>peer</b>"} {
+			if strings.Contains(body, raw) {
+				t.Errorf("%s renders peer-supplied markup unescaped: %s", name, raw)
+			}
+		}
+	}
+}

@@ -1,0 +1,138 @@
+package web
+
+// The Peers view and the per-peer page, rendered from the templates with no database: the list
+// carries a peer's card fields and its descriptor's scheme but no secret, the register form is
+// one POST with the CSRF token, the one-time reveal renders both secrets exactly where it is
+// placed and nowhere else on the page, a refusal keeps the typed values, and with no registrar
+// wired the form says so. Governing: ADR-0059, SPEC-0039 REQ "Peer Registration", REQ "Peer
+// Auth Descriptor".
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/stump-wtf/switchboard/internal/store"
+)
+
+func samplePeerCards() []peerCardView {
+	return []peerCardView{{
+		ID: "ep-1", Slug: "kagent-gateway-ab12", Name: "kagent-gateway", Description: "runs turns",
+		State: "active", Queues: []string{"inbox", "deploys"}, WorkHost: "https://peer.example.com",
+		CardHost: "https://cards.example.com", Skills: []string{"deploy"}, AuthScheme: "bearer",
+		CredentialPrefix: "sbk_peer01", DetailURL: "/peers/ep-1",
+	}}
+}
+
+func TestPeersPageListsPeersWithoutSecretsAndCarriesTheForm(t *testing.T) {
+	h := newTestHandler(t)
+	body := renderPage(t, h, "peers", view{
+		Title: "Peers", Human: testHuman(), CSRF: "abc123", Shell: shell{Active: "peers", DBConnected: true},
+		PeersPage: &peersView{AuthScheme: "none"}, PeerCards: samplePeerCards(),
+	})
+	for _, want := range []string{
+		`href="/peers/ep-1"`, "kagent-gateway", "runs turns", "inbox", "deploys",
+		"https://peer.example.com", "sbk_peer01…", "<code>bearer</code>",
+		`method="post" action="/peers"`, `name="csrf_token" value="abc123"`,
+		`name="card_url"`, `name="auth_secret" type="password"`, `data-sb-nav="a" href="/peers" aria-current="page"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("peers page missing %q", want)
+		}
+	}
+	if strings.Contains(body, "data-sb-peer-reveal") {
+		t.Error("a plain GET renders a reveal block")
+	}
+	empty := renderPage(t, h, "peers", view{Title: "Peers", Human: testHuman(), PeersPage: &peersView{}})
+	if !strings.Contains(empty, "data-sb-peers-empty") {
+		t.Error("an empty view does not say so")
+	}
+}
+
+// The reveal — the response to the registering POST — is the one place either secret renders.
+func TestPeersPageRevealsBothSecretsOnceOnTheRegisteringResponse(t *testing.T) {
+	h := newTestHandler(t)
+	body := renderPage(t, h, "peers", view{
+		Title: "Peers", Human: testHuman(), Shell: shell{Active: "peers"},
+		PeersPage: &peersView{AuthScheme: "bearer", Reveal: &PeerRegistrationResult{
+			EndpointID: "ep-9", Slug: "kagent-gateway-cd34", State: "active", Transport: "a2a",
+			MCPURL: "https://sb.example.com/mcp/kagent-gateway-cd34", Token: "sbk_token_once",
+			Queues: []string{"inbox"}, Verbs: []string{"claim"}, CardName: "kagent-gateway",
+			AuthScheme: "bearer", AuthSecret: "descriptor_secret_once",
+		}},
+		PeerCards: samplePeerCards(),
+	})
+	if strings.Count(body, "sbk_token_once") != 1 || strings.Count(body, "descriptor_secret_once") != 1 {
+		t.Errorf("each secret must render exactly once: token %d, descriptor %d",
+			strings.Count(body, "sbk_token_once"), strings.Count(body, "descriptor_secret_once"))
+	}
+	if strings.Contains(body, `name="auth_secret" value=`) || strings.Contains(body, `action="/peers"`) {
+		t.Error("the reveal response still renders the register form, or pre-fills the secret")
+	}
+	// A peer registered with no descriptor shows no secret block.
+	none := renderPage(t, h, "peers", view{Title: "Peers", Human: testHuman(),
+		PeersPage: &peersView{Reveal: &PeerRegistrationResult{CardName: "x", AuthScheme: "none", Token: "sbk_t"}}})
+	if strings.Contains(none, "Auth descriptor secret") {
+		t.Error("a none descriptor renders a secret block")
+	}
+}
+
+func TestPeersPageRefusalKeepsValuesAndDropsTheSecret(t *testing.T) {
+	h := newTestHandler(t)
+	body := renderPage(t, h, "peers", view{
+		Title: "Peers", Human: testHuman(), PeersPage: &peersView{
+			Error: "card: card url resolves to a private address", CardURL: "https://peer.example.com/card",
+			Name: "kept", Queues: "inbox, deploys", AuthScheme: "api_key", AuthHeader: "X-API-Key",
+		},
+	})
+	for _, want := range []string{`role="alert" data-sb-peer-error`, "resolves to a private address",
+		`value="https://peer.example.com/card"`, `value="kept"`, `value="inbox, deploys"`,
+		`value="X-API-Key"`, `value="api_key" checked`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("refused form missing %q", want)
+		}
+	}
+	if i := strings.Index(body, `name="auth_secret"`); i >= 0 && strings.Contains(body[i:i+120], "value=") {
+		t.Error("the secret field carries a value on re-render")
+	}
+	un := renderPage(t, h, "peers", view{Title: "Peers", Human: testHuman(), PeersPage: &peersView{Unavailable: true}})
+	if !strings.Contains(un, "unavailable") || !strings.Contains(un, "disabled") {
+		t.Error("with no registrar the form neither says so nor disables its submit")
+	}
+}
+
+func TestPeerPageRendersTheStub(t *testing.T) {
+	h := newTestHandler(t)
+	cards := samplePeerCards()
+	cards[0].AuthHeader = "X-API-Key"
+	body := renderPage(t, h, "peer", view{
+		Title: "Peer", Human: testHuman(), Shell: shell{Active: "peers"},
+		PeerDetail: &peerDetail{Peer: cards[0], Verbs: []string{"claim", "complete"}, Transport: "a2a",
+			WorkURL: "https://peer.example.com/a2a/jsonrpc", FetchedHost: "https://cards.example.com",
+			SecurityNames: []string{"bearer"}},
+	})
+	for _, want := range []string{`data-sb-peer-detail="ep-1"`, "kagent-gateway", "sbk_peer01…", "X-API-Key",
+		"https://peer.example.com/a2a/jsonrpc", "https://cards.example.com", "<code>bearer</code>", "claim", `href="/peers"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("peer page missing %q", want)
+		}
+	}
+}
+
+// A stored peer projects onto the card view: the card's name wins, hosts replace URLs (a query is
+// where a token hides), and a peer with no descriptor reads as scheme none.
+func TestPeerCardFromProjectsHostsAndSchemeOnly(t *testing.T) {
+	raw := json.RawMessage(`{"name":"card-name","description":"d","url":"https://work.example.com/rpc?token=zzz","skills":[{"id":"s1"}]}`)
+	v := peerCardFrom(store.A2APeer{AgentID: "ag", Name: "agent-name", EndpointID: "ep", Slug: "sl",
+		Card: raw, SourceURL: "https://src.example.com/card?q=secret", ScopeQueues: []string{"inbox"}})
+	if v.Name != "card-name" || v.WorkHost != "https://work.example.com" || v.CardHost != "https://src.example.com" {
+		t.Errorf("projection = %+v, want the card's name and hosts with no path or query", v)
+	}
+	if v.AuthScheme != "none" || v.DetailURL != "/peers/ep" || len(v.Skills) != 1 {
+		t.Errorf("projection = %+v", v)
+	}
+	broken := peerCardFrom(store.A2APeer{Name: "agent-name", Card: json.RawMessage(`{}`)})
+	if broken.Name != "agent-name" {
+		t.Errorf("a card that no longer projects degrades to the agent name, got %q", broken.Name)
+	}
+}

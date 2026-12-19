@@ -35,6 +35,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/stump-wtf/switchboard/internal/a2a"
 	"github.com/stump-wtf/switchboard/internal/cred"
 	"github.com/stump-wtf/switchboard/internal/lease"
 	"github.com/stump-wtf/switchboard/internal/manage"
@@ -57,6 +58,13 @@ type apiHandler struct {
 	// guard's defaults, the same rules replay_webhook_event applies. Governing: SPEC-0033 REQ "Owned
 	// Replay Targets".
 	replayGuard *push.Validator
+	// peerGuard is the SSRF guard every peer card fetch and the card's work url go through
+	// (api_a2a_peers.go): the operator's scheme opt-in, CIDR allowlist and listen addresses. Nil
+	// is the guard's https-only defaults.
+	peerGuard *push.Validator
+	// peerFetch overrides the card fetcher's dial step, so a DB suite can reach a local listener
+	// after the guard has approved a public address. Nil is the production fetcher.
+	peerFetch *a2a.CardFetcher
 	// rules is the rule-management code the MCP rule verbs also run (internal/manage), driven here by
 	// the calling human (api_webhooks.go). Its Router is the MCP handler's sandbox when one is wired
 	// (newRouter), and unavailable otherwise. Governing: SPEC-0035 REQ "Shared Implementation With MCP".
@@ -144,6 +152,8 @@ func (a *apiHandler) Routes() chi.Router {
 		r.Post("/endpoints/{ref}/todos", a.PushTodo)
 		r.Get("/agents", a.ListAgents)
 		r.Get("/queues", a.ListQueues) // ADR-0048
+		r.Get("/peers", a.ListPeers)
+		r.Get("/peers/{ref}", a.GetPeer)
 	})
 	// Editing an endpoint's settings draws from the per-human write bucket, like the other SPEC-0035
 	// writes. Governing: ADR-0043, SPEC-0035 "Rate Limiting".
@@ -156,6 +166,9 @@ func (a *apiHandler) Routes() chi.Router {
 		// Pausing a queue is an operator write (ADR-0048): same bucket as the others.
 		r.Post("/queues/{queue}/pause", a.PauseQueue)
 		r.Post("/queues/{queue}/resume", a.ResumeQueue)
+		// Registering a peer is an operator write that makes switchboard an outbound HTTP client:
+		// same write bucket, same 64 KiB cap (SPEC-0039 "Rate Limiting", "Request Body Size Limits").
+		r.Post("/peers", a.RegisterPeer)
 	})
 	a.webhookRoutes(r)
 	return r

@@ -41,6 +41,24 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   only, and `SWITCHBOARD_RELAY_QUEUE_SIZE`, `SWITCHBOARD_RELAY_WORKERS`,
   `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` and `SWITCHBOARD_RELAY_MAX_ATTEMPTS` set the defaults (1024, 8, 5s, 3).
 
+- **A2A peers register by Agent Card, with their auth descriptor.** An owning human can register an
+  external A2A agent by the URL of its Agent Card — `POST /api/v1/peers` (`card_url`, optional `name`,
+  `queues`, `verbs`, and an `auth` descriptor of `bearer` or `api_key` with a header name) or the new
+  Peers view on the board — and the peer becomes an endpoint like any vended one. The card is fetched
+  through the shared SSRF guard (https only unless `SWITCHBOARD_PUSH_ALLOW_HTTP`, no redirects followed,
+  1 MiB cap) and validated (a `name` and `url` are required; the work `url` must pass the guard too)
+  before anything is written, so a refused card leaves no agent and no endpoint; the agent, its endpoint
+  with `transport = a2a` and the granted `scope_queues`, the card cached verbatim, and the descriptor
+  are then created in one transaction. The descriptor's secret is stored through the credential envelope
+  (`SWITCHBOARD_SECRET_ENCRYPTION_KEY` is required to register with one), is applied to the card fetch
+  and every later outbound call, and is revealed exactly once — in the registration response — never
+  again and never in a log line. `GET /api/v1/peers` and `GET /api/v1/peers/{ref}` list and read the
+  caller's own peers without secrets; the register route sits behind the per-human write bucket with a
+  64 KiB body cap. A refused card reports `invalid_argument` with a `class` of `refused`, `invalid`,
+  `unreachable` or `auth_rejected`. Card refresh, health and relay routing are later stories. See
+  [ADR-0059](docs/adrs/ADR-0059-external-a2a-agents-register-by-agent-card.md) and
+  [SPEC-0039](docs/openspec/specs/a2a-peers/spec.md). Part of #640.
+
 - **A2A peers get their schema foundation: a transport marker on endpoints and a verbatim Agent Card
   cache on agents.** Migration 0038 adds `endpoints.transport` (`mcp` | `a2a`, default `mcp`, NOT NULL
   with a named CHECK), so an endpoint can be marked as an external A2A peer while every endpoint vended

@@ -156,6 +156,23 @@ type AgentCardCache struct {
 	SourceURL string `json:"card_url"`
 	// FetchedAt is when the cached document was fetched.
 	FetchedAt time.Time `json:"fetched_at"`
+	// Auth is the peer's auth descriptor, when the human supplied one: the scheme, its header,
+	// and the secret SEALED through the internal/cred envelope (a2a_peers.go). Nil = no
+	// descriptor. It rides the cache because it is the peer's own runtime state; a replace that
+	// carries none keeps the descriptor already on the agent (a refresh never drops the
+	// descriptor). Governing: SPEC-0039 REQ "Peer Auth Descriptor".
+	Auth *PeerAuthDescriptor `json:"auth,omitempty"`
+}
+
+// PeerAuthDescriptor is a peer's auth descriptor as it is held at rest: the scheme switchboard
+// applies outbound (a2a.PeerAuthBearer or a2a.PeerAuthAPIKey), the api_key header name, and the
+// secret in sealedSecret form (internal/cred). Secret is ciphertext here and nothing in this
+// package hands the plaintext back through a struct that is ever marshalled — OpenPeerAuth
+// returns it as its own type.
+type PeerAuthDescriptor struct {
+	Scheme string `json:"scheme"`
+	Header string `json:"header,omitempty"`
+	Secret string `json:"secret"`
 }
 
 // ErrInvalidCardCache is returned when a card-cache write is missing something the cache MUST
@@ -192,7 +209,8 @@ func (s *Store) GetAgentCardCache(ctx context.Context, agentID, ownerHumanID str
 
 // ReplaceAgentCardCache replaces the cached card on an agent the human owns, wholesale: the new
 // document, source URL and fetch time become the cache, and nothing of the previous card survives
-// a replace (a refresh is a re-fetch, not a merge). The write is a single UPDATE that sets only the
+// a replace (a refresh is a re-fetch, not a merge) — except the auth descriptor: a replace that
+// names none keeps the one already on the agent (a2a_peers.go). The write is a single UPDATE that sets only the
 // "a2a" subtree of runtime_meta, so any other runtime payload on the agent is untouched, and
 // concurrent replaces last-write-wins on a whole document rather than tearing one.
 //
@@ -211,7 +229,10 @@ func (s *Store) ReplaceAgentCardCache(ctx context.Context, agentID, ownerHumanID
 	}
 	ct, err := s.pool.Exec(ctx, `
 		UPDATE agents
-		SET runtime_meta = jsonb_set(COALESCE(runtime_meta, '{}'::jsonb), '{a2a}', $3::jsonb, true)
+		SET runtime_meta = jsonb_set(COALESCE(runtime_meta, '{}'::jsonb), '{a2a}',
+			-- A replace that names no descriptor keeps the one already on the agent.
+			CASE WHEN runtime_meta->'a2a'->'auth' IS NULL THEN '{}'::jsonb
+			     ELSE jsonb_build_object('auth', runtime_meta->'a2a'->'auth') END || $3::jsonb, true)
 		WHERE id = $1 AND owner_human_id = $2`,
 		agentID, ownerHumanID, envelope,
 	)
@@ -242,6 +263,12 @@ func validateAgentCardCache(cache AgentCardCache) error {
 	}
 	if cache.FetchedAt.IsZero() {
 		return fmt.Errorf("%w: fetch time is required", ErrInvalidCardCache)
+	}
+	if cache.Auth != nil {
+		if cache.Auth.Scheme == "" || cache.Auth.Secret == "" ||
+			!strings.HasPrefix(cache.Auth.Secret, sealedSecretPrefix) {
+			return fmt.Errorf("%w: descriptor must name a scheme and carry a sealed secret", ErrInvalidCardCache)
+		}
 	}
 	return nil
 }
