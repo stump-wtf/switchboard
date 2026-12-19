@@ -18,10 +18,17 @@ import (
 	"github.com/stump-wtf/switchboard/internal/relay"
 )
 
-type wiringSender struct{ calls atomic.Int64 }
+type wiringSender struct {
+	calls atomic.Int64
+	block <-chan struct{} // when set, Send holds the attempt until it closes, ignoring its context
+}
 
-func (s *wiringSender) Send(context.Context, relay.Relay, int) (int, error) {
+func (s *wiringSender) Send(ctx context.Context, _ relay.Relay, _ int) (int, error) {
 	s.calls.Add(1)
+	_ = ctx
+	if s.block != nil {
+		<-s.block // stands in for a dial that has not noticed its deadline yet
+	}
 	return 200, nil
 }
 
@@ -69,5 +76,41 @@ func TestStartRelayWorkerWiring(t *testing.T) {
 	}
 	if delivered != 1 || s.calls.Load() != 1 {
 		t.Errorf("delivered %v after %d sender calls, want 1 and 1", delivered, s.calls.Load())
+	}
+}
+
+// A stop while an attempt is in flight returns only after that attempt has (issue #647,
+// ride-along): Run calls Stop at shutdown and must not tear the process down under a dial.
+func TestStartRelayWorkerStopJoinsInFlightAttempt(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	release := make(chan struct{})
+	s := &wiringSender{block: release}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := startRelayWorker(ctx, config.Config{RelayQueueSize: 4, RelayWorkers: 1, RelayAttemptTimeout: 5 * time.Second},
+		s, metrics.New(metrics.Options{}), log)
+	if w == nil || !w.Enqueue(relay.Relay{PeerID: "peer-1", TodoID: "todo-1"}) {
+		t.Fatal("the worker was not started or did not accept a relay")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for s.calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if s.calls.Load() != 1 {
+		t.Fatal("the attempt never started")
+	}
+
+	stopped := make(chan struct{})
+	go func() { w.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while the attempt was in flight")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the attempt ended")
 	}
 }

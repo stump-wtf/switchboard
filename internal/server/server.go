@@ -221,7 +221,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// The agent-relay delivery worker (SPEC-0040 REQ-4, REQ-9) starts and stops on this same
 	// lifecycle context. It has no sender until the message/send story lands, so this starts
 	// nothing yet and the relay series stay honestly absent until then.
-	startRelayWorker(ctx, cfg, relaySender, mtr, log)
+	relayWorker := startRelayWorker(ctx, cfg, relaySender, mtr, log)
 
 	r := newRouter(routerDeps{
 		st:    st,
@@ -282,6 +282,11 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		"oidc", cfg.OIDCConfigured(), "dev_login", cfg.DevLogin, "metrics", cfg.MetricsToken != "")
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
+	}
+	// The HTTP surface is down; let the relay worker finish the attempt it is on before the
+	// process goes, so a relay is not cut off mid-dial (SPEC-0040 REQ-4).
+	if relayWorker != nil {
+		relayWorker.Stop()
 	}
 	return nil
 }
@@ -940,8 +945,9 @@ func startNotifyDispatcher(ctx context.Context, st notifyDispatchStore, v *push.
 }
 
 // startRelayWorker builds the agent-relay delivery worker from the operator's configuration and
-// runs it on ctx, returning it. A nil sender means nothing can be relayed yet, so nothing starts
-// and no series is created. It is split out of Run so a test drives the real wiring rather than a
+// runs it on ctx, returning it. Run calls its Stop at shutdown, which waits for an in-flight
+// attempt. A nil sender means nothing can be relayed yet, so nothing starts and no series is
+// created. It is split out of Run so a test drives the real wiring rather than a
 // worker it built itself. Governing: SPEC-0040 REQ-4, REQ-9.
 func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, mtr *metrics.Metrics, log *slog.Logger) *relay.Worker {
 	if sender == nil {

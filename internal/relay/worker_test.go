@@ -85,6 +85,8 @@ type harness struct {
 	m      *counters
 	drop   atomic.Int64
 	done   chan Delivery
+
+	abandoned []string // todo ids OnAbandon was given; read only after Stop
 }
 
 func newHarness(t *testing.T, size int, fn func(context.Context, Relay, int) (int, error)) *harness {
@@ -442,4 +444,70 @@ func TestAttemptLogCarriesDuration(t *testing.T) {
 		return
 	}
 	t.Fatal("no attempt line")
+}
+
+// Stop must not return while an attempt is in flight: a caller that holds the relay's claim
+// releases it once Stop returns, and releasing under a sender that is still dialling would hand
+// the todo to another worker while this one is still sending for it.
+func TestWorkerStopWaitsForInFlightAttempt(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	h := newHarness(t, 4, func(context.Context, Relay, int) (int, error) {
+		close(entered)
+		<-release // holds the attempt until the test lets it go
+		return 200, nil
+	})
+	h.w.Enqueue(Relay{PeerID: "peer-1", TodoID: "todo-1"})
+	go func() { h.w.Run(context.Background()) }()
+	<-entered
+
+	stopped := make(chan struct{})
+	go func() { h.w.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while an attempt was in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the attempt ended")
+	}
+	// The attempt that was in flight is not abandoned: it ended on its own terms.
+	select {
+	case d := <-h.done:
+		if d.Attempts != 1 {
+			t.Fatalf("delivery = %+v, want the one attempt that was in flight", d)
+		}
+	default:
+		t.Fatal("the in-flight attempt produced no delivery")
+	}
+}
+
+// A relay still queued when the worker stops is never attempted, and OnAbandon is told about it
+// so nothing is held on its behalf after shutdown.
+func TestWorkerStopAbandonsQueuedRelays(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	h := newHarness(t, 4, func(context.Context, Relay, int) (int, error) {
+		close(entered)
+		<-release
+		return 200, nil
+	})
+	h.w.opts.Workers = 1
+	h.w.opts.OnAbandon = func(r Relay) { h.abandoned = append(h.abandoned, r.TodoID) } // set before Run
+	h.w.Enqueue(Relay{PeerID: "peer-1", TodoID: "todo-1"})
+	h.w.Enqueue(Relay{PeerID: "peer-1", TodoID: "todo-2"})
+	go func() { h.w.Run(context.Background()) }()
+	<-entered
+	go func() { h.w.Stop() }()
+	// Give Stop time to cancel, then let the in-flight attempt finish.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	h.w.Stop()
+	if len(h.abandoned) != 1 || h.abandoned[0] != "todo-2" {
+		t.Fatalf("abandoned = %v, want only the relay still queued at stop", h.abandoned)
+	}
+	if d := <-h.done; d.TodoID != "todo-1" || !d.Delivered {
+		t.Fatalf("the attempt that finished at shutdown = %+v, want todo-1 delivered", d)
+	}
 }
