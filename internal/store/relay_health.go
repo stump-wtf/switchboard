@@ -93,10 +93,15 @@ func (s *Store) RecordRelayOutcome(ctx context.Context, o RelayOutcome) (health 
 	}
 	//
 	// "Was this the write that disabled the peer" is read off the row this statement wrote, with
-	// no second read: a disabling write stamps disabled_at and last_relay_at with the same now(),
+	// no second read: a disabling write stamps disabled_at and last_relay_at with the same value,
 	// and only that write leaves them equal (a delivery moves last_relay_at alone; a later
 	// failure on a disabled peer moves last_relay_at and keeps disabled_at). So two outcomes that
 	// both take the run past the threshold report it once, in whatever order the database writes them.
+	//
+	// The stamp is not now() alone: two statements that start in the same microsecond get the same
+	// now(), and a later failure on the just-disabled peer would then read as a second disable
+	// (seen once in 30 runs of the race test). Each write's stamp is therefore strictly later than
+	// the one already on the row, which makes it unique by construction on every instance's clock.
 	row := s.pool.QueryRow(ctx, `
 		WITH peer AS (
 			SELECT e.id FROM endpoints e WHERE e.id = $1 AND e.transport = $2
@@ -106,7 +111,7 @@ func (s *Store) RecordRelayOutcome(ctx context.Context, o RelayOutcome) (health 
 			SELECT p.id, now(), $4::integer, $5::text, CASE WHEN $3 THEN 0 ELSE 1 END
 			FROM peer p
 			ON CONFLICT (endpoint_id) DO UPDATE
-			SET last_relay_at = EXCLUDED.last_relay_at,
+			SET last_relay_at = GREATEST(EXCLUDED.last_relay_at, h.last_relay_at + interval '1 microsecond'),
 			    last_status = EXCLUDED.last_status,
 			    last_error = EXCLUDED.last_error,
 			    consecutive_failures = CASE WHEN $3 THEN 0 ELSE h.consecutive_failures + 1 END,
@@ -114,7 +119,8 @@ func (s *Store) RecordRelayOutcome(ctx context.Context, o RelayOutcome) (health 
 			    disabled_reason = CASE WHEN NOT $3 AND h.consecutive_failures + 1 >= $6
 			        THEN $7::text ELSE h.disabled_reason END,
 			    disabled_at = CASE WHEN NOT $3 AND h.consecutive_failures + 1 >= $6
-			        THEN COALESCE(h.disabled_at, now()) ELSE h.disabled_at END
+			        THEN COALESCE(h.disabled_at, GREATEST(EXCLUDED.last_relay_at, h.last_relay_at + interval '1 microsecond'))
+			        ELSE h.disabled_at END
 			RETURNING h.endpoint_id, h.last_relay_at, h.last_status, h.last_error, h.consecutive_failures,
 				h.disabled_reason, h.disabled_at
 		)

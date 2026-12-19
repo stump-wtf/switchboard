@@ -110,18 +110,60 @@ func TestRecordRelayOutcomeCountsTrueUnderConcurrency(t *testing.T) {
 	// 6 failures and 6 deliveries, interleaved by the scheduler: the run ends somewhere in 0..6.
 	ep := relayPeer(t, s, ctx, "health-race")
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	type write struct {
+		delivered bool
+		run       int // the run this write's own RETURNING row reported
+	}
+	var writes []write
+	runs, failures := map[int]bool{}, map[int]bool{}
 	for i := 0; i < 12; i++ {
 		o := failedRelay(ep, "network", 0)
 		if i%2 == 0 {
 			o = RelayOutcome{EndpointID: ep, Delivered: true}
 		}
 		wg.Add(1)
-		go func() { defer wg.Done(); _, _ = record(o) }()
+		go func() {
+			defer wg.Done()
+			h, _, err := s.RecordRelayOutcome(ctx, o)
+			if err != nil || h.LastRelayAt == nil {
+				t.Errorf("record: %+v, %v", h, err)
+				return
+			}
+			mu.Lock()
+			writes = append(writes, write{delivered: o.Delivered, run: h.ConsecutiveFailures})
+			mu.Unlock()
+		}()
 	}
 	wg.Wait()
+	// Every write read and bumped the counter under the row lock, so the runs the 12 writes
+	// reported are one serial history, whichever order the database locked them in: a delivery
+	// reports 0, a failure reports one more than the counter it found. A read-then-write in Go
+	// loses updates; now() is the statement's start, not its lock time, so the stamps cannot order
+	// the writes, but these hold in every order: a delivery never reports a run, a failure never
+	// reports 0, a failure's run was reported by the failure before it (or is 1), and the row ends
+	// on a run some write reported, still enabled.
+	for _, w := range writes {
+		runs[w.run] = true
+		switch {
+		case w.delivered && w.run != 0:
+			t.Fatalf("a delivery reported run %d; want 0", w.run)
+		case w.delivered:
+		case w.run == 0:
+			t.Fatalf("a failure reported run 0")
+		default:
+			failures[w.run] = true
+		}
+	}
+	for k := range failures {
+		if k > 1 && !failures[k-1] {
+			t.Fatalf("a failure reported run %d and none reported %d before it", k, k-1)
+		}
+	}
 	health, err := s.RelayHealthFor(ctx, ep)
-	if err != nil || health.ConsecutiveFailures > 6 {
-		t.Fatalf("run = %d after 6 failures and 6 deliveries, %v; want the true run", health.ConsecutiveFailures, err)
+	if err != nil || health.DisabledReason != "" || !runs[health.ConsecutiveFailures] {
+		t.Fatalf("after 6 failures and 6 deliveries: health %+v err %v; want the row to be a run some write reported (%v), still enabled",
+			health, err, runs)
 	}
 
 	// 40 failures at once: the count is all of them and exactly one write reported the disable.
