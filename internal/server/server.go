@@ -486,6 +486,10 @@ func newRouter(d routerDeps) chi.Router {
 			if errors.As(err, &refused) {
 				return web.PeerRegistrationResult{}, &web.PeerRefusal{Msg: refused.msg}
 			}
+			if errors.Is(err, errPeerUnavailable) {
+				// Already logged by reason; the board answers 503, like the operator API.
+				return web.PeerRegistrationResult{}, web.ErrPeerUnavailable
+			}
 			return web.PeerRegistrationResult{}, err
 		}
 		return web.PeerRegistrationResult{

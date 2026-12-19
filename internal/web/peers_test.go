@@ -8,7 +8,13 @@ package web
 // Auth Descriptor".
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -134,5 +140,35 @@ func TestPeerCardFromProjectsHostsAndSchemeOnly(t *testing.T) {
 	broken := peerCardFrom(store.A2APeer{Name: "agent-name", Card: json.RawMessage(`{}`)})
 	if broken.Name != "agent-name" {
 		t.Errorf("a card that no longer projects degrades to the agent name, got %q", broken.Name)
+	}
+}
+
+// A registrar that cannot store a descriptor (no secret encryption key on the instance) is a 503
+// with the reason, not an "internal error"; any other registrar failure stays a bare 500 that
+// echoes none of the form. Neither reaches the store, and neither is a refusal re-render.
+func TestPeersRegisterUnavailableIsA503(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    error
+		status int
+	}{
+		"no key":         {ErrPeerUnavailable, http.StatusServiceUnavailable},
+		"internal":       {errors.New("store: register peer agent: boom"), http.StatusInternalServerError},
+		"wrapped no key": {fmt.Errorf("register: %w", ErrPeerUnavailable), http.StatusServiceUnavailable},
+	} {
+		h := newTestHandler(t)
+		h.SetPeerRegistrar(func(context.Context, string, PeerRegistrationRequest) (PeerRegistrationResult, error) {
+			return PeerRegistrationResult{}, tc.err
+		})
+		form := url.Values{"card_url": {"https://peer.example.com/card"}, "auth_scheme": {"bearer"}, "auth_secret": {"descriptor_secret_once"}}
+		req := httptest.NewRequest(http.MethodPost, "/peers", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.RegisterPeer(rec, req)
+		if rec.Code != tc.status {
+			t.Errorf("%s: %d, want %d (%s)", name, rec.Code, tc.status, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "descriptor_secret_once") || strings.Contains(rec.Body.String(), "peer.example.com") {
+			t.Errorf("%s: the error response echoes the form", name)
+		}
 	}
 }

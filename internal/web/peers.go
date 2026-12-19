@@ -44,6 +44,10 @@ type PeerRefusal struct{ Msg string }
 
 func (e *PeerRefusal) Error() string { return e.Msg }
 
+// ErrPeerUnavailable marks a registration refused because the instance holds no secret encryption
+// key, so a descriptor cannot be stored sealed. The board answers 503 with the reason.
+var ErrPeerUnavailable = errors.New("peer registration unavailable: no secret encryption key configured")
+
 // PeerRegistrationRequest is what the board form submits.
 type PeerRegistrationRequest struct {
 	Name       string
@@ -212,6 +216,10 @@ func (h *Handler) RegisterPeer(w http.ResponseWriter, r *http.Request) {
 		var refused *PeerRefusal
 		if errors.As(err, &refused) {
 			fail(refused.Msg)
+			return
+		}
+		if errors.Is(err, ErrPeerUnavailable) {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		// Logged by the registrar's own layer with ids only; the form values stay out of here.
