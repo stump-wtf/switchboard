@@ -39,6 +39,12 @@ const (
 	DefaultWorkers = 8
 	// DefaultAttemptTimeout bounds one attempt: connection, TLS and response headers.
 	DefaultAttemptTimeout = 5 * time.Second
+	// DefaultDrainTimeout bounds the whole shutdown drain: how long Run may spend handing the
+	// relays still queued back through OnAbandon after the workers have stopped. Each hand-back is
+	// a store write bounded at 5 s, so a full queue draining while the store is down would else
+	// outlast the shutdown grace period. Whatever the bound leaves undrained is recovered by the
+	// lease reaper, like any relay lost to a restart.
+	DefaultDrainTimeout = 5 * time.Second
 	// MaxAttempts is the most attempts one relay may have.
 	MaxAttempts = 3
 	// MaxAttemptsCeiling is the most an operator may configure.
@@ -62,7 +68,8 @@ type Sender interface {
 // Relay is one logical delivery: one message/send for one todo transition to one peer. MessageID
 // is stable across all attempts so the peer can dedup. URL is the peer's card url; it is given to
 // the Sender and never logged. Work is the work item the message carries, passed to the Sender
-// untouched.
+// untouched. CallbackToken is this relay's per-relay push-callback token (token.go): minted before
+// the first attempt, stable across them, and never logged.
 type Relay struct {
 	PeerID     string
 	EndpointID string
@@ -70,7 +77,13 @@ type Relay struct {
 	Queue      string
 	URL        string
 	MessageID  string
-	Work       any
+	// CallbackToken is the credential of this relay's callback route (SPEC-0040 REQ-3). It reaches
+	// the wire in the registered push config's URL and nowhere else; no log line carries it.
+	CallbackToken string
+	Work          any
+	// Token is the per-relay callback token (SPEC-0040 REQ-3): minted with MessageID, stable across
+	// the attempts, and never logged. The sender puts it in the callback URL it gives the peer.
+	Token string
 }
 
 // Delivery is the outcome of one relay, after all its attempts.
@@ -119,6 +132,9 @@ type Options struct {
 	MaxAttempts int
 	// Backoff lists the wait before each retry after the first.
 	Backoff []time.Duration
+	// DrainTimeout bounds the shutdown drain; 0 is DefaultDrainTimeout, and a negative value skips
+	// the drain entirely.
+	DrainTimeout time.Duration
 	// Metrics receives the REQ-7 counters; nil counts nothing.
 	Metrics Metrics
 	// OnDelivery observes every finished relay. It must not block.
@@ -165,6 +181,9 @@ func New(o Options) *Worker {
 	o.MaxAttempts = min(o.MaxAttempts, MaxAttemptsCeiling)
 	if len(o.Backoff) == 0 {
 		o.Backoff = DefaultBackoff
+	}
+	if o.DrainTimeout == 0 {
+		o.DrainTimeout = DefaultDrainTimeout
 	}
 	if o.Metrics == nil {
 		o.Metrics = nopMetrics{}
@@ -252,15 +271,28 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 	wg.Wait()
 	// Nothing is delivering any more, so whatever is left in the queue will never be attempted.
-	// Under the write side of enqueueMu, so no relay can slip in behind the drain.
+	// Under the write side of enqueueMu, so no relay can slip in behind the drain. The drain has a
+	// total bound: each hand-back is a store write, and a store that is down would hold shutdown
+	// past its grace period one relay at a time. Past the bound the rest are left where they are,
+	// counted here, and the lease reaper recovers their todos.
 	w.enqueueMu.Lock()
 	defer w.enqueueMu.Unlock()
 	w.exited = true
+	drain, drainCancel := context.WithTimeout(context.Background(), max(w.opts.DrainTimeout, 0))
+	defer drainCancel()
+	undrained := 0
 	for {
 		select {
 		case r := <-w.queue:
+			if drain.Err() != nil {
+				undrained++
+				continue
+			}
 			w.abandon(r)
 		default:
+			if undrained > 0 {
+				w.log.Warn("agent relay drain bounded", "undrained", undrained, "timeout_ms", w.opts.DrainTimeout.Milliseconds())
+			}
 			return
 		}
 	}
@@ -304,6 +336,9 @@ func (w *Worker) Deliver(ctx context.Context, r Relay) Delivery {
 func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 	if r.MessageID == "" {
 		r.MessageID = newMessageID()
+	}
+	if r.Token == "" {
+		r.Token = newRelayToken()
 	}
 	out := Delivery{PeerID: r.PeerID, EndpointID: r.EndpointID, TodoID: r.TodoID, MessageID: r.MessageID}
 	for attempt := 1; attempt <= w.opts.MaxAttempts && ctx.Err() == nil; attempt++ {

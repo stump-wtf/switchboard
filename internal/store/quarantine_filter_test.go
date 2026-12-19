@@ -314,6 +314,26 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			}
 			return nil
 		},
+		"SetRelayCallback": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			if err := s.SetRelayCallback(ctx, ep, id, "held-hash", "task-x"); err != nil {
+				return fmt.Errorf("SetRelayCallback = %v", err)
+			}
+			if _, err := s.RelayTodoByToken(ctx, "held-hash"); !errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("a held todo took relay state: RelayTodoByToken = %v", err)
+			}
+			return unchanged(t, f, id, "quarantine/pending/")
+		},
+		"RelayTodoByToken": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			if _, err := f.s.pool.Exec(ctx, `UPDATE todos SET relay_token_hash = 'held-lookup' WHERE id = $1`, id); err != nil {
+				return fmt.Errorf("plant hash: %v", err)
+			}
+			if _, err := s.RelayTodoByToken(ctx, "held-lookup"); !errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("RelayTodoByToken = %v, want not found", err)
+			}
+			return nil
+		},
 		"PendingDoorbellTodos": func(t *testing.T) error {
 			id := f.seedHeld(t, "pending")
 			got, err := s.PendingDoorbellTodos(ctx, ep, QueueQuarantine, 200)

@@ -219,10 +219,9 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		wireNotifyHookMetrics(webh, mtr)
 	}
 	// The agent-relay trigger and its delivery worker (SPEC-0040 REQ-1, REQ-4) branch at the same
-	// ready hook, beside the dispatcher, and stop on this same lifecycle context. It has no sender
-	// until the message/send story lands, so this starts nothing yet and the relay series stay
-	// honestly absent until then.
-	relayTrigger := startRelayWorker(ctx, cfg, relaySender, st, mtr, log)
+	// ready hook, beside the dispatcher, and stop on this same lifecycle context. Its sender is the
+	// message/send POST (SPEC-0040 REQ-2), behind the same SSRF guard the notify hooks use.
+	relayTrigger := startRelayWorker(ctx, cfg, relayPoster(cfg.BaseURL, hookValidator, st), st, mtr, log)
 
 	r := newRouter(routerDeps{
 		st:    st,
@@ -1012,6 +1011,15 @@ func startNotifyDispatcher(ctx context.Context, st notifyDispatchStore, v *push.
 	return d
 }
 
+// relayPoster builds the agent relay's message/send sender: the shared SSRF guard (HTTPS unless
+// PushAllowHTTP, re-validated before every dial), the store that opens each peer's auth descriptor
+// and records what an attempt produced, and switchboard's own base URL, which the per-relay
+// callback URL the peer is given is built from. It is a function of its inputs so a test proves the
+// wiring rather than a sender it built itself. Governing: SPEC-0040 REQ-2, REQ-3.
+func relayPoster(baseURL string, v *push.Validator, st *store.Store) *relay.Poster {
+	return &relay.Poster{Validator: v, Store: st, CallbackBaseURL: baseURL}
+}
+
 // relayStore is the store surface the relay wiring needs: what the trigger reads and claims
 // through, plus the ready hook it branches at.
 type relayStore interface {
@@ -1023,8 +1031,8 @@ type relayStore interface {
 // configuration, subscribes the trigger to st's ready hook beside the notify-hook dispatcher, and
 // runs it on ctx, returning it. Run calls its Stop at shutdown, which waits for the trigger's
 // staging, the attempt in flight and the worker's queue, so every relay-held claim is settled.
-// A nil sender means nothing can be relayed yet, so nothing starts, nothing subscribes and no
-// series is created. It is split out of Run so a test drives the real wiring rather than a trigger
+// A nil sender (no SSRF guard could be built) means nothing can be relayed, so nothing starts,
+// nothing subscribes and no series are created. It is split out of Run so a test drives the real wiring rather than a trigger
 // it built itself. Governing: SPEC-0040 REQ-1, REQ-4, REQ-9.
 func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, st relayStore, mtr *metrics.Metrics, log *slog.Logger) *relay.Trigger {
 	if sender == nil {
@@ -1041,11 +1049,6 @@ func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sende
 	go tr.Run(ctx)
 	return tr
 }
-
-// relaySender is the seam the message/send POST plugs into (SPEC-0040 REQ-2). No implementation
-// ships with the trigger, so it is nil until that story lands: until then nothing is claimed or
-// relayed, and a peer endpoint's todos stay pending and claimable by pull.
-var relaySender relay.Sender
 
 // notifyHookValidator builds the SSRF guard the notify-hook verbs (and later the dispatcher) share
 // from the operator's configuration: the http opt-in, the CIDR allowlist, and this server's own

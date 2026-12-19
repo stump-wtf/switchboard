@@ -12,6 +12,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -432,5 +433,70 @@ func TestE2EFailedRelayReleasesTheTodo(t *testing.T) {
 	}
 	if summary != "relay not delivered: network" {
 		t.Fatalf("attempt summary = %q", summary)
+	}
+}
+
+// End to end with the real sender (issue #648): the ready hook's relay goes out as a
+// message/send carrying the work item, and the todo comes back holding the peer's Task id and a
+// callback token hash that resolves to it.
+func TestE2ERelayPostRecordsTheTaskAndCallback(t *testing.T) {
+	pool, ctx := e2ePool(t)
+	st := store.New(pool)
+	_, _, peer := e2eEndpoint(t, ctx, st, "poster", true)
+	h := newPoster(t, okHandler)
+	h.p.Store, h.p.CallbackBaseURL = st, "https://switchboard.example"
+	w := New(Options{Sender: h.p, QueueSize: 16, Workers: 1, AttemptTimeout: 2 * time.Second})
+	tr := NewTrigger(TriggerOptions{Store: st, Worker: w, ClaimTTL: 2 * time.Second})
+	st.AddTodoReadyHook(tr.OnTodoReady)
+	go tr.Run(ctx)
+	t.Cleanup(tr.Stop)
+
+	td := create(t, ctx, st, peer, "e2e-post", true)
+	got := <-h.seen
+	var req struct {
+		Params struct {
+			Message struct {
+				Parts []struct {
+					Kind string          `json:"kind"`
+					Data json.RawMessage `json:"data"`
+				} `json:"parts"`
+			} `json:"message"`
+			Configuration struct {
+				Push *struct {
+					URL string `json:"url"`
+				} `json:"pushNotificationConfig"`
+			} `json:"configuration"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(got.body, &req); err != nil || len(req.Params.Message.Parts) != 2 {
+		t.Fatalf("request = %s (%v)", got.body, err)
+	}
+	var data struct {
+		TodoID  string `json:"todo_id"`
+		Payload struct {
+			Body string `json:"body"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(req.Params.Message.Parts[1].Data, &data); err != nil || data.TodoID != td.ID || data.Payload.Body != "issue body" {
+		t.Fatalf("data part = %s", req.Params.Message.Parts[1].Data)
+	}
+	callback := req.Params.Configuration.Push.URL
+	if !strings.HasPrefix(callback, "https://switchboard.example/relay/") || len(strings.TrimPrefix(callback, "https://switchboard.example/relay/")) < 22 {
+		t.Fatalf("callback url has no per-relay token")
+	}
+	token := strings.TrimPrefix(callback, "https://switchboard.example/relay/")
+	if found, err := st.RelayTodoByToken(ctx, token); err == nil {
+		t.Fatalf("the token itself resolves: %+v", found.ID)
+	}
+	found, err := st.RelayTodoByToken(ctx, cred.Hash(token))
+	if err != nil || found.ID != td.ID {
+		t.Fatalf("by token hash = %s, %v", found.ID, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && todoState(t, ctx, st, peer, td.ID).A2ATaskID != "task-7" {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if held := todoState(t, ctx, st, peer, td.ID); held.A2ATaskID != "task-7" || held.State != "claimed" || held.Owner != RelayClaimant {
+		t.Fatalf("todo after the relay = task %q, %s/%q", held.A2ATaskID, held.State, held.Owner)
 	}
 }

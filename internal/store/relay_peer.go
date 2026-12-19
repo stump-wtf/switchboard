@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -57,4 +58,83 @@ func (s *Store) RelayPeer(ctx context.Context, endpointID string) (RelayPeer, er
 		return RelayPeer{}, ErrNotFound
 	}
 	return p, nil
+}
+
+// RelayPeerAuth opens the peer's auth descriptor for the relay's outbound call: the plaintext
+// secret, for the sender about to dial. Like RelayPeer it is a system read with no human to scope
+// to. A peer with no descriptor is a zero PeerAuthSecret and no error; an endpoint that is not a
+// live peer is ErrNotFound. A descriptor that is not sealed ciphertext is refused
+// (ErrSecretNotSealed): nothing in this package writes one.
+func (s *Store) RelayPeerAuth(ctx context.Context, endpointID string) (PeerAuthSecret, error) {
+	if !isUUID(endpointID) {
+		return PeerAuthSecret{}, ErrNotFound
+	}
+	var stored *string
+	var scheme, header string
+	err := s.pool.QueryRow(ctx, `
+		SELECT ag.runtime_meta->'a2a'->'auth'->>'secret',
+			COALESCE(ag.runtime_meta->'a2a'->'auth'->>'scheme', ''),
+			COALESCE(ag.runtime_meta->'a2a'->'auth'->>'header', '')
+		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
+		WHERE e.id = $1 AND e.transport = $2 AND e.state = 'active'
+			AND (e.expires_at IS NULL OR e.expires_at > now())`,
+		endpointID, TransportA2A,
+	).Scan(&stored, &scheme, &header)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PeerAuthSecret{}, ErrNotFound
+	}
+	if err != nil {
+		return PeerAuthSecret{}, fmt.Errorf("store: relay peer auth for endpoint %s: %w", endpointID, err)
+	}
+	if stored == nil || scheme == "" {
+		return PeerAuthSecret{}, nil
+	}
+	if s.secretCipher == nil {
+		return PeerAuthSecret{}, ErrSecretCipherRequired
+	}
+	if !strings.HasPrefix(*stored, sealedSecretPrefix) {
+		return PeerAuthSecret{}, ErrSecretNotSealed
+	}
+	plaintext, err := s.secretCipher.Decrypt(*stored)
+	if err != nil {
+		return PeerAuthSecret{}, fmt.Errorf("store: open relay peer auth secret: %w", err)
+	}
+	return PeerAuthSecret{Scheme: scheme, Header: header, Secret: plaintext}, nil
+}
+
+// SetRelayCallback records what a relay's message/send produced on its todo (SPEC-0040 REQ-2). An
+// empty tokenHash leaves the callback token as it is; an empty taskID leaves the task id. The
+// token hash is written before the first dial, so a callback that lands while the peer is still
+// answering resolves to the todo; the task id is written once a 2xx carries one. The todo is
+// matched by id and endpoint only, never by owner: the peer may answer after the relay's claim
+// lapsed, and the task id is a fact about the todo, not about the claim. A quarantined todo is
+// never relayed, so neither write touches one.
+func (s *Store) SetRelayCallback(ctx context.Context, endpointID, id, tokenHash, taskID string) error {
+	if err := endpointScope(endpointID); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE todos SET
+			relay_token_hash = CASE WHEN $3::text = '' THEN relay_token_hash ELSE $3::text END,
+			a2a_task_id = CASE WHEN $4::text = '' THEN a2a_task_id ELSE $4::text END
+		WHERE id = $2 AND endpoint_id = $1 AND queue <> 'quarantine'`, endpointID, id, tokenHash, taskID)
+	if err != nil {
+		return fmt.Errorf("store: set relay callback on todo %s: %w", id, err)
+	}
+	return nil
+}
+
+// RelayTodoByToken resolves a per-relay callback token's hash to its todo (SPEC-0040 REQ-3): the
+// callback route's lookup, through the store so it works on any instance and after a restart. An
+// unknown hash is ErrNotFound, the same answer for every unknown value; a held (quarantine) todo is
+// never relayed, so its hash resolves to nothing here.
+func (s *Store) RelayTodoByToken(ctx context.Context, tokenHash string) (Todo, error) {
+	t, err := scanTodo(s.pool.QueryRow(ctx, `SELECT `+todoCols+` FROM todos WHERE relay_token_hash = $1 AND queue <> 'quarantine'`, tokenHash))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Todo{}, ErrNotFound
+	}
+	if err != nil {
+		return Todo{}, fmt.Errorf("store: relay todo by token: %w", err)
+	}
+	return t, nil
 }

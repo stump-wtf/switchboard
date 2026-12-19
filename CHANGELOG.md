@@ -15,6 +15,25 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **Agent relays are sent: the `message/send` POST with its push callback config.** The relay worker
+  now has its sender. Each attempt POSTs an A2A JSON-RPC `message/send` to the peer's card `url`,
+  authenticated with the peer's stored auth descriptor (bearer or API key), carrying a text part with
+  the todo's one-line summary (neutralized and cut at 200 characters, as the doorbell's is) and a data
+  part with the whole work item: the todo id, queue, kind, source, title, summary, routing trace, work
+  order, attempt count and payload. A `messageId` stays the same across a relay's attempts so a peer
+  can dedup, and a `PushNotificationConfig` points the peer's task-state frames at switchboard's own
+  `/relay/{token}` route with a per-relay 128-bit token. The card `url` is re-validated by the SSRF
+  guard immediately before every dial and the connection is pinned to the addresses it approved;
+  redirects are never followed; at most 64 KiB of the response is read; a `2xx` is delivered whether
+  or not it carries a Task, and a Task id is recorded on the todo. Only the callback token's hash is
+  stored (migration 0039 adds `todos.a2a_task_id` and `todos.relay_token_hash`), so a callback resolves
+  to its todo through the store on any instance. Two review follow-ups ride along: the shutdown drain
+  is bounded in total, so a store that is down cannot hold shutdown past its grace period one relay
+  at a time, and a second `SetTodoReadyHook` is refused instead of silently dropping the dispatcher or
+  the relay trigger. The callback route itself and peer health are still to come (#649, #650). See
+  [SPEC-0040](docs/openspec/specs/agent-relay/spec.md) and
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #641.
+
 - **Agent relays fire from the ready hook and hold the claim on the peer's behalf.** A todo pinned to
   an `a2a` endpoint now branches at the store's ready hook, the same committed-transition seam and
   SPEC-0011 sender gate the channel doorbell and notify hooks use: a verified (or token-trust) delivery
@@ -27,7 +46,7 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   claimable; `working` and artifact frames heartbeat the claim through the relay trigger; lease expiry
   re-queues and re-fires with the attempt count. The store's ready hook accepts more than one subscriber
   (`AddTodoReadyHook`), the relay worker joins its in-flight attempt on shutdown, and nothing is relayed
-  yet in a stock build, since the `message/send` sender is still unimplemented (#648). See
+  yet at that point, since the `message/send` sender had not landed. See
   [SPEC-0040](docs/openspec/specs/agent-relay/spec.md) and
   [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #641.
 
