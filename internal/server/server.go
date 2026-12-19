@@ -324,6 +324,12 @@ type routerDeps struct {
 	// deterministic clock on it can assert 429s without racing bucket refill against runner speed
 	// (issue #598). nil keeps the production default.
 	writeRL *rateLimiter
+	// peerGuard overrides the operator API's peer-card SSRF guard (api_a2a_peers.go). A DB suite
+	// installs a validator with an injected resolver to drive the private-address refusal
+	// deterministically; nil keeps the production guard built from cfg.
+	peerGuard *push.Validator
+	// peerFetch overrides the API's card fetcher wholesale (the dial seam); nil builds it on the guard.
+	peerFetch *a2a.CardFetcher
 }
 
 // newRouter builds the full switchboard route table. Route grouping is the security baseline:
@@ -461,6 +467,49 @@ func newRouter(d routerDeps) chi.Router {
 	}
 	if d.writeRL != nil {
 		api.writeRL = d.writeRL
+	}
+	// The peer-card guard (SPEC-0039 REQ "Peer Registration"): the operator's http opt-in, listen
+	// addresses and the CIDR allowlist that lets a homelab register a peer on a private range.
+	// Run already refuses to start on a malformed list, so a parse failure here (a bare test
+	// router) keeps the guard without the allowlist rather than failing the route table.
+	api.peerGuard = d.peerGuard
+	api.peerFetch = d.peerFetch
+	// The board's register form rides the API's one registration path (web.PeerRegistrar), so
+	// the two surfaces cannot disagree about what a registration is.
+	d.webh.SetPeerRegistrar(func(ctx context.Context, humanID string, req web.PeerRegistrationRequest) (web.PeerRegistrationResult, error) {
+		out, err := api.registerPeer(ctx, humanID, registerPeerIn{
+			CardURL: req.CardURL, Name: req.Name, Queues: req.Queues,
+			Auth: &registerPeerAuthIn{Scheme: req.AuthScheme, Header: req.AuthHeader, Secret: req.AuthSecret},
+		})
+		if err != nil {
+			var refused *peerRefusal
+			if errors.As(err, &refused) {
+				return web.PeerRegistrationResult{}, &web.PeerRefusal{Msg: refused.msg}
+			}
+			if errors.Is(err, errPeerUnavailable) {
+				// Already logged by reason; the board answers 503, like the operator API.
+				return web.PeerRegistrationResult{}, web.ErrPeerUnavailable
+			}
+			return web.PeerRegistrationResult{}, err
+		}
+		return web.PeerRegistrationResult{
+			EndpointID: out.Endpoint.ID, Slug: out.Endpoint.Slug, State: out.Endpoint.State,
+			Transport: out.Endpoint.Transport, MCPURL: out.Endpoint.MCPURL, Token: out.Endpoint.Token,
+			Queues: out.Endpoint.Queues, Verbs: out.Endpoint.Verbs, AgentName: out.Agent.Name,
+			CardName: out.Card.Name, CardDesc: out.Card.Description, CardWorkURL: out.Card.URL,
+			AuthScheme: out.AuthScheme, AuthSecret: out.AuthSecret,
+		}, nil
+	})
+	if api.peerGuard == nil {
+		allow, err := push.ParseCIDRList(d.cfg.NotifyHookAllowCIDRs)
+		if err != nil {
+			d.log.Warn("peer card SSRF allowlist not applied", "err", err)
+		}
+		api.peerGuard = push.New(
+			push.WithAllowHTTP(d.cfg.PushAllowHTTP),
+			push.WithAllowCIDRs(allow...),
+			push.WithOwnListenAddrs(d.cfg.Addr),
+		)
 	}
 	r.Mount("/api/v1", api.Routes())
 
@@ -633,10 +682,28 @@ func newRouter(d routerDeps) chi.Router {
 		pr.Post("/personas", d.webh.CreatePersona)
 		pr.Post("/personas/{id}", d.webh.UpdatePersona)
 		pr.Post("/personas/{id}/delete", d.webh.DeletePersona)
+		// A2A peers (SPEC-0039 REQ "Peer Registration"): the Peers view, the register form (the
+		// POST is the shared registration path — card fetched through the SSRF guard, agent +
+		// endpoint in one transaction — with its one-time reveal), and the per-peer page. Session-
+		// gated like every other screen; the POST sits in its own group below (body cap, limiter,
+		// CSRF).
+		pr.Get("/peers", d.webh.Peers)
+		pr.Get("/peers/{id}", d.webh.PeerPage)
 		pr.Post("/logout", d.authr.Logout)
 		// Quarantine view (SPEC-0026 REQ-9): the owner's held deliveries. The GET lives here; the
 		// action POSTs are in their own group below with a tighter body cap.
 		pr.Get("/quarantine", d.webh.Quarantine)
+	})
+
+	// The peer register form (SPEC-0039 REQ "Peer Registration"). Its own group so the 64 KiB cap
+	// and the parse run BEFORE RequireCSRF reads the token: an oversized form is a 413, never a
+	// half-parsed form (the quarantine group's pattern). Same session, limiter and CSRF gates.
+	r.Group(func(prr chi.Router) {
+		prr.Use(formLimit(64 << 10))
+		prr.Use(d.authr.RequireHuman)
+		prr.Use(humanRL.postMiddleware)
+		prr.Use(d.authr.RequireCSRF)
+		prr.Post("/peers", d.webh.RegisterPeer)
 	})
 
 	// Quarantine actions (SPEC-0026 REQ-9, REQ-7): release, discard, and trust-this-actor-and-release.

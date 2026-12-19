@@ -40,18 +40,18 @@ Everything comes from the environment; `serve` takes no flags.
 | `SWITCHBOARD_GITHUB_CLIENT_ID` | — | Optional second login provider (GitHub OAuth, ADR-0026). When set with its secret, the login page gains "Log in with GitHub". |
 | `SWITCHBOARD_GITHUB_CLIENT_SECRET` | — | |
 | `SWITCHBOARD_GITHUB_REDIRECT_URL` | `<base>/auth/callback` | Override only if your proxy rewrites paths. |
-| `SWITCHBOARD_SECRET_ENCRYPTION_KEY` | — | Recommended. Encrypts webhook signing secrets at rest. 32 bytes, base64 or hex. **Empty stores them in plaintext**; see [Secrets at rest](/guides/security-model#secrets-at-rest). |
+| `SWITCHBOARD_SECRET_ENCRYPTION_KEY` | — | Recommended. Encrypts webhook signing secrets at rest; required to store the auth descriptor (bearer token or API key) of a registered A2A peer — without it, registering a peer with a descriptor answers 503, and one without still registers. 32 bytes, base64 or hex. **Empty stores them in plaintext**; see [Secrets at rest](/guides/security-model#secrets-at-rest). |
 | `SWITCHBOARD_WEBHOOK_ALLOW_SUPPLIED_SECRET` | off | Lets `create_webhook` accept a `signing_secret` for a source Switchboard normally mints secrets for (GitHub, Gitea, Cairn). Off, such a call is refused with `invalid_argument`, because a secret you pasted is one more secret to track and rotate. Provider-issued secrets — Stripe's and Slack's — are always accepted, are never stored in plaintext (they need `SWITCHBOARD_SECRET_ENCRYPTION_KEY`), and are recorded in `webhook_secret_audit` with a fingerprint of who wrote which. Such a webhook reports `secret_supplied: true`, and `rotate_webhook` replaces its secret with a minted one. |
 | `SWITCHBOARD_DEV_LOGIN` | off | Unauthenticated local login. Never in production. |
 | `SWITCHBOARD_WEBHOOK_RATE_RPS` | `10` | Per-client-IP refill rate (requests/second) of the inbound webhook throttle. Raise it if a producer's bursts outrun the bucket: a sender that never retries a `429` — Gitea deliveries among them — loses every event the limiter rejects. Per-webhook bucketing after signature verification is a tracked follow-up. Must be a positive integer. |
 | `SWITCHBOARD_WEBHOOK_BURST` | `20` | Per-client-IP bucket capacity of the same throttle: how many deliveries may arrive at once before throttling starts. Raise it together with the rate for a sender that files batches. Must be a positive integer. |
 | `SWITCHBOARD_NOTIFY_HOOK_MAX` | `5` | Per-endpoint ceiling on outbound notify hooks. `0` turns notify hooks off. Notify hooks also require `SWITCHBOARD_SECRET_ENCRYPTION_KEY`: without it, no hook can be created, because a hook secret is never stored in plaintext. |
-| `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks may target despite the private-address rule. Off by default. **Read the warning below before setting it.** |
+| `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks, and A2A peer Agent Card URLs and work URLs, may target despite the private-address rule. Off by default. **Read the warning below before setting it.** |
 | `SWITCHBOARD_RELAY_QUEUE_SIZE` | `1024` | Relays the agent-relay delivery queue holds per instance. A relay produced while it is full is dropped and counted; its todo stays pending and claimable. |
 | `SWITCHBOARD_RELAY_WORKERS` | `8` | Relays one instance delivers at once. |
 | `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` | `5s` | How long one relay attempt may take, connection to response headers. A slower peer is a timeout attempt and is retried. |
 | `SWITCHBOARD_RELAY_MAX_ATTEMPTS` | `3` | Attempts one relay gets, 1 to 3. The spec caps it at three. |
-| `SWITCHBOARD_PUSH_ALLOW_HTTP` | off | Allows plain `http://` notify-hook targets. Never in production: notifications then travel unencrypted. |
+| `SWITCHBOARD_PUSH_ALLOW_HTTP` | off | Allows plain `http://` notify-hook targets and A2A peer Agent Card URLs. Never in production: notifications then travel unencrypted. |
 | `SWITCHBOARD_METRICS_TOKEN` | — | Scrape token for `GET /metrics`. Unset, the endpoint answers `401` to everything. At least 32 bytes. See [Metrics](#metrics). |
 | `SWITCHBOARD_FRIENDING`, `SWITCHBOARD_PERSONAS`, `SWITCHBOARD_A2A`, `SWITCHBOARD_A2UI` | off | Advanced capabilities, hidden until switched on. |
 | `SWITCHBOARD_ATTEMPT_SUMMARY_FROM_RESULT` | off | Set to `true` so a `complete` or `fail` with no `summary` stores the compact JSON of its `result` as the attempt summary. Off because clients written before attempt history never expected anyone else to read `result`: turning it on replays it to every later claimer in `prior_attempts` and `get_todo`. See [Attempt history](/guides/attempt-history#summary-from-result). |
@@ -66,7 +66,7 @@ the service runs, so a change needs no restart. See
 [Attempt history](/guides/attempt-history#retention).
 
 :::danger `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` exposes those ranges to every tenant
-Notify hooks refuse private, loopback, link-local, unique-local, CGNAT and multicast targets, so an
+Notify hooks (and, through the same list, A2A peer registration) refuse private, loopback, link-local, unique-local, CGNAT and multicast targets, so an
 agent cannot aim Switchboard at your internal network. The allowlist lifts that for the ranges you
 list, **for every endpoint of every human on the instance**, not only yours. Use it only on a
 single-tenant or homelab install, and list the narrowest ranges that work: `127.0.0.1/32` for a

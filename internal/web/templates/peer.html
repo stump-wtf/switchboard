@@ -1,0 +1,45 @@
+{{define "content"}}
+{{/* Governing: ADR-0059, SPEC-0039 — the per-peer page. Today it is the stub the next stories
+     fill in: the peer's identity (the endpoint it IS), what its cached card says, and the scope
+     it was granted. Refresh, health and removal land here in their own stories; nothing on this
+     page mutates yet. No secret is in the model: the descriptor appears as its scheme name.
+     Every peer-supplied string is escaped by html/template. */}}
+{{$d := .PeerDetail}}
+<div class="sb-page-head">
+  <div>
+    <h1 class="sb-page-title">{{$d.Peer.Name}}</h1>
+    <p class="sb-tagline">a2a peer · registered by agent card</p>
+  </div>
+  <a class="sb-btn" href="/peers">Back to peers</a>
+</div>
+
+<section class="sb-card sb-epcard" data-sb-peer-detail="{{$d.Peer.ID}}" aria-label="Peer identity">
+  <h2 class="sb-epcard__name">{{$d.Peer.Name}}</h2>
+  <p class="sb-muted sb-mono">{{$d.Peer.Slug}} · transport <code>{{$d.Transport}}</code> · state <code>{{$d.Peer.State}}</code></p>
+  {{if $d.Peer.Description}}<p class="sb-epcard__desc">{{$d.Peer.Description}}</p>{{end}}
+  <dl class="sb-epcard__meta">
+    <dt class="sb-microlabel">Agent</dt><dd class="sb-mono">{{$d.Peer.Name}}</dd>
+    <dt class="sb-microlabel">Endpoint</dt><dd class="sb-mono">{{$d.Peer.ID}}</dd>
+    <dt class="sb-microlabel">Credential</dt><dd class="sb-mono"><code>{{$d.Peer.CredentialPrefix}}…</code> · revealed once at registration</dd>
+    <dt class="sb-microlabel">Auth descriptor</dt><dd class="sb-mono"><code>{{$d.Peer.AuthScheme}}</code>{{if and $d.Peer.AuthHeader (ne $d.Peer.AuthScheme "none")}} · header <code>{{$d.Peer.AuthHeader}}</code>{{end}} · secret never shown</dd>
+  </dl>
+</section>
+
+<section class="sb-card" aria-label="Cached card">
+  <h2 class="sb-modal__title">Cached agent card</h2>
+  <p class="sb-muted">Cached verbatim from <span class="sb-mono">{{$d.FetchedHost}}</span>. Refresh lands in a following story.</p>
+  <dl class="sb-epcard__meta">
+    <dt class="sb-microlabel">Work URL</dt><dd class="sb-mono">{{$d.WorkURL}}</dd>
+    {{if $d.SecurityNames}}<dt class="sb-microlabel">Card security schemes</dt><dd class="sb-mono">{{range $d.SecurityNames}}<code>{{.}}</code> {{end}}</dd>{{end}}
+  </dl>
+</section>
+
+<section class="sb-card" aria-label="Granted scope">
+  <h2 class="sb-modal__title">Granted scope</h2>
+  <div class="sb-fcard__intents">
+    <span class="sb-microlabel">scope</span>
+    <span class="sb-chips">{{range $d.Peer.Queues}}<span class="sb-chip sb-chip--queue">{{.}}</span>{{end}}{{range $d.Verbs}}<span class="sb-chip sb-chip--verb">{{.}}</span>{{end}}</span>
+  </div>
+  <p class="sb-help">the peer is an endpoint like any other: rule actions, webhook routes and exclusive delivery can name it</p>
+</section>
+{{end}}
