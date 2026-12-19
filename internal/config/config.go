@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/stump-wtf/switchboard/internal/provider"
 	"github.com/stump-wtf/switchboard/internal/push"
@@ -145,6 +146,24 @@ type Config struct {
 	// silently applying the default to a typo.
 	notifyHookMaxRaw string
 
+	// RelayQueueSize is the capacity of the per-instance agent-relay delivery queue; a relay
+	// produced while it is full is dropped and counted, and its todo is unaffected. Unset means
+	// DefaultRelayQueueSize. (SWITCHBOARD_RELAY_QUEUE_SIZE)
+	// RelayWorkers is how many relays one instance delivers at once. (SWITCHBOARD_RELAY_WORKERS)
+	// RelayAttemptTimeout bounds one relay attempt, connection to response headers. Unset means
+	// DefaultRelayAttemptTimeout. (SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT)
+	// RelayMaxAttempts is the attempt budget of one relay: 1 to relay.MaxAttemptsCeiling, so the
+	// spec's "at most 3" holds for any operator. Unset means relay.MaxAttempts.
+	// (SWITCHBOARD_RELAY_MAX_ATTEMPTS)
+	// A malformed value in any of them fails startup (Validate); a zero value means the default.
+	// Governing: SPEC-0040 REQ-4 (delivery is best-effort), REQ-9 (worker lifecycle).
+	RelayQueueSize      int
+	RelayWorkers        int
+	RelayAttemptTimeout time.Duration
+	RelayMaxAttempts    int
+	// relayRaw keeps the env values so Validate names the offending variable.
+	relayRaw map[string]string
+
 	// --- Inbound webhook throttle (SPEC-0001): per-client-IP token bucket on the ingest surface ---
 
 	// WebhookRateRPS is the per-client-IP refill rate of the inbound webhook limiter, in requests
@@ -182,6 +201,14 @@ type Config struct {
 // unset (SPEC-0024 REQ-1).
 const DefaultNotifyHookMax = 5
 
+// Default agent-relay delivery values (SPEC-0040 REQ-2, REQ-4).
+const (
+	DefaultRelayQueueSize      = 1024
+	DefaultRelayWorkers        = 8
+	DefaultRelayAttemptTimeout = 5 * time.Second
+	DefaultRelayMaxAttempts    = 3
+)
+
 // DefaultWebhookRateRPS and DefaultWebhookBurst are the inbound webhook limiter's per-client-IP
 // refill rate and bucket capacity when SWITCHBOARD_WEBHOOK_RATE_RPS / SWITCHBOARD_WEBHOOK_BURST
 // are unset — the values the limiter was hardcoded to before they became settings (#586).
@@ -201,6 +228,12 @@ const MinMetricsTokenLen = 32
 // FromEnv builds a Config from environment variables, applying defaults.
 func FromEnv() Config {
 	base := strings.TrimRight(getenv("SWITCHBOARD_BASE_URL", "http://127.0.0.1:8080"), "/")
+	envRaw := map[string]string{
+		"SWITCHBOARD_RELAY_QUEUE_SIZE":      strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_QUEUE_SIZE")),
+		"SWITCHBOARD_RELAY_WORKERS":         strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_WORKERS")),
+		"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT": strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT")),
+		"SWITCHBOARD_RELAY_MAX_ATTEMPTS":    strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_MAX_ATTEMPTS")),
+	}
 	redirect := os.Getenv("SWITCHBOARD_OIDC_REDIRECT_URL")
 	if redirect == "" {
 		redirect = base + "/auth/callback"
@@ -244,6 +277,11 @@ func FromEnv() Config {
 		providerReadOriginsRaw:     strings.TrimSpace(os.Getenv("SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS")),
 		AttemptSummaryFromResult:   envBool("SWITCHBOARD_ATTEMPT_SUMMARY_FROM_RESULT"),
 		WebhookAllowSuppliedSecret: envBool("SWITCHBOARD_WEBHOOK_ALLOW_SUPPLIED_SECRET"),
+		RelayQueueSize:             parsePositiveInt(envRaw["SWITCHBOARD_RELAY_QUEUE_SIZE"], DefaultRelayQueueSize),
+		RelayWorkers:               parsePositiveInt(envRaw["SWITCHBOARD_RELAY_WORKERS"], DefaultRelayWorkers),
+		RelayAttemptTimeout:        parsePositiveDuration(envRaw["SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT"], DefaultRelayAttemptTimeout),
+		RelayMaxAttempts:           parseRelayMaxAttempts(envRaw["SWITCHBOARD_RELAY_MAX_ATTEMPTS"]),
+		relayRaw:                   envRaw,
 	}
 }
 
@@ -281,6 +319,33 @@ func parseNotifyHookMax(raw string) int {
 	return n
 }
 
+// parseRelayMaxAttempts reads SWITCHBOARD_RELAY_MAX_ATTEMPTS: unset is the spec's budget, anything
+// else an integer from 1 to it. A bad or out-of-range value maps to -1, which Validate reports, so
+// an operator cannot raise the budget past the spec's "at most 3 attempts".
+func parseRelayMaxAttempts(raw string) int {
+	if raw == "" {
+		return DefaultRelayMaxAttempts
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > DefaultRelayMaxAttempts {
+		return -1
+	}
+	return n
+}
+
+// parsePositiveDuration reads a duration-style setting: unset is the default, anything else a
+// positive Go duration ("5s", "500ms"). A bad value maps to -1, which Validate reports.
+func parsePositiveDuration(raw string, def time.Duration) time.Duration {
+	if raw == "" {
+		return def
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return -1
+	}
+	return d
+}
+
 // Validate rejects configuration that must fail startup rather than run degraded. It never echoes
 // a secret value into its error.
 func (c Config) Validate() error {
@@ -299,6 +364,18 @@ func (c Config) Validate() error {
 	}
 	if _, err := push.ParseCIDRList(c.NotifyHookAllowCIDRs); err != nil {
 		return fmt.Errorf("config: SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS: %w", err)
+	}
+	if c.RelayQueueSize < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_QUEUE_SIZE=%q must be a positive integer (relays held per instance; the default is %d)", c.relayRaw["SWITCHBOARD_RELAY_QUEUE_SIZE"], DefaultRelayQueueSize)
+	}
+	if c.RelayWorkers < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_WORKERS=%q must be a positive integer (relays delivered at once; the default is %d)", c.relayRaw["SWITCHBOARD_RELAY_WORKERS"], DefaultRelayWorkers)
+	}
+	if c.RelayAttemptTimeout < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT=%q must be a positive duration such as 5s (the default is %s)", c.relayRaw["SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT"], DefaultRelayAttemptTimeout)
+	}
+	if c.RelayMaxAttempts < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_MAX_ATTEMPTS=%q must be an integer from 1 to %d (the spec's attempt budget; the default is %d)", c.relayRaw["SWITCHBOARD_RELAY_MAX_ATTEMPTS"], DefaultRelayMaxAttempts, DefaultRelayMaxAttempts)
 	}
 	if c.NotifyHookMax < 0 {
 		return fmt.Errorf("config: SWITCHBOARD_NOTIFY_HOOK_MAX=%q must be a non-negative integer (0 disables notify hooks)", c.notifyHookMaxRaw)

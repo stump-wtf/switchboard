@@ -1,0 +1,324 @@
+// Package relay holds the agent-relay delivery worker (SPEC-0040): when a relay for one todo and
+// one A2A peer is handed to it, it sends it with at most three attempts on a jittered backoff.
+// Best effort by design. The queue is the ledger, so a dropped or failed relay costs latency, never
+// work: the todo stays pending and claimable.
+//
+//   - Queue: one bounded in-process queue per instance. Enqueue never blocks: a full queue drops
+//     the relay, logs one warning and counts it.
+//   - Attempts: at most 3, about 1s then about 5s apart with jitter, each under its own timeout.
+//   - Retry: the classification of REQ-4 (retry.go).
+//   - Persistence: none. The worker writes no table; a restart loses in-flight relays and nothing
+//     else. What a finished relay means for the todo (the claim it holds, REQ-1) is its caller's
+//     business, reached through OnDelivery.
+//
+// This story ships the worker and no caller: nothing enqueues yet, and the Sender is the seam the
+// message/send POST plugs into.
+//
+// Governing: ADR-0060, SPEC-0040 REQ-4, REQ-7, REQ-9; design.md "Delivery is best-effort and off the
+// ingest path".
+package relay
+
+import (
+	"context"
+	crand "crypto/rand"
+	"io"
+	"log/slog"
+	"math/big"
+	"math/rand/v2"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Fixed delivery constants (SPEC-0040 REQ-2, REQ-4). The queue size, worker count, attempt budget
+// and attempt timeout are overridable through Options; the backoff schedule is the spec's.
+const (
+	// DefaultQueueSize is the per-instance relay queue's capacity.
+	DefaultQueueSize = 1024
+	// DefaultWorkers is how many relays one instance delivers at once.
+	DefaultWorkers = 8
+	// DefaultAttemptTimeout bounds one attempt: connection, TLS and response headers.
+	DefaultAttemptTimeout = 5 * time.Second
+	// MaxAttempts is the most attempts one relay may have.
+	MaxAttempts = 3
+	// MaxAttemptsCeiling is the most an operator may configure.
+	MaxAttemptsCeiling = 3
+)
+
+// DefaultBackoff is the wait before the second and third attempts; each is jittered ±20%.
+var DefaultBackoff = []time.Duration{time.Second, 5 * time.Second}
+
+// Sender performs one attempt of a relay: one outbound request to the peer. ctx already carries
+// the per-attempt deadline, and Send must return when it is done. attempt is 1-based.
+//
+// On success Send returns the peer's status and a nil error. On failure it returns a zero status
+// and an error wrapping the sentinel that says what went wrong: ErrRejectedSSRF when the peer's
+// address failed the SSRF guard (nothing dialled), ErrTimeout, or ErrTLS. Any other error is a
+// network error, which REQ-4 retries.
+type Sender interface {
+	Send(ctx context.Context, r Relay, attempt int) (status int, err error)
+}
+
+// Relay is one logical delivery: one message/send for one todo transition to one peer. MessageID
+// is stable across all attempts so the peer can dedup. URL is the peer's card url; it is given to
+// the Sender and never logged. Work is the work item the message carries, passed to the Sender
+// untouched.
+type Relay struct {
+	PeerID     string
+	EndpointID string
+	TodoID     string
+	Queue      string
+	URL        string
+	MessageID  string
+	Work       any
+}
+
+// Delivery is the outcome of one relay, after all its attempts.
+type Delivery struct {
+	PeerID    string
+	TodoID    string
+	MessageID string
+	Delivered bool
+	Attempts  int
+	Status    *int   // the last HTTP status, nil when the attempt failed before a response
+	Result    string // the last attempt's result (Result*)
+	Err       error  // the last attempt's classified error; nil when delivered
+}
+
+// Metrics is the SPEC-0040 REQ-7 counter seam; *metrics.Metrics satisfies it and is nil-safe.
+type Metrics interface {
+	RelayRelay(outcome string)
+	RelayAttempt(result string)
+}
+
+type nopMetrics struct{}
+
+func (nopMetrics) RelayRelay(string)   {}
+func (nopMetrics) RelayAttempt(string) {}
+
+// Outcome label values of switchboard_relay_relays_total.
+const (
+	OutcomeDelivered = "delivered"
+	OutcomeFailed    = "failed"
+	OutcomeDropped   = "dropped"
+)
+
+// Options configure a Worker. Sender is required; the rest default to the spec's values and exist
+// so tests can run fast.
+type Options struct {
+	Sender Sender
+	Log    *slog.Logger
+	// QueueSize is the per-instance queue capacity.
+	QueueSize int
+	// Workers is how many relays are delivered at once.
+	Workers int
+	// AttemptTimeout bounds one attempt.
+	AttemptTimeout time.Duration
+	// MaxAttempts is the attempt budget: at most MaxAttemptsCeiling.
+	MaxAttempts int
+	// Backoff lists the wait before each retry after the first.
+	Backoff []time.Duration
+	// Metrics receives the REQ-7 counters; nil counts nothing.
+	Metrics Metrics
+	// OnDelivery observes every finished relay. It must not block.
+	OnDelivery func(Delivery)
+	// OnDrop observes a relay dropped before any attempt.
+	OnDrop func()
+}
+
+// Worker owns the bounded queue and its delivery goroutines.
+type Worker struct {
+	opts    Options
+	log     *slog.Logger
+	queue   chan Relay
+	dropped atomic.Int64
+	started atomic.Bool
+}
+
+// New builds a worker; Run starts it.
+func New(o Options) *Worker {
+	if o.QueueSize <= 0 {
+		o.QueueSize = DefaultQueueSize
+	}
+	if o.Workers <= 0 {
+		o.Workers = DefaultWorkers
+	}
+	if o.AttemptTimeout <= 0 {
+		o.AttemptTimeout = DefaultAttemptTimeout
+	}
+	if o.MaxAttempts <= 0 {
+		o.MaxAttempts = MaxAttempts
+	}
+	o.MaxAttempts = min(o.MaxAttempts, MaxAttemptsCeiling)
+	if len(o.Backoff) == 0 {
+		o.Backoff = DefaultBackoff
+	}
+	if o.Metrics == nil {
+		o.Metrics = nopMetrics{}
+	}
+	log := o.Log
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return &Worker{opts: o, log: log, queue: make(chan Relay, o.QueueSize)}
+}
+
+// Dropped reports how many relays were dropped before any attempt.
+func (w *Worker) Dropped() int64 { return w.dropped.Load() }
+
+// Enqueue hands a relay to the workers. It never blocks and never fails the caller: it runs on the
+// ingest path (REQ-4). A full queue drops the relay: counted, and logged with the peer and todo ids
+// only, never the URL. It returns whether the relay was queued.
+func (w *Worker) Enqueue(r Relay) bool {
+	select {
+	case w.queue <- r:
+		return true
+	default:
+		w.dropped.Add(1)
+		w.opts.Metrics.RelayRelay(OutcomeDropped)
+		if w.opts.OnDrop != nil {
+			w.opts.OnDrop()
+		}
+		w.log.Warn("agent relay dropped", "reason", "queue_full", "peer", r.PeerID, "todo", r.TodoID)
+		return false
+	}
+}
+
+// Run starts the delivery goroutines and blocks until ctx is done and every one has returned.
+// Cancelling ctx aborts in-flight attempts through their context and ends any pending backoff
+// wait, so shutdown is bounded by one attempt's teardown. Nothing is persisted, so an abandoned
+// relay is simply lost. Run may be called once.
+func (w *Worker) Run(ctx context.Context) {
+	if !w.started.CompareAndSwap(false, true) {
+		return
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < w.opts.Workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case r := <-w.queue:
+					w.deliver(ctx, r)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// Deliver runs one relay's attempts synchronously and returns its outcome. It is what a worker
+// goroutine calls; a nil Sender delivers nothing, so a relay is failed without an attempt count
+// being invented for it.
+func (w *Worker) Deliver(ctx context.Context, r Relay) Delivery {
+	return w.deliver(ctx, r)
+}
+
+// deliver runs one relay's attempts. A shutdown mid-relay abandons it: no attempt is sent after ctx
+// is done, and an abandoned relay has no outcome to count (nothing is persisted, REQ-4).
+func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
+	if r.MessageID == "" {
+		r.MessageID = newMessageID()
+	}
+	out := Delivery{PeerID: r.PeerID, TodoID: r.TodoID, MessageID: r.MessageID}
+	for attempt := 1; attempt <= w.opts.MaxAttempts && ctx.Err() == nil; attempt++ {
+		if attempt > 1 && !sleepCtx(ctx, jitter(w.opts.Backoff[min(attempt-2, len(w.opts.Backoff)-1)])) {
+			return out // shutting down: abandon
+		}
+		start := time.Now()
+		attemptCtx, cancel := context.WithTimeout(ctx, w.opts.AttemptTimeout)
+		status, err := send(attemptCtx, w.opts.Sender, r, attempt)
+		cancel()
+		if ctx.Err() != nil {
+			return out // shutdown, not a peer failure: nothing to count
+		}
+		result, classed, retry := classify(ctx, status, err)
+		out.Attempts, out.Result, out.Err = attempt, result, classed
+		out.Status = nil
+		if err == nil && status != 0 {
+			out.Status = &status
+		}
+		w.opts.Metrics.RelayAttempt(result)
+		// One line per attempt (REQ-7): ids, attempt number, outcome and the attempt's duration. The
+		// error text is left
+		// out on purpose: transport errors quote the request URL.
+		attrs := []any{"peer", r.PeerID, "todo", r.TodoID, "message", r.MessageID, "attempt", attempt,
+			"result", result, "duration_ms", time.Since(start).Milliseconds()}
+		if err == nil && result == Result2xx {
+			out.Delivered = true
+			w.log.Info("agent relay attempt", attrs...)
+			break
+		}
+		w.log.Warn("agent relay attempt", attrs...)
+		if !retry {
+			break
+		}
+	}
+	if out.Attempts == 0 {
+		return out // stopped before anything was sent: no attempt, so no outcome
+	}
+	if out.Delivered {
+		w.opts.Metrics.RelayRelay(OutcomeDelivered)
+	} else {
+		w.opts.Metrics.RelayRelay(OutcomeFailed)
+		w.log.Warn("agent relay failed", "peer", r.PeerID, "todo", r.TodoID, "message", r.MessageID,
+			"attempts", out.Attempts, "result", out.Result)
+	}
+	if w.opts.OnDelivery != nil {
+		w.opts.OnDelivery(out)
+	}
+	return out
+}
+
+// send runs one attempt. A missing sender fails the attempt as a network error rather than
+// reporting a delivery that never happened.
+func send(ctx context.Context, s Sender, r Relay, attempt int) (int, error) {
+	if s == nil {
+		return 0, ErrRetryable
+	}
+	return s.Send(ctx, r, attempt)
+}
+
+// newMessageID mints the relay's message id: "msg_" and a 26-character ULID, stable across the
+// relay's attempts so a peer can dedup.
+func newMessageID() string {
+	var b [16]byte
+	ms := uint64(time.Now().UnixMilli())
+	for i := 0; i < 6; i++ {
+		b[i] = byte(ms >> (8 * (5 - i)))
+	}
+	if _, err := crand.Read(b[6:]); err != nil {
+		return ""
+	}
+	n := new(big.Int).SetBytes(b[:])
+	out := make([]byte, 26)
+	mask := big.NewInt(31)
+	for i := 25; i >= 0; i-- {
+		out[i] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[n.And(n, mask).Int64()]
+		n.Rsh(n, 5)
+	}
+	return "msg_" + string(out)
+}
+
+// jitter spreads a backoff wait ±20%.
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return time.Duration(float64(d) * (0.8 + 0.4*rand.Float64()))
+}
+
+// sleepCtx waits d or until ctx is done, reporting whether the full wait elapsed.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
