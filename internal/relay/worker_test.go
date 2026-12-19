@@ -423,3 +423,23 @@ func newMessageIDMatcher(id string) bool {
 	}
 	return true
 }
+
+// TestAttemptLogCarriesDuration: the attempt line's duration_ms measures the attempt itself, not
+// the bookkeeping after it (it was started after the sender returned, so it always read 0).
+func TestAttemptLogCarriesDuration(t *testing.T) {
+	h := newHarness(t, 4, func(context.Context, Relay, int) (int, error) {
+		time.Sleep(20 * time.Millisecond)
+		return 200, nil
+	})
+	h.w.Deliver(context.Background(), testRelay(todoA))
+	for _, l := range h.lines(t) {
+		if l["msg"] != "agent relay attempt" {
+			continue
+		}
+		if d, _ := l["duration_ms"].(float64); d < 15 {
+			t.Errorf("duration_ms = %v for a 20ms attempt", l["duration_ms"])
+		}
+		return
+	}
+	t.Fatal("no attempt line")
+}

@@ -228,13 +228,13 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 		if attempt > 1 && !sleepCtx(ctx, jitter(w.opts.Backoff[min(attempt-2, len(w.opts.Backoff)-1)])) {
 			return out // shutting down: abandon
 		}
+		start := time.Now()
 		attemptCtx, cancel := context.WithTimeout(ctx, w.opts.AttemptTimeout)
 		status, err := send(attemptCtx, w.opts.Sender, r, attempt)
 		cancel()
 		if ctx.Err() != nil {
 			return out // shutdown, not a peer failure: nothing to count
 		}
-		start := time.Now()
 		result, classed, retry := classify(ctx, status, err)
 		out.Attempts, out.Result, out.Err = attempt, result, classed
 		out.Status = nil
@@ -242,7 +242,8 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 			out.Status = &status
 		}
 		w.opts.Metrics.RelayAttempt(result)
-		// One line per attempt (REQ-7): ids, attempt number and outcome. The error text is left
+		// One line per attempt (REQ-7): ids, attempt number, outcome and the attempt's duration. The
+		// error text is left
 		// out on purpose: transport errors quote the request URL.
 		attrs := []any{"peer", r.PeerID, "todo", r.TodoID, "message", r.MessageID, "attempt", attempt,
 			"result", result, "duration_ms", time.Since(start).Milliseconds()}
