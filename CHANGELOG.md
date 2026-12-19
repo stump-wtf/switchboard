@@ -15,6 +15,29 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **Agent relays close the loop: the token-gated callback route.** The peer's answer to a relay now
+  has somewhere to land. `POST /relay/{token}` takes one JSON value in A2A's `StreamResponse` shapes
+  (a `Task`, a `TaskStatusUpdateEvent` or a `TaskArtifactUpdateEvent`), and the 128-bit per-relay
+  token in the path is the whole credential, as a self-managed webhook's ingest URL is: a token no
+  relay was given is the router's own 404, body and status, and a store failure answers the same for
+  known and unknown tokens. A frame is bounded at 256 KiB before a byte is parsed, decoded with
+  unknown members refused, and throttled per token. It then moves the todo through the store's own
+  transitions under the claim the relay holds: `completed` to `done` with the task's artifacts in the
+  result, `failed` to `failed` (so retry backoff applies and the retry re-fires the relay),
+  `input-required` and `auth-required` to their interrupts, `canceled` and `rejected` to theirs, and
+  `working`, `submitted` and artifact frames as progress that heartbeats the claim. Frames are
+  idempotent per todo: one for a terminal todo, or for a state the todo is already in, is recorded and
+  answered `200` without touching it, and one the relay's claim cannot satisfy is recorded and
+  answered `409`. Every frame's transition and its audit row (new table `todo_relay_frames`, migration
+  0040) commit in one transaction, so the trail and the todo never disagree. The route is mounted
+  whenever the store is, as the relay worker is. Small follow-ups from the #656 review ride along: the
+  relay's duplicate callback token field is gone, a lost doc comment is back, migration 0039 caps the
+  task id at the 256 bytes the code writes, a test proves the peer's secret stays out of errors and
+  logs, one covers the sender's wiring seam, and the design record now says the relay speaks A2A
+  v0.3. Peer health and auto-disable (#650) and presence (#651) are still to come. See
+  [SPEC-0040](docs/openspec/specs/agent-relay/spec.md) and
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #641.
+
 - **Agent relays are sent: the `message/send` POST with its push callback config.** The relay worker
   now has its sender. Each attempt POSTs an A2A JSON-RPC `message/send` to the peer's card `url`,
   authenticated with the peer's stored auth descriptor (bearer or API key), carrying a text part with

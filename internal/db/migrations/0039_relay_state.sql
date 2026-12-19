@@ -14,12 +14,17 @@
 -- REQ-10 (parameterized writes only).
 --
 -- Rollback: drop the index and the two columns; nothing else derives from them.
+--
+-- @joestump-agent 12/19/2026 - Added for stump.wtf/switchboard#648.
+
+-- The Task id is capped at 256 bytes because that is the longest id the sender records
+-- (a2a.MaxTaskIDLen): a wider CHECK would let a row hold a value the code would never write.
 
 ALTER TABLE todos
     ADD COLUMN a2a_task_id text,
     ADD COLUMN relay_token_hash text;
 
 ALTER TABLE todos
-    ADD CONSTRAINT todos_a2a_task_id_check CHECK (octet_length(a2a_task_id) <= 1024);
+    ADD CONSTRAINT todos_a2a_task_id_check CHECK (octet_length(a2a_task_id) <= 256);
 
 CREATE UNIQUE INDEX idx_todos_relay_token_hash ON todos (relay_token_hash) WHERE relay_token_hash IS NOT NULL;

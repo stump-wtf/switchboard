@@ -143,6 +143,21 @@ own that.
   and tells a well-behaved peer whether this is a fresh run or a re-run. Kept as data, not as a
   contract.
 
+### The relay speaks A2A v0.3
+
+**Choice**: both halves of the relay use the v0.3 wire: `message/send` as the intake, a `kind`
+discriminator on every object, `pushNotificationConfig` in the send's `configuration`, and the
+callback taking the `StreamResponse` shapes (`kind: "task" | "status-update" | "artifact-update"`)
+with `taskId`, `artifact` and `final` spelled as v0.3 spells them.
+**Rationale**: it is the shape SPEC-0018, SPEC-0019 and switchboard's own inbound A2A surface
+already model, so one set of wire types serves both directions and no peer is asked to speak two
+dialects. The response reader already tolerates a Task without `kind`.
+**Status, recorded by #649 from the #656 review**: A2A 1.0 renamed the method to `SendMessage`,
+moved the push config to `taskPushNotificationConfig`, and dropped the `kind` discriminators. No
+peer switchboard has registered speaks 1.0 yet, and the relay does not negotiate a version. Moving
+to 1.0 is a follow-up that touches the sender, the frame decoder (which today refuses a frame
+without `kind`) and SPEC-0018/0019 together, and should be decided once a peer asks for it.
+
 ## Architecture
 
 ```mermaid

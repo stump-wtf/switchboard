@@ -16,6 +16,7 @@ import (
 
 	"github.com/stump-wtf/switchboard/internal/config"
 	"github.com/stump-wtf/switchboard/internal/metrics"
+	"github.com/stump-wtf/switchboard/internal/push"
 	"github.com/stump-wtf/switchboard/internal/relay"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
@@ -156,4 +157,19 @@ func (*wiringRelayStore) ReleaseTodoWith(context.Context, string, string, string
 
 func (*wiringRelayStore) HeartbeatTodoWith(context.Context, string, string, string, time.Duration, []byte) (store.Todo, error) {
 	return store.Todo{}, store.ErrConflict
+}
+
+// relayPoster builds the sender Run wires: the shared SSRF guard, the store and switchboard's own
+// base URL, so the callback the peer is given is this server's /relay/{token}. Its comment promised
+// a test and there was none (the #656 review).
+func TestRelayPosterWiring(t *testing.T) {
+	v := push.New()
+	st := store.New(nil) // only its identity is compared; nothing is called
+	p := relayPoster("https://switchboard.example/", v, st)
+	if p.Validator != v || p.Store != st || p.CallbackBaseURL != "https://switchboard.example/" {
+		t.Fatalf("poster = %+v", p)
+	}
+	if got, want := p.CallbackURL("tok"), "https://switchboard.example"+relay.CallbackRoutePath+"tok"; got != want {
+		t.Fatalf("callback url = %q, want %q", got, want)
+	}
 }

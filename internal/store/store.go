@@ -213,6 +213,10 @@ func (s *Store) SetTodoReadyHook(fn TodoReadyHook) {
 	s.readyHook.CompareAndSwap(nil, &fns)
 }
 
+// AddTodoReadyHook subscribes fn beside the hook(s) already registered, without replacing them:
+// the notify-hook dispatcher and the agent-relay trigger both branch at this one seam (ADR-0060
+// "One trigger, many wakes"). SetTodoReadyHook(nil) still clears every subscriber. Safe against a
+// concurrent fire; adding after transitions have happened subscribes to the next one only.
 func (s *Store) AddTodoReadyHook(fn TodoReadyHook) {
 	if fn == nil {
 		return

@@ -68,8 +68,8 @@ type Sender interface {
 // Relay is one logical delivery: one message/send for one todo transition to one peer. MessageID
 // is stable across all attempts so the peer can dedup. URL is the peer's card url; it is given to
 // the Sender and never logged. Work is the work item the message carries, passed to the Sender
-// untouched. CallbackToken is this relay's per-relay push-callback token (token.go): minted before
-// the first attempt, stable across them, and never logged.
+// untouched. Token is the per-relay callback token (SPEC-0040 REQ-3): minted with MessageID, stable
+// across the attempts, and never logged. The sender puts it in the callback URL it gives the peer.
 type Relay struct {
 	PeerID     string
 	EndpointID string
@@ -77,13 +77,8 @@ type Relay struct {
 	Queue      string
 	URL        string
 	MessageID  string
-	// CallbackToken is the credential of this relay's callback route (SPEC-0040 REQ-3). It reaches
-	// the wire in the registered push config's URL and nowhere else; no log line carries it.
-	CallbackToken string
-	Work          any
-	// Token is the per-relay callback token (SPEC-0040 REQ-3): minted with MessageID, stable across
-	// the attempts, and never logged. The sender puts it in the callback URL it gives the peer.
-	Token string
+	Work       any
+	Token      string
 }
 
 // Delivery is the outcome of one relay, after all its attempts.

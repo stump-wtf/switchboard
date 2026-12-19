@@ -445,7 +445,9 @@ func TestTenancySuiteCoversEveryProtectedRoute(t *testing.T) {
 			return nil
 		}
 		// Non-operator surfaces have their own auth models and their own suites.
-		for _, prefix := range []string{"/webhooks", "/mcp", "/api/", "/a2a/", "/login", "/static/", "/healthz", "/dev/"} {
+		// /relay/ is the agent relay's callback: token-gated per relay, no human to scope to
+		// (SPEC-0040 REQ-3), covered in api_relay_callback_test.go.
+		for _, prefix := range []string{"/webhooks", "/mcp", "/api/", "/a2a/", "/login", "/static/", "/healthz", "/dev/", "/relay/"} {
 			if strings.HasPrefix(route, prefix) {
 				return nil
 			}
