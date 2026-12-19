@@ -71,6 +71,13 @@ const (
 	NotifyDropped          = "dropped"
 	NotifyDisabledFailed   = "consecutive_failures"
 	NotifyDisabledByOp     = "operator"
+
+	// SPEC-0040 REQ-7 agent-relay label values.
+	RelayDelivered      = "delivered"
+	RelayFailed         = "failed"
+	RelayDropped        = "dropped"
+	RelayDisabledFailed = "consecutive_failures"
+	RelayDisabledByOp   = "operator"
 )
 
 // attemptOutcomes is the SPEC-0034 REQ-3 outcome set, the only values the attempts-closed counter's
@@ -79,6 +86,9 @@ var attemptOutcomes = []string{"completed", "failed", "released", "lease_expired
 
 // notifyAttemptResults is the bounded result label of switchboard_notify_hook_attempts_total.
 var notifyAttemptResults = []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"}
+
+// relayAttemptResults is the bounded result label of switchboard_relay_attempts_total.
+var relayAttemptResults = []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"}
 
 var (
 	// tokenLabel is the last-resort bound on free-ish label values (source, provider, trust_mode,
@@ -138,6 +148,11 @@ type Metrics struct {
 	notifyNotifications *prometheus.CounterVec
 	notifyAttempts      *prometheus.CounterVec
 	notifyDisabled      *prometheus.CounterVec
+
+	// SPEC-0040 REQ-7 agent-relay counters. No peer id, URL or host label, ever.
+	relayRelays        *prometheus.CounterVec
+	relayAttempts      *prometheus.CounterVec
+	relayPeersDisabled *prometheus.CounterVec
 
 	// REQ-6: a collector that could not compute its families says so here.
 	collectionErrors *prometheus.CounterVec
@@ -226,6 +241,18 @@ func New(opts Options) *Metrics {
 			Name: "switchboard_notify_hooks_disabled_total",
 			Help: "Notify hooks disabled, by reason (consecutive_failures|operator).",
 		}, []string{"reason"}),
+		relayRelays: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_relay_relays_total",
+			Help: "Agent relays (one message/send per todo transition), by outcome (delivered|failed|dropped). dropped counts a relay shed by a full delivery queue before any attempt.",
+		}, []string{"outcome"}),
+		relayAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_relay_attempts_total",
+			Help: "Outbound agent-relay attempts, by result (2xx|3xx|4xx|5xx|timeout|network|tls|rejected_ssrf).",
+		}, []string{"result"}),
+		relayPeersDisabled: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_relay_peers_disabled_total",
+			Help: "A2A peers whose relay was disabled, by reason (consecutive_failures|operator).",
+		}, []string{"reason"}),
 
 		collectionErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "switchboard_metrics_collection_errors_total",
@@ -240,6 +267,7 @@ func New(opts Options) *Metrics {
 		m.quarantineItems, m.quarantineResolved,
 		m.collectionErrors,
 		m.notifyNotifications, m.notifyAttempts, m.notifyDisabled,
+		m.relayRelays, m.relayAttempts, m.relayPeersDisabled,
 		newRejectCollector(m.preIntakeRejects),
 	)
 	// Every bounded fault cause starts at zero, so the documented increase() alert has a baseline
@@ -505,6 +533,50 @@ func (m *Metrics) InitNotifyHookSeries() {
 	for _, reason := range []string{NotifyDisabledFailed, NotifyDisabledByOp} {
 		m.notifyDisabled.WithLabelValues(reason)
 	}
+}
+
+// InitRelaySeries pre-creates every agent-relay series at zero, on the same baseline reasoning as
+// InitNotifyHookSeries. Call it once where the relay worker is wired; a registry with no worker
+// stays honestly empty. Governing: SPEC-0040 REQ-7.
+func (m *Metrics) InitRelaySeries() {
+	if m == nil {
+		return
+	}
+	for _, outcome := range []string{RelayDelivered, RelayFailed, RelayDropped} {
+		m.relayRelays.WithLabelValues(outcome)
+	}
+	for _, r := range relayAttemptResults {
+		m.relayAttempts.WithLabelValues(r)
+	}
+	for _, reason := range []string{RelayDisabledFailed, RelayDisabledByOp} {
+		m.relayPeersDisabled.WithLabelValues(reason)
+	}
+}
+
+// RelayRelay counts one relay's final outcome: RelayDelivered, RelayFailed (after its attempts) or
+// RelayDropped (the delivery queue was full). Governing: SPEC-0040 REQ-4, REQ-7.
+func (m *Metrics) RelayRelay(outcome string) {
+	if m == nil {
+		return
+	}
+	m.relayRelays.WithLabelValues(oneOf(outcome, RelayDelivered, RelayFailed, RelayDropped)).Inc()
+}
+
+// RelayAttempt counts one outbound relay attempt by its bounded result. Governing: SPEC-0040 REQ-7.
+func (m *Metrics) RelayAttempt(result string) {
+	if m == nil {
+		return
+	}
+	m.relayAttempts.WithLabelValues(oneOf(result, relayAttemptResults...)).Inc()
+}
+
+// RelayPeerDisabled counts an A2A peer whose relay was disabled, automatically or by its human.
+// Governing: SPEC-0040 REQ-5, REQ-7.
+func (m *Metrics) RelayPeerDisabled(reason string) {
+	if m == nil {
+		return
+	}
+	m.relayPeersDisabled.WithLabelValues(oneOf(reason, RelayDisabledFailed, RelayDisabledByOp)).Inc()
 }
 
 // NotifyHookNotification counts one notification's final outcome: NotifyDelivered, NotifyFailed

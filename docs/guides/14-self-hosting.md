@@ -47,6 +47,10 @@ Everything comes from the environment; `serve` takes no flags.
 | `SWITCHBOARD_WEBHOOK_BURST` | `20` | Per-client-IP bucket capacity of the same throttle: how many deliveries may arrive at once before throttling starts. Raise it together with the rate for a sender that files batches. Must be a positive integer. |
 | `SWITCHBOARD_NOTIFY_HOOK_MAX` | `5` | Per-endpoint ceiling on outbound notify hooks. `0` turns notify hooks off. Notify hooks also require `SWITCHBOARD_SECRET_ENCRYPTION_KEY`: without it, no hook can be created, because a hook secret is never stored in plaintext. |
 | `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks may target despite the private-address rule. Off by default. **Read the warning below before setting it.** |
+| `SWITCHBOARD_RELAY_QUEUE_SIZE` | `1024` | Relays the agent-relay delivery queue holds per instance. A relay produced while it is full is dropped and counted; its todo stays pending and claimable. |
+| `SWITCHBOARD_RELAY_WORKERS` | `8` | Relays one instance delivers at once. |
+| `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` | `5s` | How long one relay attempt may take, connection to response headers. A slower peer is a timeout attempt and is retried. |
+| `SWITCHBOARD_RELAY_MAX_ATTEMPTS` | `3` | Attempts one relay gets, 1 to 3. The spec caps it at three. |
 | `SWITCHBOARD_PUSH_ALLOW_HTTP` | off | Allows plain `http://` notify-hook targets. Never in production: notifications then travel unencrypted. |
 | `SWITCHBOARD_METRICS_TOKEN` | — | Scrape token for `GET /metrics`. Unset, the endpoint answers `401` to everything. At least 32 bytes. See [Metrics](#metrics). |
 | `SWITCHBOARD_FRIENDING`, `SWITCHBOARD_PERSONAS`, `SWITCHBOARD_A2A`, `SWITCHBOARD_A2UI` | off | Advanced capabilities, hidden until switched on. |
@@ -198,6 +202,7 @@ network, use `sslmode=verify-full`.
 | `config: SWITCHBOARD_NOTIFY_HOOK_MAX="…" must be a non-negative integer` | The notify-hook ceiling is not a whole number. Use `0` to turn notify hooks off. |
 | `config: SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS: … is not a CIDR range or IP address` | An allowlist entry is malformed. Use CIDRs such as `127.0.0.1/32`, separated by commas. |
 | `config: SWITCHBOARD_WEBHOOK_RATE_RPS="…" must be a positive integer …` | The inbound webhook throttle's refill rate is not a positive whole number. Leave it unset for the default (`10`). |
+| `config: SWITCHBOARD_RELAY_… must be …` | An agent-relay delivery setting is not a positive whole number (`QUEUE_SIZE`, `WORKERS`), a positive duration such as `5s` (`ATTEMPT_TIMEOUT`), or 1 to 3 (`MAX_ATTEMPTS`). Leave it unset for the default. |
 | `config: SWITCHBOARD_WEBHOOK_BURST="…" must be a positive integer …` | The inbound webhook throttle's burst is not a positive whole number. Leave it unset for the default (`20`). |
 
 Each of these exits immediately and says which one it is.

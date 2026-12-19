@@ -29,6 +29,7 @@ import (
 	"github.com/stump-wtf/switchboard/internal/notifyhook"
 	"github.com/stump-wtf/switchboard/internal/oauthsrv"
 	"github.com/stump-wtf/switchboard/internal/push"
+	"github.com/stump-wtf/switchboard/internal/relay"
 	"github.com/stump-wtf/switchboard/internal/routing"
 	"github.com/stump-wtf/switchboard/internal/store"
 	"github.com/stump-wtf/switchboard/internal/web"
@@ -217,6 +218,10 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if cfg.NotifyHookMax > 0 {
 		wireNotifyHookMetrics(webh, mtr)
 	}
+	// The agent-relay delivery worker (SPEC-0040 REQ-4, REQ-9) starts and stops on this same
+	// lifecycle context. It has no sender until the message/send story lands, so this starts
+	// nothing yet and the relay series stay honestly absent until then.
+	startRelayWorker(ctx, cfg, relaySender, mtr, log)
 
 	r := newRouter(routerDeps{
 		st:    st,
@@ -933,6 +938,28 @@ func startNotifyDispatcher(ctx context.Context, st notifyDispatchStore, v *push.
 	go d.Run(ctx)
 	return d
 }
+
+// startRelayWorker builds the agent-relay delivery worker from the operator's configuration and
+// runs it on ctx, returning it. A nil sender means nothing can be relayed yet, so nothing starts
+// and no series is created. It is split out of Run so a test drives the real wiring rather than a
+// worker it built itself. Governing: SPEC-0040 REQ-4, REQ-9.
+func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, mtr *metrics.Metrics, log *slog.Logger) *relay.Worker {
+	if sender == nil {
+		return nil
+	}
+	mtr.InitRelaySeries()
+	w := relay.New(relay.Options{
+		Sender: sender, Log: log, Metrics: mtr,
+		QueueSize: cfg.RelayQueueSize, Workers: cfg.RelayWorkers, AttemptTimeout: cfg.RelayAttemptTimeout,
+		MaxAttempts: cfg.RelayMaxAttempts,
+	})
+	go w.Run(ctx)
+	return w
+}
+
+// relaySender is the seam the message/send POST plugs into (SPEC-0040 REQ-2). No implementation
+// ships with the worker, so it is nil until that story lands.
+var relaySender relay.Sender
 
 // notifyHookValidator builds the SSRF guard the notify-hook verbs (and later the dispatcher) share
 // from the operator's configuration: the http opt-in, the CIDR allowlist, and this server's own

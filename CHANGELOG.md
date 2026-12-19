@@ -15,6 +15,16 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **Agent relays get a bounded delivery queue, worker, config and metrics.** The delivery half of
+  the agent relay (SPEC-0040, ADR-0060) lands without a caller yet: a new `internal/relay` worker
+  hands each relay to a per-instance in-process queue and gives it at most 3 attempts on a ~1s/~5s
+  jittered backoff, 5 seconds each. A full queue drops the relay, logs one warning and counts it; a
+  network error, timeout, `408`, `429` or `5xx` retries; every other status, `3xx` included, ends the
+  relay; an SSRF-rejected address is never retried. Nothing is persisted. `switchboard_relay_relays_total`,
+  `switchboard_relay_attempts_total` and `switchboard_relay_peers_disabled_total` carry bounded labels
+  only, and `SWITCHBOARD_RELAY_QUEUE_SIZE`, `SWITCHBOARD_RELAY_WORKERS`,
+  `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` and `SWITCHBOARD_RELAY_MAX_ATTEMPTS` set the defaults (1024, 8, 5s, 3).
+
 - **A2A peers get their schema foundation: a transport marker on endpoints and a verbatim Agent Card
   cache on agents.** Migration 0038 adds `endpoints.transport` (`mcp` | `a2a`, default `mcp`, NOT NULL
   with a named CHECK), so an endpoint can be marked as an external A2A peer while every endpoint vended
