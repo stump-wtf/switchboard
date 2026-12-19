@@ -109,6 +109,12 @@ func (r *Refresher) now() time.Time {
 // back as Refresh.Outcome = failed, the old card is kept, and the peer keeps serving. An error is
 // only a peer that cannot be refreshed at all (ErrPeerNotRefreshable) or a store failure.
 func (r *Refresher) Refresh(ctx context.Context, endpointID, ownerHumanID string) (RefreshResult, error) {
+	return r.shared(ctx, endpointID, ownerHumanID, true)
+}
+
+// shared is Refresh and EnsureFresh under one in-flight fetch per peer. manual says whether a
+// successful fetch may re-enable a peer the relay disabled; only Refresh's passes true.
+func (r *Refresher) shared(ctx context.Context, endpointID, ownerHumanID string, manual bool) (RefreshResult, error) {
 	if r.Store == nil || r.Fetcher == nil {
 		return RefreshResult{}, errors.New("a2a: card refresher is not configured")
 	}
@@ -120,7 +126,16 @@ func (r *Refresher) Refresh(ctx context.Context, endpointID, ownerHumanID string
 		r.mu.Unlock()
 		select {
 		case <-call.done:
-			return call.res, call.err
+			res, err := call.res, call.err
+			// A human's refresh that joined one already in flight was fetched without the
+			// re-enable (the starter was not a manual refresh): a successful card is still the
+			// manual action's outcome, so lift the disable here rather than report it unfetched.
+			if manual && ownerHumanID != "" && err == nil && res.Changed && !res.Reenabled {
+				if rerr := r.reenable(ctx, endpointID); rerr == nil {
+					res.Reenabled = true
+				}
+			}
+			return res, err
 		case <-ctx.Done():
 			return RefreshResult{}, ctx.Err()
 		}
@@ -129,7 +144,7 @@ func (r *Refresher) Refresh(ctx context.Context, endpointID, ownerHumanID string
 	r.inflight[endpointID] = call
 	r.mu.Unlock()
 
-	call.res, call.err = r.refresh(ctx, endpointID, ownerHumanID)
+	call.res, call.err = r.refresh(ctx, endpointID, ownerHumanID, manual)
 	close(call.done)
 	r.mu.Lock()
 	delete(r.inflight, endpointID)
@@ -150,11 +165,14 @@ func (r *Refresher) EnsureFresh(ctx context.Context, endpointID, ownerHumanID st
 	if r.now().Sub(*peer.FetchedAt) < r.ttl() {
 		return RefreshResult{}, false
 	}
-	res, err := r.Refresh(ctx, endpointID, ownerHumanID)
+	// The TTL refresh at use is never the manual action that re-enables a disabled peer (SPEC-0040
+	// REQ-5), whoever's page or listing triggered it: ownerHumanID only scopes the reads here.
+	res, err := r.shared(ctx, endpointID, ownerHumanID, false)
 	return res, err == nil
 }
 
-func (r *Refresher) refresh(ctx context.Context, endpointID, ownerHumanID string) (RefreshResult, error) {
+// manual is the re-enable switch: true only for Refresh, the request behind refresh_a2a_peer.
+func (r *Refresher) refresh(ctx context.Context, endpointID, ownerHumanID string, manual bool) (RefreshResult, error) {
 	peer, err := r.Store.PeerForRefresh(ctx, endpointID, ownerHumanID)
 	if errors.Is(err, store.ErrNotFound) {
 		return RefreshResult{}, ErrPeerNotRefreshable
@@ -216,16 +234,24 @@ func (r *Refresher) refresh(ctx context.Context, endpointID, ownerHumanID string
 	r.log().Info("a2a peer card refreshed", "endpoint_id", peer.EndpointID)
 	res := RefreshResult{EndpointID: peer.EndpointID, Changed: true, Card: fetched.Card, Refresh: *cache.Refresh}
 	// A peer the relay disabled is re-enabled by a SUCCESSFUL manual refresh and nothing else
-	// (SPEC-0040 REQ-5): ownerHumanID is set only when a human asked. The write comes after the
+	// (SPEC-0040 REQ-5): manual and ownerHumanID are set only when a human asked. The write comes after the
 	// card's, so a peer is never re-enabled onto a card the refresh failed to replace.
-	if ownerHumanID != "" {
-		if err := r.Store.ReenableA2APeerRelay(ctx, peer.EndpointID); err != nil {
+	if manual && ownerHumanID != "" {
+		if err := r.reenable(ctx, peer.EndpointID); err != nil {
 			return RefreshResult{}, fmt.Errorf("a2a: refresh peer card: re-enable relay: %w", err)
 		}
 		res.Reenabled = true
-		r.log().Info("a2a peer relay re-enabled by refresh", "endpoint_id", peer.EndpointID)
 	}
 	return res, nil
+}
+
+// reenable lifts the relay's disable of a peer after its card was successfully replaced.
+func (r *Refresher) reenable(ctx context.Context, endpointID string) error {
+	if err := r.Store.ReenableA2APeerRelay(ctx, endpointID); err != nil {
+		return err
+	}
+	r.log().Info("a2a peer relay re-enabled by refresh", "endpoint_id", endpointID)
+	return nil
 }
 
 func (r *Refresher) log() *slog.Logger {

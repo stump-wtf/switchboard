@@ -338,6 +338,8 @@ func TestOnlyAManualSuccessfulRefreshReenablesThePeer(t *testing.T) {
 		{name: "manual, failed fetch", owner: memPeerOwner, fetchFails: true},
 		{name: "after a delivery failure", owner: ""},
 		{name: "past the TTL at use", stale: true},
+		// the board and the API's GET pass the owner to scope their reads; that is not a request
+		{name: "past the TTL at use on the owner's board", owner: memPeerOwner, stale: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newMemPeerStore(cardV1)
@@ -351,7 +353,7 @@ func TestOnlyAManualSuccessfulRefreshReenablesThePeer(t *testing.T) {
 			var res RefreshResult
 			var err error
 			if tc.stale {
-				res, _ = r.EnsureFresh(context.Background(), "ep-1", "")
+				res, _ = r.EnsureFresh(context.Background(), "ep-1", tc.owner)
 			} else {
 				res, err = r.Refresh(context.Background(), "ep-1", tc.owner)
 			}
