@@ -1,4 +1,4 @@
--- 0041_endpoint_presence — the presence columns on endpoints (issue #463, epic #462,
+-- 0043_endpoint_presence — the presence columns on endpoints (issue #463, epic #462,
 -- SPEC-0022 REQ-1 "Presence Model"; ADR-0027).
 --
 -- An endpoint is `in` (taking doorbells) or `out`. What decides that is stored here, on the
@@ -21,8 +21,8 @@
 -- and behaves exactly as it did. This story adds the columns only; the verbs, the operator
 -- routes, the held-doorbell filter and the digest arrive in later stories of the epic.
 --
--- The epic numbered this migration 0021; migrations have since reached 0040, so it lands as
--- 0041.
+-- The epic numbered this migration 0021; migrations had reached 0042 by the time this landed
+-- (#660 took 0041 and 0042), so it lands as 0043.
 --
 -- Governing: ADR-0027 ("Endpoint Presence"), SPEC-0022 REQ-1 "Presence Model".
 --

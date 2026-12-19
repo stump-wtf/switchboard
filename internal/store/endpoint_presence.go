@@ -3,7 +3,7 @@ package store
 // Endpoint Presence
 //
 // Whether an endpoint's agent is taking doorbells: `in` or `out`, decided by a shift, an override,
-// or the default. The state lives on the endpoint's own row (migration 0041) — there is no
+// or the default. The state lives on the endpoint's own row (migration 0043) — there is no
 // presence table and no join — and this file is the one place the columns are read and written.
 //
 // What is stored and what is decided are kept apart. EndpointPresence is the row: the shift text,
@@ -47,7 +47,7 @@ const (
 // refusal names the condition before anything is written.
 var ErrInvalidOverride = errors.New("store: override must be in or out, set by agent or operator:<human_id>")
 
-// EndpointPresence is an endpoint's stored presence state: the columns of migration 0041, verbatim.
+// EndpointPresence is an endpoint's stored presence state: the columns of migration 0043, verbatim.
 type EndpointPresence struct {
 	// Shift is the shift text, or nil when the endpoint has none. It is text, not a parsed
 	// value, so a row can be read even if the grammar underneath it changes; Inputs parses it.

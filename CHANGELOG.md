@@ -39,7 +39,7 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   `operating_hours` grammar Harness defines — an optional `TZ=`/`CRON_TZ=` zone, `;`-separated
   windows, day ranges and lists, overnight windows, `24:00` as an end — with the zone database
   embedded and membership decided on wall-clock time, so a DST transition shortens or lengthens a
-  window instead of skipping it; a shift with no zone prefix is read in UTC. Migration 0041 adds the
+  window instead of skipping it; a shift with no zone prefix is read in UTC. Migration 0043 adds the
   presence columns to `endpoints` (shift, override, its anchor and origin, and the effective presence
   last acted upon). Every default preserves today's behaviour: an endpoint that predates it reads
   back as `in`. The store reads the columns in the same row wherever an endpoint is already read

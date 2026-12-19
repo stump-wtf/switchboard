@@ -7,14 +7,14 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// TestEndpointPresenceMigration runs 0041_endpoint_presence against a database that already holds
+// TestEndpointPresenceMigration runs 0043_endpoint_presence against a database that already holds
 // an endpoint (issue #463, SPEC-0022 REQ-1 "Presence Model"): the eight columns appear, the
 // endpoint that predates them reads back as `in` with no shift and no override, the two
 // enumerations enforce their CHECKs, and a second run changes nothing.
 func TestEndpointPresenceMigration(t *testing.T) {
 	pool, ctx := migrateTestPool(t)
-	if err := applyMigrations(ctx, pool, migrationsBefore(t, "0041"), "migrations"); err != nil {
-		t.Fatalf("migrate to before 0041: %v", err)
+	if err := applyMigrations(ctx, pool, migrationsBefore(t, "0043"), "migrations"); err != nil {
+		t.Fatalf("migrate to before 0043: %v", err)
 	}
 	var human, agent, ep string
 	if err := pool.QueryRow(ctx, `INSERT INTO humans (oidc_subject) VALUES ('presence-mig') RETURNING id::text`).Scan(&human); err != nil {
@@ -29,10 +29,10 @@ func TestEndpointPresenceMigration(t *testing.T) {
 	}
 
 	if err := applyMigrations(ctx, pool, migrationsFS, "migrations"); err != nil {
-		t.Fatalf("apply 0041 and later: %v", err)
+		t.Fatalf("apply 0043 and later: %v", err)
 	}
-	if !recorded(t, pool, ctx, "0041_endpoint_presence.sql") {
-		t.Fatal("0041_endpoint_presence.sql did not apply")
+	if !recorded(t, pool, ctx, "0043_endpoint_presence.sql") {
+		t.Fatal("0043_endpoint_presence.sql did not apply")
 	}
 
 	// An endpoint from before the migration is in, by default, with nothing set.
