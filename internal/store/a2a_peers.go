@@ -191,7 +191,32 @@ type A2APeer struct {
 	// Refresh is how the last refresh went: nil on a peer registered but never refreshed (the
 	// registration fetch is then the card's whole history).
 	Refresh *CardRefresh
+	// Relay is the peer's relay health (SPEC-0040 REQ-5): the zero value on a peer never
+	// relayed to. Relay.DisabledReason is the relay's own disable and outranks the reasons a
+	// listing derives (see DisabledReason).
+	Relay RelayHealth
 }
+
+// DisabledReason is why the peer cannot take delivery: "" when it can. `derived` is the reason
+// the caller works out from the endpoint's state and the cached card (the card projection lives in
+// internal/a2a). The relay's own disable takes precedence over it: a peer whose relays failed ten
+// times in a row is disabled for THAT reason even if its card is also missing or invalid, because
+// it is the reason its owner's manual action lifts and the one REQ-5 names. Governing: SPEC-0040
+// REQ-5; SPEC-0039 REQ "Peer Health and Visibility".
+func (p A2APeer) DisabledReason(derived string) string {
+	if p.Relay.DisabledReason != "" {
+		return p.Relay.DisabledReason
+	}
+	return derived
+}
+
+// relayHealthCols and relayHealthJoin carry a peer's relay health into every peer read. The join
+// is a LEFT one: a peer never relayed to has no row, and every column coalesces to "none".
+const (
+	relayHealthCols = `h.last_relay_at, h.last_status, COALESCE(h.last_error, ''), COALESCE(h.consecutive_failures, 0),
+	COALESCE(h.disabled_reason, ''), h.disabled_at`
+	relayHealthJoin = `LEFT JOIN a2a_peer_relay_health h ON h.endpoint_id = e.id`
+)
 
 // setTransportTx is the transaction-scoped half of SetEndpointTransportForHuman: it sets
 // the marker on an endpoint the caller has just created inside tx, with no ownership predicate
@@ -216,13 +241,15 @@ const a2aPeerColumns = `e.id::text, ag.id::text, ag.name, e.slug, e.credential_p
 	NULLIF(ag.runtime_meta->'a2a'->>'fetched_at', '')::timestamptz,
 	COALESCE(ag.runtime_meta->'a2a'->'auth'->>'scheme', ''),
 	COALESCE(ag.runtime_meta->'a2a'->'auth'->>'header', ''),
-	ag.runtime_meta->'a2a'->'refresh'`
+	ag.runtime_meta->'a2a'->'refresh', ` + relayHealthCols
 
 func scanA2APeer(row pgx.Row) (A2APeer, error) {
 	var p A2APeer
 	err := row.Scan(&p.EndpointID, &p.AgentID, &p.Name, &p.Slug, &p.CredentialPrefix, &p.ScopeQueues, &p.ScopeVerbs,
 		&p.State, &p.Transport, &p.CreatedAt, &p.Card, &p.SourceURL, &p.FetchedAt,
-		&p.AuthScheme, &p.AuthHeader, &p.Refresh)
+		&p.AuthScheme, &p.AuthHeader, &p.Refresh,
+		&p.Relay.LastRelayAt, &p.Relay.LastStatus, &p.Relay.LastError, &p.Relay.ConsecutiveFailures,
+		&p.Relay.DisabledReason, &p.Relay.DisabledAt)
 	if p.ScopeQueues == nil {
 		p.ScopeQueues = []string{}
 	}
@@ -239,6 +266,7 @@ func (s *Store) ListA2APeers(ctx context.Context, ownerHumanID string) ([]A2APee
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+a2aPeerColumns+`
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
+	`+relayHealthJoin+`
 		WHERE ag.owner_human_id = $1 AND e.transport = 'a2a'
 		ORDER BY e.created_at DESC`, ownerHumanID)
 	if err != nil {
@@ -263,6 +291,7 @@ func (s *Store) A2APeerForHuman(ctx context.Context, endpointID, ownerHumanID st
 	p, err := scanA2APeer(s.pool.QueryRow(ctx, `
 		SELECT `+a2aPeerColumns+`
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
+	`+relayHealthJoin+`
 		WHERE e.id = $1 AND ag.owner_human_id = $2 AND e.transport = 'a2a'`, endpointID, ownerHumanID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return A2APeer{}, ErrNotFound
@@ -280,6 +309,7 @@ func (s *Store) A2APeerByID(ctx context.Context, endpointID string) (A2APeer, er
 	p, err := scanA2APeer(s.pool.QueryRow(ctx, `
 		SELECT `+a2aPeerColumns+`
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
+	`+relayHealthJoin+`
 		WHERE e.id = $1 AND e.transport = 'a2a'`, endpointID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return A2APeer{}, ErrNotFound
@@ -311,6 +341,7 @@ func (s *Store) OpenPeerAuth(ctx context.Context, endpointID string) (PeerAuthSe
 	err := s.pool.QueryRow(ctx, `
 		SELECT ag.runtime_meta->'a2a'->'auth'->>'secret'
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
+	`+relayHealthJoin+`
 		WHERE e.id = $1 AND e.transport = 'a2a'`, endpointID,
 	).Scan(&stored)
 	if errors.Is(err, pgx.ErrNoRows) {

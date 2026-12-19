@@ -42,6 +42,9 @@ type TriggerStore interface {
 	ClaimTodoWith(ctx context.Context, endpointID, id, owner string, o store.ClaimOpts) (store.Todo, store.ClaimedAttempt, error)
 	ReleaseTodoWith(ctx context.Context, endpointID, id, owner string, r store.Report) (store.Todo, error)
 	HeartbeatTodoWith(ctx context.Context, endpointID, id, owner string, ttl time.Duration, tokenHash []byte) (store.Todo, error)
+	// RecordRelayOutcome writes one finished relay's outcome to its peer's relay health
+	// (SPEC-0040 REQ-5), in one statement. *store.Store satisfies it.
+	RecordRelayOutcome(ctx context.Context, o store.RelayOutcome) (store.RelayHealth, bool, error)
 }
 
 // prepare resolves one staged todo: is its endpoint a peer, and can the relay hold the todo? Only
@@ -60,6 +63,24 @@ func (t *Trigger) prepare(ctx context.Context, n notice) {
 			t.log.Error("agent relay: resolve peer", "endpoint", todo.EndpointID, "todo", todo.ID, "err", err)
 		}
 		return
+	}
+	// ErrNotFound above is also a peer the relay disabled (REQ-5): nothing is sent for it and
+	// the claim below is never taken, so the todo stays pending and claimable.
+	// A card past its TTL is re-fetched before the dial, so the relay does not POST to a work
+	// url the peer moved since. A failed refresh keeps the old card and the relay goes ahead on
+	// it: the refresher never fails the use. Only a replaced card re-reads the peer.
+	if t.opts.CardRefresher != nil && ctx.Err() == nil {
+		if res, _ := t.opts.CardRefresher.EnsureFresh(ctx, todo.EndpointID, ""); res.Changed {
+			fresh, ferr := t.opts.Store.RelayPeer(ctx, todo.EndpointID)
+			switch {
+			case ferr == nil:
+				peer = fresh
+			case errors.Is(ferr, store.ErrNotFound):
+				return // the refreshed card has no work url to dial
+			default:
+				t.log.Warn("agent relay: re-read peer after card refresh", "endpoint", todo.EndpointID, "todo", todo.ID)
+			}
+		}
 	}
 	ttl := t.opts.ClaimTTL
 	if ttl <= 0 {
@@ -98,11 +119,52 @@ func (t *Trigger) prepare(ctx context.Context, n notice) {
 // attempt failed, or a status REQ-4 does not retry. A delivered relay keeps its claim: the peer's
 // frames heartbeat it and close it (REQ-3), and a peer that never calls back is recovered by the
 // lease reaper, which re-queues the todo and re-fires the relay with the next attempt.
+//
+// Every finished relay is first reported to its peer's health (REQ-5), on its own context: the
+// relay's is usually cancelled by the time one fails at shutdown.
 func (t *Trigger) onDelivery(d Delivery) {
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	t.recordOutcome(ctx, d)
 	if d.Delivered {
 		return
 	}
 	t.release(Relay{PeerID: d.PeerID, EndpointID: d.EndpointID, TodoID: d.TodoID}, d.Result)
+}
+
+// recordOutcome reports a finished relay to its peer's health (SPEC-0040 REQ-5): a delivered one
+// resets the run of failures, a failed one adds to it, and the write that takes the run to ten
+// disables the peer and logs one warning. Only a finished relay counts. One abandoned at shutdown
+// has no outcome — the peer was not asked, or was cut off by OUR stop — so onAbandon reports
+// nothing and the counters stay a fact about the peer. The store write is bounded and its own
+// failure is logged, never propagated: the claim release must still run.
+func (t *Trigger) recordOutcome(ctx context.Context, d Delivery) {
+	if d.EndpointID == "" || d.Attempts == 0 {
+		return
+	}
+	health, justDisabled, err := t.opts.Store.RecordRelayOutcome(ctx, store.RelayOutcome{
+		EndpointID: d.EndpointID, Delivered: d.Delivered, Status: deliveryStatus(d), ErrorClass: d.Result,
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return // the endpoint stopped being a peer; nothing to record for
+	}
+	if err != nil {
+		t.log.Warn("agent relay: record peer health", "endpoint", d.EndpointID, "todo", d.TodoID, "err", err)
+		return
+	}
+	if justDisabled {
+		t.log.Warn("a2a peer disabled: consecutive relay failures",
+			"endpoint", d.EndpointID, "peer", d.PeerID, "consecutive_failures", health.ConsecutiveFailures,
+			"last_error", health.LastError, "reason", store.PeerDisabledConsecutiveFailures)
+	}
+}
+
+// deliveryStatus is the final attempt's HTTP status, 0 when there was no response.
+func deliveryStatus(d Delivery) int {
+	if d.Status == nil {
+		return 0
+	}
+	return *d.Status
 }
 
 // onAbandon gives back the claim of a relay the worker dropped without an outcome at shutdown.

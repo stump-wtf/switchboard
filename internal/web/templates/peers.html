@@ -47,7 +47,7 @@
         <p class="sb-muted sb-mono">{{.Slug}} · a2a · {{.State}}</p>
         {{if .Description}}<p class="sb-epcard__desc">{{.Description}}</p>{{end}}
         <p class="sb-muted sb-mono">card {{.CardHost}} · work {{.WorkHost}}</p>
-        <p class="sb-muted sb-mono" data-sb-peer-health="{{if .Enabled}}enabled{{else}}disabled{{end}}">{{if .Enabled}}enabled{{else}}disabled · {{.DisabledReason}}{{end}}{{if .FetchedAt}} · card fetched {{.FetchedAt}}{{end}}{{if .LastRefresh}} · {{.LastRefresh}}{{end}}</p>
+        <p class="sb-muted sb-mono" data-sb-peer-health="{{if .Enabled}}enabled{{else}}disabled{{end}}">{{if .Enabled}}enabled{{else}}disabled · {{.DisabledReason}}{{end}}{{if .FetchedAt}} · card fetched {{.FetchedAt}}{{end}}{{if .LastRefresh}} · {{.LastRefresh}}{{end}}{{if .Relay}} · relay: {{.Relay}}{{end}}</p>
         <p class="sb-muted sb-mono">credential <code>{{.CredentialPrefix}}…</code> · auth <code>{{.AuthScheme}}</code></p>
         <div class="sb-fcard__intents">
           <span class="sb-microlabel">scope</span>

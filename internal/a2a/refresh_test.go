@@ -26,12 +26,14 @@ type memPeerStore struct {
 	peer   map[string]store.A2APeer // by endpoint id
 	auth   store.PeerAuthSecret
 	failWc int // failure writes
+
+	reenabled map[string]int // re-enable writes, by endpoint id
 }
 
 var memPeerOwner = "human-1"
 
 func newMemPeerStore(cards ...string) *memPeerStore {
-	s := &memPeerStore{peer: map[string]store.A2APeer{}}
+	s := &memPeerStore{peer: map[string]store.A2APeer{}, reenabled: map[string]int{}}
 	for i, c := range cards {
 		id := fmt.Sprintf("ep-%d", i+1)
 		s.peer[id] = store.A2APeer{
@@ -91,6 +93,20 @@ func (m *memPeerStore) RecordA2APeerCardRefreshFailure(_ context.Context, endpoi
 	r := refresh
 	p.Refresh, m.failWc = &r, m.failWc+1
 	m.peer[endpointID] = p
+	return nil
+}
+
+// reenabled counts the re-enable writes, by endpoint id.
+func (m *memPeerStore) ReenableA2APeerRelay(_ context.Context, endpointID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.peer[endpointID]
+	if !ok {
+		return store.ErrNotFound
+	}
+	p.Relay.DisabledReason, p.Relay.ConsecutiveFailures = "", 0
+	m.peer[endpointID] = p
+	m.reenabled[endpointID]++
 	return nil
 }
 
@@ -296,5 +312,64 @@ func TestStoreDiscardsAFetchOlderThanTheStoredCard(t *testing.T) {
 	}
 	if string(st.get("ep-1").Card) != cardV2 {
 		t.Errorf("the older fetch overwrote the newer card: %s", st.get("ep-1").Card)
+	}
+}
+
+// Only a human's successful refresh re-enables a peer the relay disabled (SPEC-0040 REQ-5): the
+// refreshes that run on their own — the TTL at use, or after a delivery failure — replace the card
+// and leave the disable alone, and a failed manual refresh leaves it alone too.
+func TestOnlyAManualSuccessfulRefreshReenablesThePeer(t *testing.T) {
+	disable := func(st *memPeerStore) {
+		p := st.get("ep-1")
+		p.Relay.DisabledReason = store.PeerDisabledConsecutiveFailures
+		p.Relay.ConsecutiveFailures = 10
+		st.mu.Lock()
+		st.peer["ep-1"] = p
+		st.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name       string
+		owner      string
+		stale      bool // card past the TTL, so EnsureFresh refreshes
+		fetchFails bool
+		reenabled  bool
+	}{
+		{name: "manual, good card", owner: memPeerOwner, reenabled: true},
+		{name: "manual, failed fetch", owner: memPeerOwner, fetchFails: true},
+		{name: "after a delivery failure", owner: ""},
+		{name: "past the TTL at use", stale: true},
+		// the board and the API's GET pass the owner to scope their reads; that is not a request
+		{name: "past the TTL at use on the owner's board", owner: memPeerOwner, stale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newMemPeerStore(cardV1)
+			disable(st)
+			answer := func(int) (int, string) { return http.StatusOK, cardV2 }
+			if tc.fetchFails {
+				answer = func(int) (int, string) { return http.StatusNotFound, "gone" }
+			}
+			r := newTestRefresher(st, answer)
+			r.Now = func() time.Time { return time.Now() }
+			var res RefreshResult
+			var err error
+			if tc.stale {
+				res, _ = r.EnsureFresh(context.Background(), "ep-1", tc.owner)
+			} else {
+				res, err = r.Refresh(context.Background(), "ep-1", tc.owner)
+			}
+			if err != nil || res.Reenabled != tc.reenabled {
+				t.Fatalf("refresh = %+v, %v; want re-enabled %v", res, err, tc.reenabled)
+			}
+			if got := st.reenabled["ep-1"] > 0; got != tc.reenabled {
+				t.Fatalf("re-enable written = %v, want %v", got, tc.reenabled)
+			}
+			want := store.PeerDisabledConsecutiveFailures
+			if tc.reenabled {
+				want = ""
+			}
+			if got := st.get("ep-1").Relay.DisabledReason; got != want {
+				t.Fatalf("disabled_reason = %q, want %q", got, want)
+			}
+		})
 	}
 }

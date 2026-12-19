@@ -22,6 +22,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -135,6 +136,9 @@ type peerCardView struct {
 	FetchedAt string
 	// LastRefresh is how the last refresh went ("" when never refreshed).
 	LastRefresh string
+	// Relay is the peer's relay health in one caller-safe line (SPEC-0040 REQ-5): "" on a peer
+	// never relayed to.
+	Relay string
 }
 
 // peersView is the render model for templates/peers.html.
@@ -185,6 +189,8 @@ func peerCardFrom(p store.A2APeer) peerCardView {
 	if p.State != "active" {
 		v.DisabledReason = "revoked"
 	}
+	// The relay's own disable outranks the reasons derived above (SPEC-0040 REQ-5).
+	v.DisabledReason = p.DisabledReason(v.DisabledReason)
 	if v.AuthScheme == "" {
 		v.AuthScheme = a2a.PeerAuthNone
 	}
@@ -197,7 +203,29 @@ func peerCardFrom(p store.A2APeer) peerCardView {
 		v.DisabledReason = "card has no usable work url"
 	}
 	v.Enabled = v.DisabledReason == ""
+	v.Relay = peerRelayText(p.Relay)
 	return v
+}
+
+// peerRelayText is the caller-safe line a listing shows for a peer's relay health: the run of
+// failures, the last relay's class or status, and when it finished. Never a URL or a body.
+func peerRelayText(h store.RelayHealth) string {
+	if h.LastRelayAt == nil {
+		return ""
+	}
+	line := fmt.Sprintf("last relay %s", h.LastRelayAt.UTC().Format(time.RFC3339))
+	switch {
+	case h.LastError != "" && h.LastStatus != nil:
+		line += fmt.Sprintf(" failed (%s, status %d)", h.LastError, *h.LastStatus)
+	case h.LastError != "":
+		line += fmt.Sprintf(" failed (%s)", h.LastError)
+	default:
+		line += " delivered"
+	}
+	if h.ConsecutiveFailures > 0 {
+		line += fmt.Sprintf(", %d in a row failed", h.ConsecutiveFailures)
+	}
+	return line
 }
 
 // urlHost is the caller-safe part of a URL — scheme and host — for display: a card or source

@@ -15,6 +15,18 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **Agent relays keep score of a peer: relay health and auto-disable.** Every finished relay is
+  now recorded against the peer it was sent to — when the last one finished, the status it last
+  answered or the classified reason it failed (`timeout`, `tls`, `rejected_ssrf`, `network`, a
+  status class; never a response body), and how many have failed in a row, reset by a delivery. Ten
+  in a row and the peer is disabled with `consecutive_failures` and one warning; nothing more is
+  relayed to it, while its todos stay pending and claimable. The disable is lifted only by a
+  successful `refresh_a2a_peer` (or the API's refresh), never on its own. `list_a2a_peers`, the
+  peers API and the board's Peers page show the health. Before a relay dials a peer whose cached card
+  is past `SWITCHBOARD_A2A_PEER_CARD_TTL`, the card is re-fetched (a failed refresh keeps the old
+  one). A relay the shutdown cancels between attempts is abandoned, not counted as a peer failure. A
+  forward migration brings the relay Task id cap to 256 on databases migrated before its correction.
+
 - **Endpoint presence gets its foundation: the model, the columns and the shift grammar.** An
   endpoint is about to be able to clock out: to stop being rung while its agent is away, and to be
   handed a digest of what waited when it returns ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),

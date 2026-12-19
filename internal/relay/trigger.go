@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/stump-wtf/switchboard/internal/a2a"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
 
@@ -66,6 +67,15 @@ type TriggerOptions struct {
 	// ClaimTTL is the lease the relay's claim takes; 0 is the endpoint's default lease, else the
 	// server default, exactly as a worker's claim without a lease_ttl_seconds would get.
 	ClaimTTL time.Duration
+	// CardRefresher checks the peer's card TTL before a relay dials it. Nil skips the check.
+	CardRefresher CardRefresher
+}
+
+// CardRefresher refreshes a peer's cached card when it is past its TTL, before the relay dials
+// it (SPEC-0039 REQ "Card Cache and Refresh", "Stale card is re-fetched on use"). *a2a.Refresher
+// satisfies it: a failed refresh is not an error there, it keeps the old card.
+type CardRefresher interface {
+	EnsureFresh(ctx context.Context, endpointID, ownerHumanID string) (a2a.RefreshResult, bool)
 }
 
 // Trigger is the ready-hook branch that turns push-eligible transitions into claimed relays.
@@ -104,8 +114,20 @@ func NewTrigger(o TriggerOptions) *Trigger {
 	}
 	t := &Trigger{opts: o, log: log, stage: make(chan notice, o.StageSize), stop: make(chan struct{}), running: make(chan struct{})}
 	if o.Worker != nil {
-		o.Worker.opts.OnDelivery = t.onDelivery
-		o.Worker.opts.OnAbandon = t.onAbandon
+		// The trigger reports every outcome (the claim, REQ-1; the peer's health, REQ-5) and
+		// then hands the finished relay to the hook the caller wired, if any: the server's
+		// post-failure card refresh rides there and must not be replaced.
+		if prev := o.Worker.opts.OnDelivery; prev != nil {
+			o.Worker.opts.OnDelivery = func(d Delivery) { t.onDelivery(d); prev(d) }
+		} else {
+			o.Worker.opts.OnDelivery = t.onDelivery
+		}
+		// OnAbandon the same way: the caller's hook, if any, still sees every relay handed back.
+		if prev := o.Worker.opts.OnAbandon; prev != nil {
+			o.Worker.opts.OnAbandon = func(r Relay) { t.onAbandon(r); prev(r) }
+		} else {
+			o.Worker.opts.OnAbandon = t.onAbandon
+		}
 	}
 	return t
 }

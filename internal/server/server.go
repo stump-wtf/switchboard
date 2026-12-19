@@ -240,7 +240,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	peerGuard := newPeerGuard(cfg, log)
 	cardRefresher := newPeerRefresher(st, peerGuard, nil, cfg, log)
 	relayTrigger := startRelayWorker(ctx, cfg, relayPoster(cfg.BaseURL, hookValidator, st), st, mtr, log,
-		refreshAfterRelayFailure(cardRefresher, log))
+		refreshAfterRelayFailure(cardRefresher, log), cardRefresher)
 	r := newRouter(routerDeps{
 		st:          st,
 		peerGuard:   peerGuard,
@@ -1127,8 +1127,10 @@ type relayStore interface {
 // staging, the attempt in flight and the worker's queue, so every relay-held claim is settled.
 // A nil sender (no SSRF guard could be built) means nothing can be relayed, so nothing starts,
 // nothing subscribes and no series are created. It is split out of Run so a test drives the real wiring rather than a trigger
-// it built itself. Governing: SPEC-0040 REQ-1, REQ-4, REQ-9.
-func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, st relayStore, mtr *metrics.Metrics, log *slog.Logger, onDelivery func(relay.Delivery)) *relay.Trigger {
+// it built itself. cardRefresher is handed to the trigger so a peer's card is re-fetched when it is
+// past its TTL before the relay dials it (SPEC-0039 "Stale card is re-fetched on use"); nil skips
+// the check. Governing: SPEC-0040 REQ-1, REQ-4, REQ-9.
+func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, st relayStore, mtr *metrics.Metrics, log *slog.Logger, onDelivery func(relay.Delivery), cardRefresher *a2a.Refresher) *relay.Trigger {
 	if sender == nil {
 		return nil
 	}
@@ -1138,7 +1140,7 @@ func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sende
 		QueueSize: cfg.RelayQueueSize, Workers: cfg.RelayWorkers, AttemptTimeout: cfg.RelayAttemptTimeout,
 		MaxAttempts: cfg.RelayMaxAttempts,
 	})
-	tr := relay.NewTrigger(relay.TriggerOptions{Store: st, Worker: w, Log: log, Metrics: mtr, StageSize: cfg.RelayQueueSize})
+	tr := relay.NewTrigger(relay.TriggerOptions{Store: st, Worker: w, Log: log, Metrics: mtr, StageSize: cfg.RelayQueueSize, CardRefresher: cardRefresher})
 	st.AddTodoReadyHook(tr.OnTodoReady)
 	go tr.Run(ctx)
 	return tr
