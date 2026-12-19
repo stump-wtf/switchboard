@@ -177,4 +177,17 @@ func TestRefreshA2APeerReportsTheOutcome(t *testing.T) {
 	callErr(t, ctx, cs, "refresh_a2a_peer", map[string]any{"ref": "nope"}, codeInvalidArgument)
 	pm.err = errors.New("store: down")
 	callErr(t, ctx, cs, "refresh_a2a_peer", map[string]any{"ref": "ep-1"}, codeInternal)
+
+	// A peer with no recorded outcome (this refresh's write lost to a newer card) is an answer
+	// without last_refresh, not a panic that takes the session down.
+	pm.err = nil
+	pm.refresh = PeerRefreshed{Changed: false, Peer: Peer{EndpointID: "ep-1", Slug: "p", Enabled: true, CardWorkURL: "https://new.example/rpc"}}
+	var noOutcome refreshA2APeerOut
+	callOK(t, ctx, cs, "refresh_a2a_peer", map[string]any{"ref": "p"}, &noOutcome)
+	if noOutcome.LastRefresh != nil || noOutcome.CardWorkURL != "https://new.example/rpc" {
+		t.Errorf("a refresh with no recorded outcome = %+v", noOutcome)
+	}
+	if raw := callRaw(t, ctx, cs, "refresh_a2a_peer", map[string]any{"ref": "p"}); strings.Contains(raw, "last_refresh") {
+		t.Errorf("an absent outcome was rendered: %s", raw)
+	}
 }

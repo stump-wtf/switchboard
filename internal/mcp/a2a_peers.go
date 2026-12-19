@@ -193,12 +193,12 @@ type refreshA2APeerIn struct {
 }
 
 type refreshA2APeerOut struct {
-	EndpointID     string         `json:"endpoint_id" jsonschema:"the peer's endpoint id"`
-	Changed        bool           `json:"changed" jsonschema:"true when the card was replaced; false when the refresh failed and the old card was kept"`
-	CardWorkURL    string         `json:"card_work_url,omitempty" jsonschema:"the card's url now stored"`
-	Enabled        bool           `json:"enabled" jsonschema:"whether the peer can take delivery"`
-	DisabledReason string         `json:"disabled_reason,omitempty" jsonschema:"why the peer is disabled; empty when enabled"`
-	LastRefresh    peerRefreshOut `json:"last_refresh" jsonschema:"how this refresh went"`
+	EndpointID     string          `json:"endpoint_id" jsonschema:"the peer's endpoint id"`
+	Changed        bool            `json:"changed" jsonschema:"true when the card was replaced; false when the refresh failed and the old card was kept"`
+	CardWorkURL    string          `json:"card_work_url,omitempty" jsonschema:"the card's url now stored"`
+	Enabled        bool            `json:"enabled" jsonschema:"whether the peer can take delivery"`
+	DisabledReason string          `json:"disabled_reason,omitempty" jsonschema:"why the peer is disabled; empty when enabled"`
+	LastRefresh    *peerRefreshOut `json:"last_refresh,omitempty" jsonschema:"how this refresh went; absent when no outcome was recorded (another write replaced the card first)"`
 }
 
 // registerA2APeerTools installs the endpoint's allowlisted peer verbs; tools/list advertises
@@ -283,10 +283,13 @@ func (h *Handler) refreshA2APeerTool(ep store.AuthEndpoint) sdk.ToolHandlerFor[r
 		if err != nil {
 			return nil, refreshA2APeerOut{}, peerErr(err)
 		}
+		// The row can carry no outcome: when this refresh's write lost to a newer one (a concurrent
+		// registration replaced the card) the outcome is whatever that write left, which may be none.
+		// A nil here must not take the session down.
 		out := peerOutFrom(res.Peer)
 		return nil, refreshA2APeerOut{
 			EndpointID: out.EndpointID, Changed: res.Changed, CardWorkURL: out.CardWorkURL,
-			Enabled: out.Enabled, DisabledReason: out.DisabledReason, LastRefresh: *out.LastRefresh,
+			Enabled: out.Enabled, DisabledReason: out.DisabledReason, LastRefresh: out.LastRefresh,
 		}, nil
 	}
 }
