@@ -522,6 +522,17 @@ func newRouter(d routerDeps) chi.Router {
 		r.Mount("/a2a", d.a2a.Routes())
 	}
 
+	// The agent relay's callback route (ADR-0060; SPEC-0040 REQ-3): the `POST /relay/{token}` the
+	// relay's push config points a peer at, so its task-state frames close the todo. DELIBERATELY
+	// public in the session sense and not flag-gated, exactly like the relay worker above: its
+	// credential is the unguessable 128-bit per-relay token in the path (ADR-0012's ingest-URL
+	// pattern, as the self-managed webhook's), an unknown token is the router's own 404, and the
+	// per-token throttle, the 256 KiB body bound and the strict frame decode live inside the
+	// package's own middleware. Only POST exists under the mount.
+	if d.st != nil {
+		r.Mount(relay.CallbackMountPath, relayCallback(d.st, d.log).Routes())
+	}
+
 	// A2A friend-request intake (ADR-0010; SPEC-0010). A2A-flag-gated (ADR-0023): hidden unless
 	// SWITCHBOARD_A2A=1. Inbound only, and deliberately NOT
 	// session-authenticated: the request carries the requesting human's OIDC-signed provenance

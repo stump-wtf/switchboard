@@ -43,9 +43,23 @@ import (
 // `canceled` todo into a success, and any other non-cancelable state into the appropriate error.
 // Returns ErrConflict if the todo exists but is terminal/not cancelable, ErrNotFound if absent.
 func (s *Store) CancelTodo(ctx context.Context, id string, result []byte) (Todo, error) {
+	t, closed, err := cancelTodoQ(ctx, s.pool, id, result)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Todo{}, s.classifyMiss(ctx, "", id)
+	}
+	if err == nil {
+		afterCancel(s, t, closed)
+	}
+	return t, err
+}
+
+// cancelTodoQ is CancelTodo's statement on q, for a caller that holds the row in a transaction (the
+// relay callback, relay_frame.go); afterCancel runs what the committed cancel owes. The statement
+// is unchanged: cancelable by id, since its callers have already resolved the row.
+func cancelTodoQ(ctx context.Context, q querier, id string, result []byte) (Todo, bool, error) {
 	// A claimed or interrupted todo's open attempt closes canceled/canceled in the same statement
 	// (SPEC-0034 REQ-3); a pending todo has none.
-	row := s.pool.QueryRow(ctx, `
+	row := q.QueryRow(ctx, `
 		WITH upd AS (
 			UPDATE todos SET state='canceled', owner=NULL, lease_expires_at=NULL, interrupted_at=NULL,
 				next_retry_at=NULL, result=$2, completed_at=now(), updated_at=now()
@@ -56,16 +70,15 @@ func (s *Store) CancelTodo(ctx context.Context, id string, result []byte) (Todo,
 		`+closedSelect, id, result)
 	var closed bool
 	t, err := scanTodo(row, &closed)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Todo{}, s.classifyMiss(ctx, "", id)
-	}
-	if err == nil && closed {
+	return t, closed && err == nil, err
+}
+
+// afterCancel runs what a committed cancel owes.
+func afterCancel(s *Store, t Todo, closed bool) {
+	if closed {
 		s.countAttemptClosed(t.Queue, "canceled")
 	}
-	if err == nil {
-		s.fireTodoHook("canceled", t)
-	}
-	return t, err
+	s.fireTodoHook("canceled", t)
 }
 
 // RejectTodo transitions a pending, never-claimed todo to the terminal `rejected` state — e.g. an
@@ -78,18 +91,40 @@ func (s *Store) CancelTodo(ctx context.Context, id string, result []byte) (Todo,
 // record, committed in the same UPDATE. Returns ErrConflict if the todo exists but is not pending,
 // ErrNotFound if absent.
 func (s *Store) RejectTodo(ctx context.Context, id string, result []byte) (Todo, error) {
-	row := s.pool.QueryRow(ctx, `
-		UPDATE todos SET state='rejected', lease_expires_at=NULL, next_retry_at=NULL,
-			result=$2, completed_at=now(), updated_at=now()
-		WHERE id=$1 AND queue <> 'quarantine' AND state='pending'
-		RETURNING `+todoCols, id, result)
-	t, err := scanTodo(row)
+	t, err := rejectTodoQ(ctx, s.pool, id, result, "")
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Todo{}, s.classifyMiss(ctx, "", id)
 	}
 	if err == nil {
 		s.fireTodoHook("rejected", t)
 	}
+	return t, err
+}
+
+// rejectTodoQ is RejectTodo's statement on q. With an empty owner it is RejectTodo unchanged. With
+// an owner it also rejects a todo that owner holds claimed or interrupted (the relay, whose peer
+// answered `rejected` from the callback, relay_frame.go): that row keeps its attempt record and
+// loses its claim, the way a cancel does, since there was a holder. A caller that passes an owner
+// has already resolved the row and holds it in the transaction.
+func rejectTodoQ(ctx context.Context, q querier, id string, result []byte, owner string) (Todo, error) {
+	sql := `UPDATE todos SET state='rejected', lease_expires_at=NULL, next_retry_at=NULL,
+			result=$2, completed_at=now(), updated_at=now()
+		WHERE id=$1 AND queue <> 'quarantine' AND state='pending'
+		RETURNING ` + todoCols
+	args := []any{id, result}
+	if owner != "" {
+		sql = `WITH upd AS (
+			UPDATE todos SET state='rejected', owner=NULL, lease_expires_at=NULL, interrupted_at=NULL,
+				next_retry_at=NULL, result=$2, completed_at=now(), updated_at=now()
+			WHERE id=$1 AND queue <> 'quarantine'
+				AND (state='pending' OR (state IN ('claimed', 'input-required', 'auth-required') AND owner=$3))
+			RETURNING todos.*
+		), ` + closedArmUnreported("rejected", "'rejected'") + `
+		` + closedSelect
+		args = append(args, owner)
+	}
+	row := q.QueryRow(ctx, sql, args...)
+	t, err := scanTodo(row)
 	return t, err
 }
 
@@ -106,20 +141,27 @@ func (s *Store) RejectTodo(ctx context.Context, id string, result []byte) (Todo,
 // (ADR-0046). Returns ErrConflict if the todo exists but is not a live claim owned by owner,
 // ErrNotFound if absent.
 func (s *Store) InterruptTodo(ctx context.Context, id, owner, state string, result []byte) (Todo, error) {
-	if !IsInterruptState(state) {
-		return Todo{}, errors.New("store: InterruptTodo requires an interrupt state (input-required|auth-required)")
-	}
-	row := s.pool.QueryRow(ctx, `
-		UPDATE todos SET state=$3, result=$4, interrupted_at=now(), updated_at=now()
-		WHERE id=$1 AND queue <> 'quarantine' AND state='claimed' AND owner=$2
-		RETURNING `+todoCols, id, owner, state, result)
-	t, err := scanTodo(row)
+	t, err := interruptTodoQ(ctx, s.pool, id, owner, state, result)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Todo{}, s.classifyMiss(ctx, "", id)
 	}
 	if err == nil {
 		s.fireTodoHook(t.State, t)
 	}
+	return t, err
+}
+
+// interruptTodoQ is InterruptTodo's statement on q, for a caller that holds the row in a
+// transaction (the relay callback); it fires no hook, since nothing has committed yet.
+func interruptTodoQ(ctx context.Context, q querier, id, owner, state string, result []byte) (Todo, error) {
+	if !IsInterruptState(state) {
+		return Todo{}, errors.New("store: InterruptTodo requires an interrupt state (input-required|auth-required)")
+	}
+	row := q.QueryRow(ctx, `
+		UPDATE todos SET state=$3, result=$4, interrupted_at=now(), updated_at=now()
+		WHERE id=$1 AND queue <> 'quarantine' AND state='claimed' AND owner=$2
+		RETURNING `+todoCols, id, owner, state, result)
+	t, err := scanTodo(row)
 	return t, err
 }
 

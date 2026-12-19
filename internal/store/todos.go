@@ -870,20 +870,26 @@ func (s *Store) HeartbeatTodo(ctx context.Context, endpointID, id, owner string,
 // token the caller presented, nil for none, and a mismatch with the open attempt is ErrConflict.
 // Governing: SPEC-0034 REQ-6 "Lease Token Fence", REQ-19.
 func (s *Store) HeartbeatTodoWith(ctx context.Context, endpointID, id, owner string, ttl time.Duration, tokenHash []byte) (Todo, error) {
+	t, err := heartbeatTodoQ(ctx, s.pool, endpointID, id, owner, ttl, tokenHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Todo{}, s.classifyMiss(ctx, endpointID, id)
+	}
+	return t, err
+}
+
+// heartbeatTodoQ is HeartbeatTodoWith on q, so a caller holding the row in a transaction (the relay
+// callback, relay_frame.go) can extend the lease it is about to decide under.
+func heartbeatTodoQ(ctx context.Context, q querier, endpointID, id, owner string, ttl time.Duration, tokenHash []byte) (Todo, error) {
 	if err := endpointScope(endpointID); err != nil {
 		return Todo{}, err
 	}
-	row := s.pool.QueryRow(ctx, `
+	row := q.QueryRow(ctx, `
 		WITH upd AS (
 			UPDATE todos SET lease_expires_at=now()+$3::interval, updated_at=now()
 			WHERE id=$2 AND endpoint_id=$1 AND queue <> 'quarantine' AND state='claimed' AND owner=$4`+leaseFence("$5")+`
 			RETURNING todos.*
 		)`+heartbeatTail, endpointID, id, ttl.String(), owner, tokenHash)
-	t, err := scanTodo(row)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Todo{}, s.classifyMiss(ctx, endpointID, id)
-	}
-	return t, err
+	return scanTodo(row)
 }
 
 // CompleteTodo acks a claimed todo owned by owner. endpointID is the tenant scope (ADR-0022).
@@ -896,11 +902,27 @@ func (s *Store) CompleteTodo(ctx context.Context, endpointID, id, owner string, 
 // completed/done with the report's summary and artifact (SPEC-0034 REQ-3), and r.TokenHash must
 // match the attempt's lease-token fence (REQ-6).
 func (s *Store) CompleteTodoWith(ctx context.Context, endpointID, id, owner string, r Report) (Todo, error) {
+	t, closed, err := completeTodoQ(ctx, s.pool, endpointID, id, owner, r)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Todo{}, s.classifyMiss(ctx, endpointID, id)
+	}
+	if err != nil {
+		return t, err
+	}
+	afterComplete(s, t, closed)
+	return t, nil
+}
+
+// completeTodoQ is CompleteTodoWith's statement on q. It performs the transition and closes the
+// open attempt, and returns whether it did; what the transition owes once it is committed — the
+// counter, the transition hook, the finished counter — is afterComplete, which the caller runs
+// after its transaction commits. The statement is unchanged.
+func completeTodoQ(ctx context.Context, q querier, endpointID, id, owner string, r Report) (Todo, bool, error) {
 	if err := endpointScope(endpointID); err != nil {
-		return Todo{}, err
+		return Todo{}, false, err
 	}
 	summary, truncated, artifact := reportArgs(r)
-	row := s.pool.QueryRow(ctx, `
+	row := q.QueryRow(ctx, `
 		WITH upd AS (
 			UPDATE todos SET state='done', result=$4, completed_at=now(), updated_at=now()
 			WHERE id=$2 AND endpoint_id=$1 AND queue <> 'quarantine' AND state='claimed' AND owner=$3`+leaseFence("$8")+`
@@ -910,17 +932,16 @@ func (s *Store) CompleteTodoWith(ctx context.Context, endpointID, id, owner stri
 		`+closedSelect, endpointID, id, owner, r.Result, summary, truncated, artifact, r.TokenHash)
 	var closed bool
 	t, err := scanTodo(row, &closed)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Todo{}, s.classifyMiss(ctx, endpointID, id)
-	}
-	if err == nil && closed {
+	return t, closed && err == nil, err
+}
+
+// afterComplete runs what a committed complete owes.
+func afterComplete(s *Store, t Todo, closed bool) {
+	if closed {
 		s.countAttemptClosed(t.Queue, "completed")
 	}
-	if err == nil {
-		s.fireTodoHook("done", t)
-		s.metricsOrNop().TodoFinished(t.Queue, "complete") // Governing: SPEC-0023 REQ-3, ADR-0028
-	}
-	return t, err
+	s.fireTodoHook("done", t)
+	s.metricsOrNop().TodoFinished(t.Queue, "complete") // Governing: SPEC-0023 REQ-3, ADR-0028
 }
 
 // FailTodo fails a claimed todo. Below the attempt cap it schedules a retry with exponential
@@ -938,11 +959,25 @@ func (s *Store) FailTodo(ctx context.Context, endpointID, id, owner string, resu
 // disposition retry_scheduled below the cap and dead_lettered at it (SPEC-0034 REQ-3), and
 // r.TokenHash must match the attempt's lease-token fence (REQ-6).
 func (s *Store) FailTodoWith(ctx context.Context, endpointID, id, owner string, r Report) (Todo, error) {
+	t, f, pushEligible, err := failTodoQ(ctx, s.pool, endpointID, id, owner, r)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Todo{}, s.classifyMiss(ctx, endpointID, id)
+	}
+	if err != nil {
+		return t, err
+	}
+	afterFail(s, t, f, pushEligible)
+	return t, nil
+}
+
+// failTodoQ is FailTodoWith's statement on q; afterFail is what a committed fail owes. See
+// completeTodoQ.
+func failTodoQ(ctx context.Context, q querier, endpointID, id, owner string, r Report) (Todo, finalScan, bool, error) {
 	if err := endpointScope(endpointID); err != nil {
-		return Todo{}, err
+		return Todo{}, finalScan{}, false, err
 	}
 	summary, truncated, artifact := reportArgs(r)
-	row := s.pool.QueryRow(ctx, `
+	row := q.QueryRow(ctx, `
 		WITH upd AS (
 			UPDATE todos SET
 				state = 'failed',
@@ -959,21 +994,23 @@ func (s *Store) FailTodoWith(ctx context.Context, endpointID, id, owner string, 
 	var f finalScan
 	var pushEligible bool
 	t, err := scanTodo(row, append(f.dest(), &pushEligible)...)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Todo{}, s.classifyMiss(ctx, endpointID, id)
+	if err != nil {
+		return Todo{}, finalScan{}, false, err
 	}
 	f.attach(&t) // at the cap, the hook payload carries the final attempt (SPEC-0034 REQ-15)
-	if err == nil && f.closed {
+	return t, f, pushEligible, nil
+}
+
+// afterFail runs what a committed fail owes.
+func afterFail(s *Store, t Todo, f finalScan, pushEligible bool) {
+	if f.closed {
 		s.countAttemptClosed(t.Queue, "failed")
 	}
-	if err == nil {
-		// Both outcomes commit as 'failed'; the hook payload's NextRetryAt distinguishes a
-		// scheduled retry (countdown UI) from a dead-letter (retry is manual-only).
-		s.fireTodoHook(t.State, t)
-		s.fireDeadLettered(t, DeadLetteredExhausted, pushEligible) // issue #588
-		s.metricsOrNop().TodoFinished(t.Queue, "fail")             // Governing: SPEC-0023 REQ-3, ADR-0028
-	}
-	return t, err
+	// Both outcomes commit as 'failed'; the hook payload's NextRetryAt distinguishes a
+	// scheduled retry (countdown UI) from a dead-letter (retry is manual-only).
+	s.fireTodoHook(t.State, t)
+	s.fireDeadLettered(t, DeadLetteredExhausted, pushEligible) // issue #588
+	s.metricsOrNop().TodoFinished(t.Queue, "fail")             // Governing: SPEC-0023 REQ-3, ADR-0028
 }
 
 // RequeueDueRetries re-queues failed todos whose scheduled retry backoff has elapsed — the

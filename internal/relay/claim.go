@@ -138,10 +138,24 @@ func (t *Trigger) HeartbeatClaim(ctx context.Context, endpointID, todoID string)
 
 // claimTTL is the lease a claim or heartbeat of the relay takes for endpointID.
 func (t *Trigger) claimTTL(ctx context.Context, endpointID string) time.Duration {
-	if t.opts.ClaimTTL > 0 {
-		return t.opts.ClaimTTL
+	return claimTTLFor(ctx, t.opts.Store, endpointID, t.opts.ClaimTTL)
+}
+
+// peerReader is the slice of the store the lease helper reads: the trigger's store and the
+// callback's both satisfy it.
+type peerReader interface {
+	RelayPeer(ctx context.Context, endpointID string) (store.RelayPeer, error)
+}
+
+// claimTTLFor is the lease the relay's claim takes for endpointID: override when positive, else the
+// endpoint's default lease, else the server default when the peer cannot be read. The trigger's
+// claims and the callback's heartbeats share it, so a frame extends a claim by exactly what the
+// claim took.
+func claimTTLFor(ctx context.Context, st peerReader, endpointID string, override time.Duration) time.Duration {
+	if override > 0 {
+		return override
 	}
-	peer, err := t.opts.Store.RelayPeer(ctx, endpointID)
+	peer, err := st.RelayPeer(ctx, endpointID)
 	if err != nil {
 		return lease.DefaultTTL
 	}

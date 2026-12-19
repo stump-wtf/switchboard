@@ -197,6 +197,11 @@ var publicRoutes = map[string]bool{
 	// verified per-provider (HMAC/token; SPEC-0001); an unknown token 404s, so it is deliberately
 	// session-free.
 	"POST /webhooks/w/{token}": true,
+	// The agent relay's callback (ADR-0060; SPEC-0040 REQ-3): the peer's task-state frames close
+	// a relayed todo here. The unguessable 128-bit per-relay token in the path both routes and
+	// authenticates, the same pattern as the webhook above; an unknown token is the router's own
+	// 404, bodies are bounded at 256 KiB with unknown members refused, and each token is throttled.
+	"POST /relay/{token}": true,
 	// OAuth AS surface (ADR-0019; SPEC-0016): discovery documents are how an unauthenticated MCP
 	// client learns to authorize at all, and RFC 7591 dynamic registration is anonymous by design
 	// (public clients + PKCE) — the flow's human gate is the session-guarded consent screen, not
