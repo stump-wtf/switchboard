@@ -319,6 +319,24 @@ func TestShiftDST(t *testing.T) {
 			t.Fatalf("boundary after 03:29:59 = %s, want the single 03:30 %s", next, end)
 		}
 	})
+	// @joestump-agent 12/19/2026 - PR #661's body claims a window ending inside the
+	// repeated hour ends at that end's first occurrence, and no test held it.
+	t.Run("fall back: a window ending in the repeated hour ends at the first occurrence", func(t *testing.T) {
+		sh := mustShift(t, "TZ=America/Los_Angeles Sun 00:30-01:30")
+		end := pacific(2026, time.November, 1, 1, 30) // 01:30 PDT, the first pass
+		if got := end.Sub(pacific(2026, time.November, 1, 0, 30)); got != time.Hour {
+			t.Fatalf("window 00:30-01:30 lasts %v on the fall-back day, want 1h", got)
+		}
+		if in, _, _ := sh.In(end.Add(-time.Second)); !in {
+			t.Fatal("01:29:59 PDT is not in")
+		}
+		if in, _, _ := sh.In(end); in {
+			t.Fatal("01:30 PDT is in: the window ran past its first occurrence")
+		}
+		if _, next, ok := sh.In(pacific(2026, time.November, 1, 0, 45)); !ok || !next.Equal(end) {
+			t.Fatalf("next from 00:45 PDT = %v (%v), want the 01:30 PDT %s", next, ok, end)
+		}
+	})
 	t.Run("the boundary tracks the shortened window", func(t *testing.T) {
 		sh := mustShift(t, span)
 		now := pacific(2026, time.March, 8, 3, 30)
