@@ -400,6 +400,9 @@ func tenancyCovered() map[string]bool {
 		"GET /todos", "GET /endpoints", "GET /events", "GET /friends",
 		// A2A peers (SPEC-0039) — deep in api_a2a_peers_test.go (TestPeersViewIsOwnerScoped).
 		"GET /peers", "GET /peers/{id}",
+		// The peer page's refresh form — deep too (TestPeersViewRefreshesTheCardAndShowsWhyWhenItFails:
+		// another operator's refresh is a 404).
+		"POST /peers/{id}/refresh",
 		// Todo direct-id + mutations — deep.
 		"GET /todos/{id}",
 		"POST /todos/{id}/claim", "POST /todos/{id}/complete", "POST /todos/{id}/fail",

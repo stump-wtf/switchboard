@@ -24,7 +24,6 @@ import (
 type memPeerStore struct {
 	mu     sync.Mutex
 	peer   map[string]store.A2APeer // by endpoint id
-	owner  string
 	auth   store.PeerAuthSecret
 	failWc int // failure writes
 }

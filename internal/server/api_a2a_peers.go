@@ -307,9 +307,7 @@ func (m peerManager) RefreshPeer(ctx context.Context, humanID, ref string) (mcp.
 	if err != nil {
 		return mcp.PeerRefreshed{}, err
 	}
-	p := peerFromAPI(peerOutFrom(after, m.a.base))
-	p.CardWorkURL = res.Card.URL
-	return mcp.PeerRefreshed{Peer: p, Changed: res.Changed}, nil
+	return mcp.PeerRefreshed{Peer: peerFromAPI(peerOutFrom(after, m.a.base)), Changed: res.Changed}, nil
 }
 
 // mapPeerErr turns the API's own errors into the verb's: a refusal or "unavailable" is the
@@ -417,6 +415,9 @@ type peerOut struct {
 	FetchedAt *string `json:"fetched_at"`
 	// LastRefresh is how the last refresh went; null when the peer was never refreshed.
 	LastRefresh *peerRefreshOut `json:"last_refresh,omitempty"`
+	// Refreshed is set only by POST /peers/{ref}/refresh: true when that call replaced the card,
+	// false when it failed and the old card was kept.
+	Refreshed bool `json:"refreshed,omitempty"`
 }
 
 // peerRefreshOut is a refresh outcome: "ok" replaced the card, "failed" kept it.
@@ -462,9 +463,10 @@ func (a *apiHandler) RefreshPeer(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, "refresh peer", err)
 		return
 	}
+	// The row as it stands: after a successful refresh that is the new card, after a failed one
+	// the old one (the write never touched it).
 	out := peerOutFrom(after, a.base)
-	card := peerCardOutFrom(res.Card)
-	out.Card = &card
+	out.Refreshed = res.Changed
 	writeJSON(w, http.StatusOK, out)
 }
 

@@ -164,10 +164,12 @@ var sessionRoutes = map[string]bool{
 	"POST /personas/{id}":           true, // update persona (incl. publish toggle)
 	"POST /personas/{id}/delete":    true, // delete persona
 	// A2A peers (SPEC-0039): the Peers view, the register form and the per-peer page.
-	"GET /peers":      true,
-	"POST /peers":     true,
-	"GET /peers/{id}": true,
-	"POST /logout":    true,
+	"GET /peers":  true,
+	"POST /peers": true,
+	// The peer page's refresh form (SPEC-0039 REQ "Card Cache and Refresh"): session + CSRF.
+	"POST /peers/{id}/refresh": true,
+	"GET /peers/{id}":          true,
+	"POST /logout":             true,
 }
 
 // publicRoutes are the routes deliberately reachable without a session or bearer credential, each
