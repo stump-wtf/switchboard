@@ -264,3 +264,45 @@ func TestProviderReadAllowedOrigins(t *testing.T) {
 		}
 	}
 }
+
+// TestRelayConfig pins SPEC-0040 REQ-4's operator settings: unset is each default, a valid value is
+// honoured, and a malformed, non-positive or over-budget value fails startup rather than silently
+// applying the default to a typo. The attempt budget cannot be raised past the spec's three.
+func TestRelayConfig(t *testing.T) {
+	for _, k := range []string{"SWITCHBOARD_RELAY_QUEUE_SIZE", "SWITCHBOARD_RELAY_WORKERS", "SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "SWITCHBOARD_RELAY_MAX_ATTEMPTS"} {
+		t.Setenv(k, "")
+	}
+	def := FromEnv()
+	if def.RelayQueueSize != DefaultRelayQueueSize || def.RelayWorkers != DefaultRelayWorkers ||
+		def.RelayAttemptTimeout != DefaultRelayAttemptTimeout || def.RelayMaxAttempts != DefaultRelayMaxAttempts {
+		t.Fatalf("defaults = %d %d %s %d", def.RelayQueueSize, def.RelayWorkers, def.RelayAttemptTimeout, def.RelayMaxAttempts)
+	}
+	for _, tc := range map[string]struct{ env, val string }{
+		"queue size": {"SWITCHBOARD_RELAY_QUEUE_SIZE", "2048"},
+		"workers":    {"SWITCHBOARD_RELAY_WORKERS", "3"},
+		"timeout":    {"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "10s"},
+		"attempts":   {"SWITCHBOARD_RELAY_MAX_ATTEMPTS", "1"},
+	} {
+		t.Setenv(tc.env, tc.val)
+		cfg := FromEnv()
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%s=%s: Validate() = %v", tc.env, tc.val, err)
+		}
+	}
+	for _, tc := range map[string]struct{ env, val string }{
+		"zero queue":    {"SWITCHBOARD_RELAY_QUEUE_SIZE", "0"},
+		"negative":      {"SWITCHBOARD_RELAY_WORKERS", "-2"},
+		"garbage":       {"SWITCHBOARD_RELAY_QUEUE_SIZE", "many"},
+		"zero timeout":  {"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "0s"},
+		"bad duration":  {"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "5"},
+		"over budget":   {"SWITCHBOARD_RELAY_MAX_ATTEMPTS", "4"},
+		"zero attempts": {"SWITCHBOARD_RELAY_MAX_ATTEMPTS", "0"},
+	} {
+		t.Setenv(tc.env, tc.val)
+		err := FromEnv().Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.env) {
+			t.Errorf("%s=%s: Validate() = %v, want an error naming %s", tc.env, tc.val, err, tc.env)
+		}
+		t.Setenv(tc.env, "")
+	}
+}
