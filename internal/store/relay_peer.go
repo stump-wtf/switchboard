@@ -35,6 +35,10 @@ type RelayPeer struct {
 // revoked or expired one, a peer whose card carries no `url` — is ErrNotFound, so the caller
 // treats "not a relay target" and "gone" the same way: no relay, nothing to retry. The URL is read
 // from the cached document verbatim; the registration story validated the card when it cached it.
+//
+// A peer the relay disabled (SPEC-0040 REQ-5, a2a_peer_relay_health) is ErrNotFound here too, so
+// the trigger neither claims nor sends for it: nothing is relayed to a disabled peer, and its
+// todos stay pending and claimable. The disable is lifted only by ReenableA2APeerRelay.
 func (s *Store) RelayPeer(ctx context.Context, endpointID string) (RelayPeer, error) {
 	if !isUUID(endpointID) {
 		return RelayPeer{}, ErrNotFound
@@ -44,7 +48,9 @@ func (s *Store) RelayPeer(ctx context.Context, endpointID string) (RelayPeer, er
 		SELECT ag.id::text, COALESCE(ag.runtime_meta->'a2a'->'card'->>'url', ''), e.default_lease_ttl_seconds
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
 		WHERE e.id = $1 AND e.transport = $2 AND e.state = 'active'
-			AND (e.expires_at IS NULL OR e.expires_at > now())`,
+			AND (e.expires_at IS NULL OR e.expires_at > now())
+			AND NOT EXISTS (SELECT 1 FROM a2a_peer_relay_health h
+				WHERE h.endpoint_id = e.id AND h.disabled_reason IS NOT NULL)`,
 		endpointID, TransportA2A,
 	).Scan(&p.AgentID, &p.URL, &p.DefaultLeaseTTLSeconds)
 	if errors.Is(err, pgx.ErrNoRows) {

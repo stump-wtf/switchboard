@@ -1,0 +1,198 @@
+package store
+
+// The relay health of an A2A peer (SPEC-0040 REQ-5). One row per peer in a2a_peer_relay_health
+// (migration 0041), written by the worker's outcome paths: every finished relay reports what it
+// produced, a delivered one resets the run of failures, and at ten in a row the peer is disabled.
+//
+// Concurrency: each outcome is ONE statement that reads and writes the counter in the database
+// (INSERT ... ON CONFLICT DO UPDATE, under the row lock Postgres takes for it), never a read in
+// Go followed by a write. Two relays that finish at once on different instances therefore both
+// count, and the threshold fires exactly once: the statement reports whether THIS write was the
+// one that set the reason.
+//
+// Governing: ADR-0060 (agent relay), SPEC-0040 REQ-5 "Peer Health and Auto-Disable"; SPEC-0039
+// REQ "Peer Health and Visibility", REQ "Concurrency Safety".
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// PeerRelayFailureThreshold is how many relays may fail in a row before the peer is disabled.
+const PeerRelayFailureThreshold = 10
+
+// PeerDisabledConsecutiveFailures is the disabled_reason the relay sets at the threshold.
+const PeerDisabledConsecutiveFailures = "consecutive_failures"
+
+// RelayHealth is a peer's relay health as its owner's listings show it (SPEC-0039 REQ "Peer
+// Health and Visibility"). Nothing here came from a response body or a URL.
+type RelayHealth struct {
+	// LastRelayAt is when the last relay finished; nil on a peer never relayed to.
+	LastRelayAt *time.Time
+	// LastStatus is the HTTP status the last relay's final attempt answered; nil when it failed
+	// before a response (a network error, a timeout, a refused address).
+	LastStatus *int
+	// LastError is the classified word for the last relay's failure (timeout, tls, rejected_ssrf,
+	// network, 4xx, 5xx); "" when the last relay was delivered.
+	LastError string
+	// ConsecutiveFailures is how many relays failed in a row.
+	ConsecutiveFailures int
+	// DisabledReason is "consecutive_failures" while the relay has disabled the peer, else "".
+	DisabledReason string
+	// DisabledAt is when the relay disabled the peer; nil when it did not.
+	DisabledAt *time.Time
+}
+
+// RelayOutcome is what one finished relay reports for its peer (relay.Delivery).
+type RelayOutcome struct {
+	EndpointID string
+	Delivered  bool
+	// Status is the final attempt's HTTP status; 0 when it failed before a response.
+	Status int
+	// ErrorClass is the attempt's result label (relay.Result*): a classified word, never an
+	// error's own text.
+	ErrorClass string
+}
+
+// ErrInvalidRelayOutcome is an outcome the store refuses to record: an unknown endpoint or a
+// class outside the bounded set.
+var ErrInvalidRelayOutcome = errors.New("store: invalid relay outcome")
+
+// relayErrorClasses is the bounded label set last_error may hold (SPEC-0040 REQ-7's results).
+var relayErrorClasses = map[string]bool{
+	"2xx": true, "3xx": true, "4xx": true, "5xx": true,
+	"timeout": true, "network": true, "tls": true, "rejected_ssrf": true,
+}
+
+// RecordRelayOutcome writes one finished relay's outcome for its peer endpoint, in one statement.
+// A delivered relay resets the failure run; a failed one adds to it, and the statement that takes
+// the run to PeerRelayFailureThreshold sets disabled_reason and returns JustDisabled = true — once,
+// however many relays finish at once. The disable is never lifted here: a delivery leaves the
+// reason as it is (a disabled peer is not relayed to, so this is a race at most).
+//
+// The returned RelayHealth is the row as this write left it. An endpoint that is not an a2a peer
+// is ErrNotFound and nothing is written.
+func (s *Store) RecordRelayOutcome(ctx context.Context, o RelayOutcome) (health RelayHealth, justDisabled bool, err error) {
+	if !isUUID(o.EndpointID) {
+		return RelayHealth{}, false, ErrNotFound
+	}
+	class := ""
+	var status *int
+	if !o.Delivered {
+		if !relayErrorClasses[o.ErrorClass] {
+			return RelayHealth{}, false, fmt.Errorf("%w: unknown error class", ErrInvalidRelayOutcome)
+		}
+		class = o.ErrorClass
+		if o.Status > 0 {
+			status = &o.Status
+		}
+	}
+	//
+	// "Was this the write that disabled the peer" is read off the row this statement wrote, with
+	// no second read: a disabling write stamps disabled_at and last_relay_at with the same now(),
+	// and only that write leaves them equal (a delivery moves last_relay_at alone; a later
+	// failure on a disabled peer moves last_relay_at and keeps disabled_at). So two outcomes that
+	// both take the run past the threshold report it once, in whatever order the database writes them.
+	row := s.pool.QueryRow(ctx, `
+		WITH peer AS (
+			SELECT e.id FROM endpoints e WHERE e.id = $1 AND e.transport = $2
+		), written AS (
+			INSERT INTO a2a_peer_relay_health AS h
+				(endpoint_id, last_relay_at, last_status, last_error, consecutive_failures)
+			SELECT p.id, now(), $4::integer, $5::text, CASE WHEN $3 THEN 0 ELSE 1 END
+			FROM peer p
+			ON CONFLICT (endpoint_id) DO UPDATE
+			SET last_relay_at = EXCLUDED.last_relay_at,
+			    last_status = EXCLUDED.last_status,
+			    last_error = EXCLUDED.last_error,
+			    consecutive_failures = CASE WHEN $3 THEN 0 ELSE h.consecutive_failures + 1 END,
+			    -- A failure that takes the run to the threshold disables; a delivery never lifts it.
+			    disabled_reason = CASE WHEN NOT $3 AND h.consecutive_failures + 1 >= $6
+			        THEN $7::text ELSE h.disabled_reason END,
+			    disabled_at = CASE WHEN NOT $3 AND h.consecutive_failures + 1 >= $6
+			        THEN COALESCE(h.disabled_at, now()) ELSE h.disabled_at END
+			RETURNING h.endpoint_id, h.last_relay_at, h.last_status, h.last_error, h.consecutive_failures,
+				h.disabled_reason, h.disabled_at
+		)
+		SELECT w.last_relay_at, w.last_status, COALESCE(w.last_error, ''), w.consecutive_failures,
+			COALESCE(w.disabled_reason, ''), w.disabled_at,
+			w.disabled_at IS NOT NULL AND w.disabled_at = w.last_relay_at
+		FROM written w`, o.EndpointID, TransportA2A, o.Delivered, status, class,
+		PeerRelayFailureThreshold, PeerDisabledConsecutiveFailures)
+	health, err = scanRelayHealth(row, &justDisabled)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RelayHealth{}, false, ErrNotFound
+	}
+	if err != nil {
+		return RelayHealth{}, false, fmt.Errorf("store: record relay outcome for endpoint %s: %w", o.EndpointID, err)
+	}
+	return health, justDisabled, nil
+}
+
+// scanRelayHealth reads one health row: the six columns and whether that write disabled the peer.
+func scanRelayHealth(row pgx.Row, justDisabled *bool) (RelayHealth, error) {
+	var h RelayHealth
+	err := row.Scan(&h.LastRelayAt, &h.LastStatus, &h.LastError, &h.ConsecutiveFailures, &h.DisabledReason, &h.DisabledAt, justDisabled)
+	return h, err
+}
+
+// RelayHealthFor returns a peer's relay health. A peer never relayed to has no row: that is the
+// zero RelayHealth (no last relay, no failures, enabled) and no error. An endpoint that is not an
+// a2a peer is ErrNotFound.
+func (s *Store) RelayHealthFor(ctx context.Context, endpointID string) (RelayHealth, error) {
+	if !isUUID(endpointID) {
+		return RelayHealth{}, ErrNotFound
+	}
+	h, err := scanRelayHealth(s.pool.QueryRow(ctx, `
+		SELECT h.last_relay_at, h.last_status, COALESCE(h.last_error, ''), h.consecutive_failures,
+			COALESCE(h.disabled_reason, ''), h.disabled_at, false
+		FROM a2a_peer_relay_health h
+		WHERE h.endpoint_id = $1 AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = h.endpoint_id AND e.transport = $2)`,
+		endpointID, TransportA2A), new(bool))
+	if errors.Is(err, pgx.ErrNoRows) {
+		// No row yet: never relayed to, or not a peer.
+		var peer bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM endpoints WHERE id = $1 AND transport = $2)`,
+			endpointID, TransportA2A).Scan(&peer); err != nil {
+			return RelayHealth{}, fmt.Errorf("store: read relay health for endpoint %s: %w", endpointID, err)
+		}
+		if !peer {
+			return RelayHealth{}, ErrNotFound
+		}
+		return RelayHealth{}, nil
+	}
+	if err != nil {
+		return RelayHealth{}, fmt.Errorf("store: read relay health for endpoint %s: %w", endpointID, err)
+	}
+	return h, nil
+}
+
+// ReenableA2APeerRelay lifts the relay's disable of a peer: the manual re-enable of REQ-5, run by
+// a successful refresh_a2a_peer. It clears the reason and the failure run and nothing else — the
+// endpoint's own state (revoked) is the owner's, not the relay's. An endpoint that is not an a2a
+// peer is ErrNotFound; a peer the relay never disabled is left as it is.
+func (s *Store) ReenableA2APeerRelay(ctx context.Context, endpointID string) error {
+	if !isUUID(endpointID) {
+		return ErrNotFound
+	}
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE a2a_peer_relay_health h
+		SET disabled_reason = NULL, disabled_at = NULL, consecutive_failures = 0
+		WHERE h.endpoint_id = $1 AND h.disabled_reason = $2
+			AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = h.endpoint_id AND e.transport = $3)`,
+		endpointID, PeerDisabledConsecutiveFailures, TransportA2A)
+	if err != nil {
+		return fmt.Errorf("store: re-enable peer relay for endpoint %s: %w", endpointID, err)
+	}
+	if ct.RowsAffected() == 0 {
+		// Not disabled by the relay. Only "not a peer" is an error, and RelayHealthFor says so.
+		if _, err := s.RelayHealthFor(ctx, endpointID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
