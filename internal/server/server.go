@@ -158,6 +158,12 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		log.Warn("notify hooks unavailable", "reason", "SWITCHBOARD_SECRET_ENCRYPTION_KEY is empty",
 			"impact", "create_notify_hook and rotate_notify_hook are refused; a hook secret is never stored in plaintext")
 	}
+	if cfg.A2ACardFetchAllowCIDRs != "" {
+		// Its own list, set or not beside the notify-hook one: same blast radius, same warning. (The
+		// fallback case is warned below, under the notify-hook line that would understate it.)
+		log.Warn("a2a peer card fetch SSRF allowlist is set", "cidrs", cfg.A2ACardFetchAllowCIDRs,
+			"impact", "every tenant can point a peer card URL at these ranges")
+	}
 	if len(hookAllow) > 0 {
 		log.Warn("notify hook SSRF allowlist is set", "cidrs", cfg.NotifyHookAllowCIDRs,
 			"impact", "every tenant can point a notify hook at these ranges")
