@@ -24,6 +24,19 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   `switchboard_relay_attempts_total` and `switchboard_relay_peers_disabled_total` carry bounded labels
   only, and `SWITCHBOARD_RELAY_QUEUE_SIZE`, `SWITCHBOARD_RELAY_WORKERS`,
   `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` and `SWITCHBOARD_RELAY_MAX_ATTEMPTS` set the defaults (1024, 8, 5s, 3).
+
+- **A2A peers get their schema foundation: a transport marker on endpoints and a verbatim Agent Card
+  cache on agents.** Migration 0038 adds `endpoints.transport` (`mcp` | `a2a`, default `mcp`, NOT NULL
+  with a named CHECK), so an endpoint can be marked as an external A2A peer while every endpoint vended
+  before it reads `mcp` — no backfill, nothing existing changes its wake behavior. The store reads the
+  live marker and lets only the owning human flip it (another human's endpoint is `not_found`, a revoked
+  one `conflict`), and the change mutates no todo. A peer's fetched Agent Card is cached verbatim in the
+  agent's existing `runtime_meta` jsonb beside its source URL and fetch time; `internal/a2a.ProjectPeerCard`
+  reads name, description, skills, capabilities, the card `url` and security schemes at use time without
+  rewriting the peer's published document, so unknown extra fields survive whole. Registration, refresh,
+  the human API and the relay are later stories. See
+  [ADR-0059](docs/adrs/ADR-0059-external-a2a-agents-register-by-agent-card.md). Part of #640.
+
 - **External A2A agents register by agent card, and todos relay into their sessions.** Two proposed
   records close the gap between switchboard's MCP-vended endpoints and A2A-native runtimes like
   kagent. ADR-0059 / SPEC-0039 define the peer: an owning human registers an external agent by its

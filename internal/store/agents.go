@@ -1,9 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -44,6 +46,10 @@ type Endpoint struct {
 	// names no lease_ttl_seconds; nil = the server default (lease.DefaultTTL). It is not scope, so
 	// its human edits it in place. Governing: ADR-0043, SPEC-0007 REQ "Endpoint Default Lease".
 	DefaultLeaseTTLSeconds *int
+	// Transport is the wake-path marker: mcp rings the Channels doorbell, a2a is relayed to over the
+	// peer's card URL. Every endpoint vended before A2A peers reads mcp (the column default).
+	// Governing: ADR-0059, SPEC-0039 REQ "Transport Marker".
+	Transport string
 }
 
 // AuthEndpoint is the minimal view resolved from a presented credential to authorize an agent call.
@@ -132,6 +138,114 @@ func (s *Store) AgentNameByID(ctx context.Context, id string) (string, error) {
 	return name, nil
 }
 
+// AgentCardCache is an external A2A peer's Agent Card cached on its backing agent, with the
+// provenance of the fetch. It lives in agents.runtime_meta under the "a2a" key — the jsonb column
+// exists for exactly this kind of runtime-specific payload (ADR-0059), so a peer grows no parallel
+// table and no card columns. The card itself is stored VERBATIM: switchboard projects what it needs
+// at use time (internal/a2a.ProjectPeerCard) and never rewrites the peer's published document, so an
+// upstream card-schema change is a re-fetch, not a migration.
+//
+// SourceURL is where the card DOCUMENT was fetched from; it is distinct from the card's own `url`
+// member, which for a peer is the work intake the relay POSTs to (ADR-0059, "Card URL is the work
+// endpoint"). FetchedAt is when the cached document was fetched — the staleness clock the refresh
+// story (#643 onward) reads. Governing: SPEC-0039 REQ "Card Cache and Refresh".
+type AgentCardCache struct {
+	// Card is the peer's published Agent Card document, kept whole — unknown members included.
+	Card json.RawMessage `json:"card"`
+	// SourceURL is the card URL the document was fetched from.
+	SourceURL string `json:"card_url"`
+	// FetchedAt is when the cached document was fetched.
+	FetchedAt time.Time `json:"fetched_at"`
+}
+
+// ErrInvalidCardCache is returned when a card-cache write is missing something the cache MUST
+// record (SPEC-0039 REQ "Card Cache and Refresh"): a card document that is not a JSON object, an
+// empty source URL, or an absent fetch time. It is wrapped with the rejected condition.
+var ErrInvalidCardCache = errors.New("store: invalid A2A card cache")
+
+// GetAgentCardCache returns the A2A Agent Card cached on an agent the human owns. An agent that is
+// unknown, owned by another human, or has no card cached is ErrNotFound — the same answer in every
+// case, so a probe learns nothing about another human's agents. The card comes back exactly as it
+// was stored (jsonb preserves every member and value; it does not preserve byte formatting).
+func (s *Store) GetAgentCardCache(ctx context.Context, agentID, ownerHumanID string) (AgentCardCache, error) {
+	var raw []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT runtime_meta->'a2a' FROM agents WHERE id = $1 AND owner_human_id = $2`,
+		agentID, ownerHumanID,
+	).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AgentCardCache{}, ErrNotFound
+	}
+	if err != nil {
+		return AgentCardCache{}, fmt.Errorf("store: get agent card cache: %w", err)
+	}
+	if raw == nil {
+		// The agent exists and is owned, but nothing has cached a card on it yet.
+		return AgentCardCache{}, ErrNotFound
+	}
+	var cache AgentCardCache
+	if err := json.Unmarshal(raw, &cache); err != nil {
+		return AgentCardCache{}, fmt.Errorf("store: decode agent card cache: %w", err)
+	}
+	return cache, nil
+}
+
+// ReplaceAgentCardCache replaces the cached card on an agent the human owns, wholesale: the new
+// document, source URL and fetch time become the cache, and nothing of the previous card survives
+// a replace (a refresh is a re-fetch, not a merge). The write is a single UPDATE that sets only the
+// "a2a" subtree of runtime_meta, so any other runtime payload on the agent is untouched, and
+// concurrent replaces last-write-wins on a whole document rather than tearing one.
+//
+// An agent that is unknown or owned by another human is ErrNotFound and nothing is written. A cache
+// missing its card, source URL or fetch time is ErrInvalidCardCache naming the condition. Card
+// SHAPE validation (name and url required) happens at fetch time in the registration story; this
+// method only insists the document is a JSON object, because a non-object can never be projected.
+// Governing: SPEC-0039 REQ "Card Cache and Refresh", REQ "Database Operation Standards".
+func (s *Store) ReplaceAgentCardCache(ctx context.Context, agentID, ownerHumanID string, cache AgentCardCache) error {
+	if err := validateAgentCardCache(cache); err != nil {
+		return err
+	}
+	envelope, err := json.Marshal(cache)
+	if err != nil {
+		return fmt.Errorf("store: encode agent card cache: %w", err)
+	}
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE agents
+		SET runtime_meta = jsonb_set(COALESCE(runtime_meta, '{}'::jsonb), '{a2a}', $3::jsonb, true)
+		WHERE id = $1 AND owner_human_id = $2`,
+		agentID, ownerHumanID, envelope,
+	)
+	if err != nil {
+		return fmt.Errorf("store: replace agent card cache: %w", err)
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// validateAgentCardCache refuses a cache write that would leave the peer without the provenance the
+// spec requires, before anything reaches the database.
+func validateAgentCardCache(cache AgentCardCache) error {
+	card := bytes.TrimSpace(cache.Card)
+	if len(card) == 0 {
+		return fmt.Errorf("%w: card document is required", ErrInvalidCardCache)
+	}
+	if !json.Valid(card) {
+		return fmt.Errorf("%w: card document is not valid JSON", ErrInvalidCardCache)
+	}
+	if card[0] != '{' {
+		return fmt.Errorf("%w: card document is not a JSON object", ErrInvalidCardCache)
+	}
+	if cache.SourceURL == "" {
+		return fmt.Errorf("%w: source URL is required", ErrInvalidCardCache)
+	}
+	if cache.FetchedAt.IsZero() {
+		return fmt.Errorf("%w: fetch time is required", ErrInvalidCardCache)
+	}
+	return nil
+}
+
 // MintSlug derives an endpoint's public URL slug from its agent's name plus a short random suffix
 // so slugs are unique without being guessable from the name alone. The slug is not a secret: the
 // URL grants nothing without the credential. Governing: SPEC-0014 REQ "Streamable HTTP MCP Endpoint".
@@ -197,9 +311,9 @@ func createEndpoint(ctx context.Context, q querier, agentID, credHash, credPrefi
 	err := q.QueryRow(ctx, `
 		INSERT INTO endpoints (agent_id, credential_hash, credential_prefix, slug, scope_queues, scope_verbs, persona_id, expires_at, webhook_max, webhook_source_types, webhook_queues)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING id::text, agent_id::text, slug, credential_prefix, scope_queues, scope_verbs, mutability, state, created_at, expires_at`,
+		RETURNING id::text, agent_id::text, slug, credential_prefix, scope_queues, scope_verbs, mutability, state, created_at, expires_at, transport`,
 		agentID, credHash, credPrefix, slug, queues, verbs, personaID, expiresAt, webhookMax, webhookSourceTypes, webhookQueues,
-	).Scan(&e.ID, &e.AgentID, &e.Slug, &e.CredentialPrefix, &e.ScopeQueues, &e.ScopeVerbs, &e.Mutability, &e.State, &e.CreatedAt, &e.ExpiresAt)
+	).Scan(&e.ID, &e.AgentID, &e.Slug, &e.CredentialPrefix, &e.ScopeQueues, &e.ScopeVerbs, &e.Mutability, &e.State, &e.CreatedAt, &e.ExpiresAt, &e.Transport)
 	return e, err
 }
 
@@ -328,7 +442,7 @@ func (s *Store) VendAgentEndpoint(ctx context.Context, p VendParams) (VendResult
 func (s *Store) ListEndpoints(ctx context.Context, agentID string) ([]Endpoint, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id::text, agent_id::text, slug, credential_prefix, scope_queues, scope_verbs, mutability, state, created_at, last_seen_at, expires_at,
-		       default_lease_ttl_seconds
+		       default_lease_ttl_seconds, transport
 		FROM endpoints WHERE agent_id = $1 ORDER BY created_at DESC`, agentID)
 	if err != nil {
 		return nil, err
@@ -338,7 +452,7 @@ func (s *Store) ListEndpoints(ctx context.Context, agentID string) ([]Endpoint, 
 	for rows.Next() {
 		var e Endpoint
 		if err := rows.Scan(&e.ID, &e.AgentID, &e.Slug, &e.CredentialPrefix, &e.ScopeQueues, &e.ScopeVerbs, &e.Mutability, &e.State, &e.CreatedAt, &e.LastSeenAt, &e.ExpiresAt,
-			&e.DefaultLeaseTTLSeconds); err != nil {
+			&e.DefaultLeaseTTLSeconds, &e.Transport); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
