@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 date: 2026-09-17
 implements: [ADR-0027]
 requires: [SPEC-0003, SPEC-0006, SPEC-0007, SPEC-0011, SPEC-0014]
