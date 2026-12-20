@@ -43,6 +43,17 @@ const sessionCookieName = "sb_session"
 // SWITCHBOARD_TEST_DATABASE_URL), migrated and truncated. `go test ./...` runs packages in
 // parallel, and the store/ingest/db packages each truncate the shared test database mid-run;
 // carving out a separate database keeps these end-to-end tests (and theirs) deterministic.
+// routerLogSink, when a test sets it, receives the router's log for the next newDBRouter call.
+// Only for tests that do not run in parallel: it is a package-level seam, cleared by the test.
+var routerLogSink io.Writer
+
+func routerLogSinkOrDiscard() io.Writer {
+	if routerLogSink != nil {
+		return routerLogSink
+	}
+	return io.Discard
+}
+
 func newDBRouter(t *testing.T) (chi.Router, *store.Store, context.Context) {
 	t.Helper()
 	r, st, ctx, _, _ := newDBRouterFull(t)
@@ -117,7 +128,7 @@ func newDBRouterFullDeps(t *testing.T, mutate func(*routerDeps)) (chi.Router, *s
 		t.Fatalf("secret box: %v", err)
 	}
 	st := store.New(pool, store.WithSecretCipher(box))
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := slog.New(slog.NewTextHandler(routerLogSinkOrDiscard(), nil)) // a test may record it (presence_audit_test.go)
 	// The DB-backed suites exercise the personas + A2A advanced surfaces, so they opt into the
 	// ADR-0023 capability flags explicitly (the production default is off).
 	cfg := config.Config{BaseURL: "https://sb.example.com", PersonasEnabled: true, A2AEnabled: true}

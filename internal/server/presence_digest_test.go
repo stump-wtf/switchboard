@@ -118,6 +118,8 @@ type digestInstance struct {
 	frames <-chan frame
 	// logs is everything this instance logged, when the test asked for a recording logger.
 	logs *lockedBuffer
+	// base is the instance's MCP URL for the fixture's endpoint.
+	base string
 }
 
 // digestInstanceOpt is how a test shapes an instance before it serves: `configure` tweaks the
@@ -272,7 +274,7 @@ func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture, opts
 		time.Sleep(5 * time.Millisecond)
 	}
 	time.Sleep(250 * time.Millisecond)
-	return &digestInstance{pool: pool, st: st, h: h, eval: eval, frames: frames, logs: lb}
+	return &digestInstance{pool: pool, st: st, h: h, eval: eval, frames: frames, logs: lb, base: base}
 }
 
 // transitionWatcher counts the transition broadcasts on endpoint_presence for the endpoint, on a
