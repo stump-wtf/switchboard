@@ -15,6 +15,13 @@ package store
 // This story (#463) exposes the reads and the writes and nothing that calls them: the agent verbs,
 // the operator routes, the held-doorbell filter and the digest arrive in later stories of #462.
 //
+// Every read and write has an owner-scoped twin ending in ForHuman (SPEC-0022 REQ-7 "Operator
+// Presence Controls", REQ-2 "Shift Schedule"): the same statement with the owning human bound into
+// its WHERE clause, the way SetEndpointDefaultLeaseForHuman binds ownership, so the operator routes
+// cannot reach an endpoint their caller does not own even if the route's own lookup were wrong.
+// An endpoint that is not the human's, or that is not there, is ErrNotFound; the writes answer
+// ErrConflict for one the human owns that is revoked.
+//
 // Every write notifies `endpoint_presence` with the endpoint id, so an instance holding a cached
 // copy of these columns can refresh it without polling. The notification costs latency only, never
 // work: its failure is deliberately ignored, as with the todo_ready NOTIFY.
@@ -165,6 +172,58 @@ func (s *Store) EndpointPresenceInputs(ctx context.Context, endpointIDs []string
 	return out, rows.Err()
 }
 
+// EndpointPresenceForHuman is EndpointPresence for an endpoint the human owns. The ownership
+// predicate is in the query itself: another human's endpoint and an unknown id are both ErrNotFound.
+// It reads a revoked endpoint too — its presence is history, not a live control.
+func (s *Store) EndpointPresenceForHuman(ctx context.Context, endpointID, ownerHumanID string) (EndpointPresence, error) {
+	var p EndpointPresence
+	err := scanEndpointPresence(s.pool.QueryRow(ctx,
+		`SELECT `+endpointPresenceColumns+` FROM endpoints
+		WHERE id = $1 AND agent_id IN (SELECT id FROM agents WHERE owner_human_id = $2)`, endpointID, ownerHumanID), &p)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return EndpointPresence{}, ErrNotFound
+	}
+	if err != nil {
+		return EndpointPresence{}, fmt.Errorf("store: endpoint presence for human: %w", err)
+	}
+	return p, nil
+}
+
+// presenceOwnerPredicate, appended to a presence write's WHERE clause, binds the write to the human
+// who owns the endpoint. Empty is the unscoped statement, for the agent's self verbs, which always
+// pass their own authenticated endpoint id.
+const presenceOwnerPredicate = ` AND agent_id IN (SELECT id FROM agents WHERE owner_human_id = $2)`
+
+// writePresenceForHuman runs a presence write with the owner bound into its WHERE clause. No row
+// back means "not yours, not there, or revoked": the follow-up lookup stays under the same ownership
+// predicate, so probing another human's endpoint learns nothing about it.
+func (s *Store) writePresenceForHuman(ctx context.Context, what string, endpointID, ownerHumanID, set string, args ...any) (EndpointPresence, error) {
+	args = append([]any{endpointID, ownerHumanID}, args...)
+	var p EndpointPresence
+	err := scanEndpointPresence(s.pool.QueryRow(ctx,
+		`UPDATE endpoints SET `+set+` WHERE id = $1`+presenceOwnerPredicate+
+			` AND state = 'active' RETURNING `+endpointPresenceColumns, args...), &p)
+	if err == nil {
+		s.notifyPresence(ctx, endpointID)
+		return p, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return EndpointPresence{}, fmt.Errorf("store: %s for human: %w", what, err)
+	}
+	// Nothing updated: tell "yours, but revoked" apart from "not yours or not there".
+	var state string
+	err = s.pool.QueryRow(ctx, `
+		SELECT e.state FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
+		WHERE e.id = $1 AND ag.owner_human_id = $2`, endpointID, ownerHumanID).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return EndpointPresence{}, ErrNotFound
+	}
+	if err != nil {
+		return EndpointPresence{}, fmt.Errorf("store: %s for human: %w", what, err)
+	}
+	return EndpointPresence{}, ErrConflict
+}
+
 // notifyPresence tells every instance that this endpoint's presence columns moved. Latency only.
 func (s *Store) notifyPresence(ctx context.Context, endpointID string) {
 	_, _ = s.pool.Exec(ctx, `SELECT pg_notify('`+presenceNotifyQueue+`', $1)`, endpointID)
@@ -187,11 +246,8 @@ type Override struct {
 // It does not update presence_seen: the transition is claimed by the evaluator, once across
 // instances, not by whoever happened to write (SPEC-0022 REQ "Clock-In Digest").
 func (s *Store) SetEndpointOverride(ctx context.Context, endpointID string, o Override) (EndpointPresence, error) {
-	if o.Presence != presence.In && o.Presence != presence.Out {
-		return EndpointPresence{}, ErrInvalidOverride
-	}
-	if o.By != PresenceByAgent && !isValidOverrideBy(o.By) {
-		return EndpointPresence{}, ErrInvalidOverride
+	if err := validateOverride(o); err != nil {
+		return EndpointPresence{}, err
 	}
 	var p EndpointPresence
 	err := scanEndpointPresence(s.pool.QueryRow(ctx, `
@@ -232,10 +288,8 @@ func (s *Store) ClearEndpointOverride(ctx context.Context, endpointID string) (E
 // endpoint is ErrNotFound. A shift is not scope: the endpoint's credential and scope are untouched
 // (SPEC-0022 REQ-2 "Shift Schedule").
 func (s *Store) SetEndpointShift(ctx context.Context, endpointID string, shift *string) (EndpointPresence, error) {
-	if shift != nil {
-		if _, err := presence.ParseShift(*shift); err != nil {
-			return EndpointPresence{}, fmt.Errorf("store: set endpoint shift: %w", err)
-		}
+	if err := validateShift(shift); err != nil {
+		return EndpointPresence{}, err
 	}
 	var p EndpointPresence
 	err := scanEndpointPresence(s.pool.QueryRow(ctx, `
@@ -249,6 +303,57 @@ func (s *Store) SetEndpointShift(ctx context.Context, endpointID string, shift *
 	}
 	s.notifyPresence(ctx, endpointID)
 	return p, nil
+}
+
+// SetEndpointOverrideForHuman is SetEndpointOverride for an endpoint the human owns: the operator's
+// write (SPEC-0022 REQ-7 "Operator Presence Controls"). An endpoint the human does not own, or that
+// does not exist, is ErrNotFound; one they own that is revoked is ErrConflict.
+func (s *Store) SetEndpointOverrideForHuman(ctx context.Context, endpointID, ownerHumanID string, o Override) (EndpointPresence, error) {
+	if err := validateOverride(o); err != nil {
+		return EndpointPresence{}, err
+	}
+	return s.writePresenceForHuman(ctx, "set endpoint override", endpointID, ownerHumanID,
+		`presence_override = $3, override_by = $4, override_until = $5, override_set_at = now()`,
+		o.Presence, o.By, o.Until)
+}
+
+// ClearEndpointOverrideForHuman is ClearEndpointOverride for an endpoint the human owns, whichever
+// way the override leaned — an agent's clock-out included. ErrNotFound and ErrConflict as above.
+func (s *Store) ClearEndpointOverrideForHuman(ctx context.Context, endpointID, ownerHumanID string) (EndpointPresence, error) {
+	return s.writePresenceForHuman(ctx, "clear endpoint override", endpointID, ownerHumanID,
+		`presence_override = NULL, override_by = NULL, override_until = NULL, override_set_at = NULL`)
+}
+
+// SetEndpointShiftForHuman is SetEndpointShift for an endpoint the human owns: the only way a shift
+// is set or cleared (SPEC-0022 REQ-2 "Shift Schedule"). It touches no credential and no scope.
+// ErrNotFound and ErrConflict as above.
+func (s *Store) SetEndpointShiftForHuman(ctx context.Context, endpointID, ownerHumanID string, shift *string) (EndpointPresence, error) {
+	if err := validateShift(shift); err != nil {
+		return EndpointPresence{}, err
+	}
+	return s.writePresenceForHuman(ctx, "set endpoint shift", endpointID, ownerHumanID, `shift = $3`, shift)
+}
+
+// validateOverride and validateShift are the refusals both the unscoped and the owner-scoped write
+// share, so neither path can store what the other refuses.
+func validateOverride(o Override) error {
+	if o.Presence != presence.In && o.Presence != presence.Out {
+		return ErrInvalidOverride
+	}
+	if o.By != PresenceByAgent && !isValidOverrideBy(o.By) {
+		return ErrInvalidOverride
+	}
+	return nil
+}
+
+func validateShift(shift *string) error {
+	if shift == nil {
+		return nil
+	}
+	if _, err := presence.ParseShift(*shift); err != nil {
+		return fmt.Errorf("store: set endpoint shift: %w", err)
+	}
+	return nil
 }
 
 // isValidOverrideBy reports whether by is an operator origin with a human id after the prefix.
