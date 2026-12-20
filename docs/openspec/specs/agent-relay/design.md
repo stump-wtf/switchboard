@@ -234,14 +234,13 @@ columns loses only relay state.
 - Should a relay for a peer that advertises `capabilities.streaming` prefer `message/stream` once
   SSE-in-worker proves viable? Deferred until push-callback-only is measured against long-running
   turns.
-- **Resolved — backlog relay shape at clock-in:** one relay per waiting todo, not one covering
-  relay (`internal/relay/backlog.go`, PR #671). Each re-fired todo takes the single-relay path as
-  if it had just become ready — full payload, its own stable message id, its own callback — because
-  a peer must be able to work what it is sent (ADR-0060: the work rides in the message), and a list
-  of identifiers is not work. One pass re-fires at most the 50 oldest; the rest stay `pending` and
-  claimable by pull. SPEC-0024's per-todo choice with receiver-side debounce is what made a burst
-  of separate relays affordable here.
-
+- Backlog relay shape at clock-in: one relay covering N todos, or N relays? SPEC-0024 chose per-todo
+  notifications with receiver-side debounce for hooks; relay v1 follows suit unless the delivery
+  counters show a burst problem. **Decided with REQ-6 (#651):** the clock-in re-fire is per-todo — one full relay per
+  push-eligible pending todo, oldest first, at most 50 per claimed transition, each with its
+  payload and its own callback (`internal/relay/backlog.go`). A single covering message naming
+  only identifiers was tried and withdrawn: a pure A2A peer cannot work a todo from its id, and
+  the relay-held claim blocks `claim_next`.
 - Whether the callback route should accept frames for *multiple* relays of the same todo (requeue
   produces a new token per attempt) in one POST, or one frame set per token. v1: one token per relay
   attempt; revisit if peers batch.

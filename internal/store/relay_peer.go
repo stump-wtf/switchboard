@@ -7,16 +7,19 @@ package store
 // make between a todo's commit and its relay. It is deliberately NOT owner-scoped: the caller is
 // the relay trigger, a system path with no human to scope to, exactly like the sweeps.
 //
-// Governing: ADR-0060, SPEC-0040 REQ-1 "Trigger and Sender Gate"; SPEC-0039 REQ "Peer Is an
-// Endpoint".
+// Governing: ADR-0060, SPEC-0040 REQ-1 "Trigger and Sender Gate", REQ-6 "Presence"; SPEC-0039
+// REQ "Peer Is an Endpoint".
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/stump-wtf/switchboard/internal/presence"
 )
 
 // RelayPeer is what the relay needs about a peer endpoint at fire time: the backing agent (the
@@ -28,6 +31,12 @@ type RelayPeer struct {
 	URL string
 	// DefaultLeaseTTLSeconds is the endpoint's default lease, nil when it has none.
 	DefaultLeaseTTLSeconds *int
+	// IgnorePresence is the endpoint's relay opt-out (SPEC-0040 REQ-6, endpoints.ignore_presence):
+	// when set, the relay fires under REQ-1 alone whatever the effective presence.
+	IgnorePresence bool
+	// Presence is the endpoint's stored presence row, for the relay's hold (SPEC-0040 REQ-6): a
+	// peer that is effectively `out` is not relayed to until it is back.
+	Presence EndpointPresence
 }
 
 // RelayPeer resolves the peer behind endpointID: a live endpoint whose transport marker is `a2a`
@@ -45,14 +54,17 @@ func (s *Store) RelayPeer(ctx context.Context, endpointID string) (RelayPeer, er
 	}
 	var p RelayPeer
 	err := s.pool.QueryRow(ctx, `
-		SELECT ag.id::text, COALESCE(ag.runtime_meta->'a2a'->'card'->>'url', ''), e.default_lease_ttl_seconds
+		SELECT ag.id::text, COALESCE(ag.runtime_meta->'a2a'->'card'->>'url', ''), e.default_lease_ttl_seconds,
+			e.ignore_presence, `+endpointPresenceColumns+`
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
 		WHERE e.id = $1 AND e.transport = $2 AND e.state = 'active'
 			AND (e.expires_at IS NULL OR e.expires_at > now())
 			AND NOT EXISTS (SELECT 1 FROM a2a_peer_relay_health h
 				WHERE h.endpoint_id = e.id AND h.disabled_reason IS NOT NULL)`,
 		endpointID, TransportA2A,
-	).Scan(&p.AgentID, &p.URL, &p.DefaultLeaseTTLSeconds)
+	).Scan(&p.AgentID, &p.URL, &p.DefaultLeaseTTLSeconds, &p.IgnorePresence, &p.Presence.Shift,
+		&p.Presence.Override, &p.Presence.OverrideUntil, &p.Presence.OverrideSetAt, &p.Presence.OverrideBy,
+		&p.Presence.Seen, &p.Presence.ChangedAt, &p.Presence.ChangedBy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RelayPeer{}, ErrNotFound
 	}
@@ -64,6 +76,22 @@ func (s *Store) RelayPeer(ctx context.Context, endpointID string) (RelayPeer, er
 		return RelayPeer{}, ErrNotFound
 	}
 	return p, nil
+}
+
+// Held reports whether the relay is held for this peer at now (SPEC-0040 REQ-6): its effective
+// presence is `out` and its owner has not opted out. A peer that ignores presence is never held.
+// The answer is computed from the stored row at the instant asked, the same way the doorbell's
+// cache and the transition evaluator compute theirs (presence.Effective); a shift that no longer
+// parses is an error, and its caller holds the relay rather than guess the endpoint in.
+func (p RelayPeer) Held(now time.Time) (bool, error) {
+	if p.IgnorePresence {
+		return false, nil
+	}
+	in, err := p.Presence.Inputs()
+	if err != nil {
+		return false, fmt.Errorf("store: relay peer presence: %w", err)
+	}
+	return !presence.IsIn(in, now), nil
 }
 
 // RelayPeerAuth opens the peer's auth descriptor for the relay's outbound call: the plaintext

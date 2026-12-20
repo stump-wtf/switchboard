@@ -15,6 +15,22 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **The agent relay holds a clocked-out peer's todos and re-fires them at clock-in.** A relay no
+  longer fires for an `a2a` peer endpoint whose effective presence is `out`: the todos stay
+  `pending` and unclaimed. When the endpoint comes back `in`, the instance that claims the
+  transition — the same conditional `presence_seen` update that decides the clock-in digest, so it
+  happens once across instances and restarts — relays each waiting push-eligible todo exactly as
+  if it had just become ready: one `message/send` per todo, oldest first, with its full payload, its
+  own stable message id and its own callback. At most the 50 oldest todos are re-fired for one
+  transition; the rest stay `pending` and claimable by pull until the endpoint's next clock-in
+  transition, or until a regular relay path reaches them (a lease-expiry or retry re-queue). An
+  endpoint whose owner sets `ignore_presence` (a new `endpoints` column, default `false`, writable
+  through the store for the owning human; no verb or route exposes it yet) is relayed to regardless
+  of presence and is never re-fired. A claimant that dies between the claim and the re-fire loses
+  that pass; its todos remain claimable by pull
+  ([SPEC-0040](docs/openspec/specs/agent-relay/spec.md) REQ "Presence",
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md)).
+
 - **Every presence change leaves one audit line, and a cleared one names who cleared it.** Each
   change of an endpoint's effective presence — by the agent's verbs, by an operator, or by a shift
   boundary or an override ending — records who made it and when on the endpoint row, and the
@@ -24,7 +40,8 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   nothing on the row says who cleared it; the write's notification now names its writer, so the
   agent's `clock_in` and the operator's clear are attributed to them. During a mixed-version
   rollout an instance on an older build ignores that notification's writer and its 30-second
-  check records the change as `default`. Every digest outcome is one line naming its endpoint and
+  check records the change as `default`. A clock-out that reaches its own end is likewise
+  recorded against the agent or operator who set it, where it used to read `shift` or `default`. Every digest outcome is one line naming its endpoint and
   reason. A guard test fails if any presence log line carries any part of an endpoint's credential
   ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Presence Error Handling and
   Audit"). With it: an operator's guide to presence — shifts, clocking an agent in or out, what

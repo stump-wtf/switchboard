@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/stump-wtf/switchboard/internal/presence"
+	"github.com/stump-wtf/switchboard/internal/relay"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
 
@@ -42,6 +43,15 @@ type presenceEvaluator struct {
 
 func newPresenceEvaluator(st presence.TransitionStore, log *slog.Logger, onIn func(presence.Transition)) *presenceEvaluator {
 	return &presenceEvaluator{store: st, log: log, onIn: onIn, rushing: map[string]bool{}}
+}
+
+// setOnIn replaces what a claimed return is handed to, under the evaluator's mutex so a change
+// never races an announce in flight. The server sets it once at wiring; a test that starts its
+// process before it has the relay to hand it uses it after.
+func (e *presenceEvaluator) setOnIn(onIn func(presence.Transition)) {
+	e.mu.Lock()
+	e.onIn = onIn
+	e.mu.Unlock()
 }
 
 // sweep is one periodic pass: every candidate endpoint, once.
@@ -96,8 +106,13 @@ func (e *presenceEvaluator) announce(claimed []presence.Transition) {
 	for _, t := range claimed {
 		e.log.Info("endpoint presence changed", "slug", t.Slug, "endpoint_id", t.EndpointID,
 			"from", t.From, "to", t.To, "source", t.ChangedBy, "until", untilString(t.Until), "reason", t.Reason)
-		if t.To == presence.In && e.onIn != nil {
-			e.onIn(t)
+		if t.To == presence.In {
+			e.mu.Lock()
+			onIn := e.onIn
+			e.mu.Unlock()
+			if onIn != nil {
+				onIn(t)
+			}
 		}
 	}
 }
@@ -113,6 +128,26 @@ func untilString(u *time.Time) string {
 
 // presenceEvaluateTimeout bounds one evaluation, including the digest the claimant sends.
 const presenceEvaluateTimeout = 30 * time.Second
+
+// onReturn is the evaluator's onIn: for a return THIS instance claimed, this instance's clock-in
+// digest, and the agent relay's re-fire of the peer endpoint's held todos (SPEC-0040 REQ-6, one
+// relay per todo). The digest's and the re-fire's are both decided by this same claim, so neither
+// can happen twice for one transition. The digest runs inline, as before; the re-fire lists its
+// todos off the evaluator's goroutine under its own bound, so a slow store never holds the next
+// evaluation of any endpoint. A nil relay (nothing can be relayed on this deployment) re-fires
+// nothing, exactly as it sends no single relay.
+func onReturn(ctx context.Context, mcph presenceHandler, rt *relay.Trigger) func(presence.Transition) {
+	return func(t presence.Transition) {
+		mcph.DeliverDigest(t)
+		if rt != nil { // a typed nil: nothing can be relayed on this deployment
+			bctx, cancel := context.WithTimeout(ctx, presenceEvaluateTimeout)
+			go func() {
+				defer cancel()
+				rt.RelayBacklog(bctx, t)
+			}()
+		}
+	}
+}
 
 // runPresenceEvaluator is the periodic loop: one pass per interval until ctx ends.
 // Governing: SPEC-0022 REQ "Clock-In Digest" (a periodic evaluation at least every 30 seconds).
