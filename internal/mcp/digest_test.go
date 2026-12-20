@@ -40,6 +40,12 @@ type digestFakeStore struct {
 	reconnectN  int // reads of the reconnect summary
 	surfacedErr error
 
+	// reconnectStarted/reconnectGate hold the next reconnect backlog read in flight
+	// (blockReconnectRead): the read closes reconnectStarted and waits for reconnectGate, without
+	// holding f.mu so the test can still set a backlog. Test-only barrier, no wall-clock wait.
+	reconnectStarted chan struct{}
+	reconnectGate    chan struct{}
+
 	// clock is the fake's database clock, which the real mark stamps with (store.MarkDigestRung).
 	// A harness on an injected time sets it, so `surfaced` reads on the same clock as the window.
 	clock func() time.Time
@@ -49,8 +55,18 @@ type digestFakeStore struct {
 // the window's start. Never surfaced always counts.
 func (f *digestFakeStore) PendingReconnectTodosSummary(_ context.Context, endpointID string, since time.Time) ([]store.DigestTodo, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.reconnectN++
+	started, gate := f.reconnectStarted, f.reconnectGate
+	f.reconnectStarted = nil
+	f.mu.Unlock()
+	if started != nil {
+		close(started)
+	}
+	if gate != nil {
+		<-gate
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.surfacedErr != nil {
 		return nil, f.surfacedErr
 	}
@@ -68,6 +84,19 @@ func (f *digestFakeStore) reconnectReads() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.reconnectN
+}
+
+// blockReconnectRead holds the next reconnect backlog read in flight: it closes the returned
+// started channel on entry and blocks until release is called. Test-only barrier.
+func (f *digestFakeStore) blockReconnectRead() (started <-chan struct{}, release func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	start := make(chan struct{})
+	gate := make(chan struct{})
+	f.reconnectStarted = start
+	f.reconnectGate = gate
+	var once sync.Once
+	return start, func() { once.Do(func() { close(gate) }) }
 }
 
 func newDigestFakeStore() *digestFakeStore {
@@ -137,13 +166,68 @@ func aReturn(endpointID string, reason string, at time.Time) presence.Transition
 
 func newDigestServer(t *testing.T, f *digestFakeStore, token string) (*Handler, <-chan notification) {
 	t.Helper()
-	h := New(f, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return newDigestServerWithLog(t, f, token, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// newDigestServerWithLog is newDigestServer with the handler's log captured. It returns only
+// after the stream-open hook (the reconnect digest and catch-up ring) has finished, waiting on
+// the hook's signal rather than a fixed delay, so a test's backlog set after it returns is never
+// read by the reconnect digest (#677).
+func newDigestServerWithLog(t *testing.T, f *digestFakeStore, token string, log *slog.Logger) (*Handler, <-chan notification) {
+	t.Helper()
+	h := New(f, log)
 	t.Cleanup(h.Close)
+	opened := make(chan struct{})
+	var once sync.Once
+	h.mu.Lock()
+	h.streamOpenHook = func(*mcpSession) { once.Do(func() { close(opened) }) }
+	h.mu.Unlock()
 	ts := newServerFor(t, h)
 	sess := rawInitialize(t, ts.URL+"/mcp/agent-a-11111111", token)
 	events, _ := sess.openStream()
 	waitForStream(t, h, sess.id)
+	select {
+	case <-opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream-open hook (reconnect digest) never finished")
+	}
 	return h, events
+}
+
+// TestDigestFixtureWaitsForTheStreamOpenHook is the regression check for #677: newDigestServer
+// must not return while the stream-open work (the reconnect digest) is still in flight, or a
+// test's backlog set after it returns races the reconnect digest's read. Holding the reconnect
+// read on a gate proves the fixture waits without a wall-clock sleep.
+func TestDigestFixtureWaitsForTheStreamOpenHook(t *testing.T) {
+	f := newDigestFakeStore()
+	token := vend(t, f.fakeStore, "agent-a-11111111", []string{"reviews"}, []string{"list_todos"})
+	started, release := f.blockReconnectRead()
+
+	done := make(chan struct{})
+	var events <-chan notification
+	go func() {
+		defer close(done)
+		_, events = newDigestServer(t, f, token)
+	}()
+
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("newDigestServer returned before the reconnect digest read the backlog")
+	}
+	// The reconnect digest is in flight: the fixture must still be waiting for it.
+	select {
+	case <-done:
+		t.Fatal("newDigestServer returned before the stream-open hook finished")
+	default:
+	}
+	f.setBacklog(harnessEndpointID, backlog(2, time.Now())...)
+	release()
+	<-done
+	if f.markCount() != 1 {
+		t.Fatalf("the reconnect digest marked %d time(s), want 1", f.markCount())
+	}
+	digestMeta(t, expectDigest(t, events, "the reconnect digest"), presence.ReasonReconnect, "2")
 }
 
 // newServerFor mounts a Handler built by the test.
@@ -440,12 +524,7 @@ func TestClockInDigestStoreFailures(t *testing.T) {
 	var buf syncBuffer
 	f := newDigestFakeStore()
 	token := vend(t, f.fakeStore, "agent-a-11111111", []string{"reviews"}, []string{"list_todos"})
-	h := New(f, slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(h.Close)
-	ts := newServerFor(t, h)
-	sess := rawInitialize(t, ts.URL+"/mcp/agent-a-11111111", token)
-	events, _ := sess.openStream()
-	waitForStream(t, h, sess.id)
+	h, events := newDigestServerWithLog(t, f, token, slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	f.setBacklog(harnessEndpointID, backlog(2, time.Now())...)
 
 	f.summaryErr = context.DeadlineExceeded

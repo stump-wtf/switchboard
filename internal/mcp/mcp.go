@@ -285,6 +285,12 @@ type Handler struct {
 	sessions map[string]*mcpSession
 	closed   bool
 
+	// streamOpenHook, when set, runs after a freshly opened stream's onStreamOpen work (the
+	// reconnect digest and catch-up ring) has finished, with that session. It is a test seam: the
+	// digest tests wait on it so a test's backlog is set only after the reconnect digest has run
+	// (#677). Nil outside tests, and guarded by mu.
+	streamOpenHook func(*mcpSession)
+
 	// doorbellRR is the per-endpoint round-robin cursor for unicast doorbell delivery, guarded by
 	// mu alongside sessions. Keyed by endpoint id; entries are dropped when an endpoint's last
 	// session goes away, so the map tracks live endpoints rather than growing forever.
