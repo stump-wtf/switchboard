@@ -87,6 +87,20 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   Another human's endpoint answers `404`, the same as one that does not exist, on the read and on
   every write; a revoked endpoint answers `409`.
 
+- **The Endpoints card shows presence, with clock in/out and a shift editor.** Each active endpoint
+  card states whether the agent is on shift or off shift as text, what decided it (a shift, you, or
+  the agent's own clock-out), and when it next changes — so a planned night off no longer reads as a
+  fault ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),
+  [SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ-7). The card carries plain forms to
+  clock the endpoint in or out, to clear whichever override is set, and to set or clear its shift;
+  each works without JavaScript and from the keyboard. A refused shift is shown on the card with the
+  reason and the expression that was typed, and the help says to write `TZ=` because a shift with no
+  zone prefix is read in UTC. While an endpoint is off shift the card says how many todos are held,
+  as a count per queue and never a title, until the agent is back. Another human's endpoint answers
+  `404` on every form and a revoked one `409`. A session that opens its stream on an endpoint that is
+  off shift is no longer rung for the backlog on attach, so its ring budget stays whole and it is not
+  reported as a consumer that cannot hear.
+
 - **Agent relays keep score of a peer: relay health and auto-disable.** Every finished relay is
   now recorded against the peer it was sent to — when the last one finished, the status it last
   answered or the classified reason it failed (`timeout`, `tls`, `rejected_ssrf`, `network`, a

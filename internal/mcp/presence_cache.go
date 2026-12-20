@@ -140,6 +140,14 @@ func (h *Handler) heldLocked(endpointID string, now time.Time) bool {
 	return ok && !presence.IsIn(in, now)
 }
 
+// heldEndpoint is heldLocked for a caller that does not hold h.mu: is this endpoint's doorbell
+// held right now?
+func (h *Handler) heldEndpoint(endpointID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.heldLocked(endpointID, time.Now())
+}
+
 // Receivers lists the endpoints that can take a ring from this instance RIGHT NOW: at least one
 // session attached here, and effectively in. The heartbeat sweep asks for it and charges only rows
 // on one of them (store.RingUnclaimed).

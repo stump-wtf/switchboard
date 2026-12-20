@@ -2452,6 +2452,58 @@ pre code {
   margin: 0;
 }
 
+/* The card's presence section (SPEC-0022 REQ-7): the state chip reuses the status vocabulary —
+   in reads like done, out like off-hours — but the state is the chip's TEXT ("off shift"), never
+   its colour alone. The clock buttons sit on one row; the shift editor shares the lease form's
+   layout: label, input and save on one line, help and any refusal below. */
+.sb-status--presence-in {
+  color: var(--sb-status-done);
+  background: var(--sb-status-done-bg);
+}
+.sb-status--presence-in .sb-status__dot {
+  background: var(--sb-trust-signed-dot);
+}
+.sb-status--presence-out {
+  color: var(--sb-status-claimed);
+  background: var(--sb-status-claimed-bg);
+}
+.sb-status--presence-out .sb-status__dot {
+  background: var(--sb-trust-token-dot);
+}
+.sb-epcard__presence {
+  border-top: 1px solid var(--sb-divider);
+  padding-top: 8px;
+}
+.sb-epcard__held {
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+.sb-epcard__presence-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+.sb-epcard__presform {
+  margin: 0;
+}
+.sb-epcard__shift {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0;
+}
+.sb-epcard__shift .sb-epcard__shift-input {
+  flex: 1 1 16em;
+  min-width: 0;
+}
+.sb-epcard__shift .sb-help,
+.sb-epcard__shift .sb-callout {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 /* Scope chips: queues (brass) and verbs (green), plus a toggle variant for the vend form. */
 .sb-chip {
   display: inline-flex;
