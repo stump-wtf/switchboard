@@ -150,7 +150,10 @@ func mustSweeps(st *runnerStore) int {
 	return sweeps
 }
 
-// A bare endpoint id is a presence write: the cached inputs are refreshed and that endpoint is
+// A presence write — the bare endpoint id, or "<id>|write|<actor>" naming who wrote — refreshes
+// the cached inputs and evaluates that endpoint at once; with an actor, the claim is recorded
+// against them, because a cleared override leaves the default deciding and would otherwise name
+// nobody. A bare endpoint id is a presence write: the cached inputs are refreshed and that endpoint is
 // evaluated at once. A claimed transition's broadcast refreshes too and, for a return, delivers
 // this instance's digest without an evaluation of its own; a departure is a refresh only. A
 // payload this version did not write drives nothing at all.
@@ -165,6 +168,8 @@ func TestOnPresenceNotificationRoutesEachPayload(t *testing.T) {
 		refresh  bool                 // a payload this version wrote refreshes the cached inputs
 	}{
 		{"a presence write", "ep-1", true, nil, true},
+		{"a presence write naming its writer", store.PresenceWritePayload("ep-1", "agent"), true, nil, true},
+		{"a write with no writer", "ep-1|write|", false, nil, false},
 		{"a claimed return", store.PresenceTransitionPayload(aReturn), false, &aReturn, true},
 		{"a claimed departure", store.PresenceTransitionPayload(aDeparture), false, nil, true},
 		{"a malformed transition", "ep-1|sideways|2026-01-06T09:00:00Z|", false, nil, false},

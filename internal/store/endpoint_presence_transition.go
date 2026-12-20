@@ -42,6 +42,23 @@ func PresenceTransitionPayload(t presence.Transition) string {
 		t.ChangedAt.UTC().Format(time.RFC3339Nano) + presenceTransitionSep + t.Reason
 }
 
+// PresenceWritePayload builds a presence WRITE's notification: "<endpoint_id>|write|<actor>",
+// naming who wrote, so the evaluation it triggers can record a cleared override against them.
+// Only a three-part payload is a write's; a transition's has four.
+func PresenceWritePayload(endpointID, actor string) string {
+	return endpointID + presenceTransitionSep + "write" + presenceTransitionSep + actor
+}
+
+// PresenceWriteActor reads a write's payload: the endpoint and who wrote. ok is false for any
+// other payload — the bare endpoint id an older instance sends, or a transition's.
+func PresenceWriteActor(payload string) (endpointID, actor string, ok bool) {
+	parts := strings.Split(payload, presenceTransitionSep)
+	if len(parts) != 3 || parts[0] == "" || parts[1] != "write" || parts[2] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[2], true
+}
+
 // ParsePresenceTransitionPayload reads a payload on endpoint_presence. A bare endpoint id is a
 // presence write: it names the endpoint and no transition. A transition payload names both.
 func ParsePresenceTransitionPayload(payload string) (endpointID string, transition *presence.Transition, ok bool) {

@@ -97,6 +97,41 @@ func TestEvaluateClaimsOnlyWhatChanged(t *testing.T) {
 	}
 }
 
+// A cleared override leaves the shift or the default deciding, and nothing on the row says who
+// cleared it. The write's actor, handed to EvaluateBy, is then who the transition is recorded
+// against — never "default" when a writer is known. A live override still names its own origin,
+// whatever the actor.
+//
+// Governing: SPEC-0022 REQ "Presence Error Handling and Audit" (issue #470).
+func TestEvaluateByAttributesAClearedOverrideToWhoClearedIt(t *testing.T) {
+	cleared := Candidate{ID: "ep", Slug: "ep", Seen: Out} // nothing stored decides: in by default
+	for _, c := range []struct {
+		actor string
+		want  string
+	}{
+		{"", SourceDefault},            // the periodic evaluator: nobody in particular
+		{"agent", "agent"},             // the agent's clock_in cleared its own clock-out
+		{"operator:h1", "operator:h1"}, // its human cleared it
+	} {
+		f := &transitionFake{candidates: map[string]Candidate{"ep": cleared}}
+		got, err := EvaluateEndpointBy(context.Background(), f, tuesdayNine, "ep", c.actor)
+		if err != nil || len(got) != 1 || got[0].ChangedBy != c.want {
+			t.Fatalf("actor %q: claimed %+v (%v), want the return recorded against %q", c.actor, got, err, c.want)
+		}
+		if got[0].Until != nil || got[0].From != Out || got[0].To != In {
+			t.Fatalf("actor %q: the transition itself changed: %+v", c.actor, got[0])
+		}
+	}
+	// An operator's live override decides: it is attributed to the operator who SET it, not to
+	// whoever's write triggered the evaluation.
+	with := Inputs{Override: In, OverrideBy: "operator:h2", OverrideSetAt: tuesdayNine.Add(-time.Hour)}
+	f := &transitionFake{candidates: map[string]Candidate{"ep": {ID: "ep", Slug: "ep", Seen: Out, Inputs: with}}}
+	got, err := EvaluateEndpointBy(context.Background(), f, tuesdayNine, "ep", "agent")
+	if err != nil || len(got) != 1 || got[0].ChangedBy != "operator:h2" {
+		t.Fatalf("a live override: claimed %+v (%v), want it recorded against operator:h2", got, err)
+	}
+}
+
 // An instance that loses the claim acts on nothing: the row already says what it would have
 // written (another instance got there first, or this one did before a restart), and the loser's
 // result is empty rather than a transition it may broadcast or deliver.

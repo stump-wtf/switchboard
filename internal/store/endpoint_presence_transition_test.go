@@ -64,6 +64,24 @@ func restartedStore(t *testing.T) *Store {
 }
 
 // dbNow is the database's own clock, which MarkDigestRung stamps with.
+// A presence write's payload names its writer, and nothing else parses as one: the bare id an
+// older instance sends, and a transition's four parts, are not writes with an actor.
+func TestPresenceWritePayloadNamesItsWriter(t *testing.T) {
+	p := PresenceWritePayload("ep-1", "operator:human-1")
+	if id, actor, ok := PresenceWriteActor(p); !ok || id != "ep-1" || actor != "operator:human-1" {
+		t.Fatalf("write payload %q read back as %q / %q (%v)", p, id, actor, ok)
+	}
+	for _, notAWrite := range []string{"ep-1", "", "ep-1|write|", "ep-1|wrote|agent", "|write|agent",
+		PresenceTransitionPayload(presence.Transition{EndpointID: "ep-1", To: presence.In, ChangedAt: tuesday, Reason: presence.ReasonClockIn})} {
+		if _, _, ok := PresenceWriteActor(notAWrite); ok {
+			t.Fatalf("%q read as a write with an actor", notAWrite)
+		}
+	}
+	if _, tr, ok := ParsePresenceTransitionPayload(p); ok || tr != nil {
+		t.Fatal("a write's payload parsed as a transition")
+	}
+}
+
 func dbNow(t *testing.T, s *Store, ctx context.Context) time.Time {
 	t.Helper()
 	var now time.Time

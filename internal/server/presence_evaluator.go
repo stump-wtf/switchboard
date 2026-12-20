@@ -57,6 +57,12 @@ func (e *presenceEvaluator) sweep(ctx context.Context) {
 // evaluateOne is the immediate evaluation after a presence write named endpointID. It never
 // queues behind another evaluation of the same endpoint and never blocks the listener.
 func (e *presenceEvaluator) evaluateOne(endpointID string) {
+	e.evaluateOneBy(endpointID, "")
+}
+
+// evaluateOneBy is evaluateOne for a write whose notification named its actor, so the transition
+// is recorded against them when the write cleared an override or a shift.
+func (e *presenceEvaluator) evaluateOneBy(endpointID, actor string) {
 	e.mu.Lock()
 	if e.rushing[endpointID] {
 		e.mu.Unlock()
@@ -72,7 +78,7 @@ func (e *presenceEvaluator) evaluateOne(endpointID string) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), presenceEvaluateTimeout)
 		defer cancel()
-		claimed, err := presence.EvaluateEndpoint(ctx, e.store, time.Now(), endpointID)
+		claimed, err := presence.EvaluateEndpointBy(ctx, e.store, time.Now(), endpointID, actor)
 		if err != nil {
 			e.log.Warn("presence evaluator", "endpoint_id", endpointID, "err", err)
 			return
@@ -81,15 +87,28 @@ func (e *presenceEvaluator) evaluateOne(endpointID string) {
 	}()
 }
 
-// announce logs each transition this instance claimed and hands a return to the digest.
+// announce logs each transition this instance claimed and hands a return to the digest. The line
+// is the presence audit trail (SPEC-0022 REQ "Presence Error Handling and Audit"): the endpoint,
+// the old and new EFFECTIVE presence (not the override columns), who or what changed it, when
+// that answer next changes, and — for a return — the digest reason. Exactly one instance writes it
+// for a change, the claimant, and nothing in it carries a credential.
 func (e *presenceEvaluator) announce(claimed []presence.Transition) {
 	for _, t := range claimed {
 		e.log.Info("endpoint presence changed", "slug", t.Slug, "endpoint_id", t.EndpointID,
-			"from", t.From, "to", t.To, "source", t.ChangedBy, "reason", t.Reason)
+			"from", t.From, "to", t.To, "source", t.ChangedBy, "until", untilString(t.Until), "reason", t.Reason)
 		if t.To == presence.In && e.onIn != nil {
 			e.onIn(t)
 		}
 	}
+}
+
+// untilString renders a transition's `until` for the log: RFC 3339 in UTC, or "never" when
+// nothing stored ends the answer.
+func untilString(u *time.Time) string {
+	if u == nil {
+		return "never"
+	}
+	return u.UTC().Format(time.RFC3339)
 }
 
 // presenceEvaluateTimeout bounds one evaluation, including the digest the claimant sends.
@@ -115,7 +134,8 @@ func runPresenceEvaluator(ctx context.Context, e *presenceEvaluator, interval ti
 
 // onPresenceNotification is what an instance does with one payload on endpoint_presence.
 //
-// A bare endpoint id is a presence write, on this or any instance: refresh the cached inputs
+// A presence write, on this or any instance, is "<id>|write|<actor>" or — a write with no writer
+// to name, or one from an instance on an older build — the bare endpoint id. It refreshes the inputs
 // (the doorbell hold, SPEC-0022 REQ-5), then evaluate that endpoint now.
 //
 // "<id>|<to>|<changed_at>|<reason>" (store.PresenceTransitionPayload) is a claimed
@@ -123,6 +143,12 @@ func runPresenceEvaluator(ctx context.Context, e *presenceEvaluator, interval ti
 // instance's digest for it. The claimant hears its own broadcast too, after delivering on
 // claiming; the handler keeps that to one digest.
 func onPresenceNotification(ctx context.Context, payload string, mcph presenceHandler, e *presenceEvaluator) {
+	if id, actor, ok := store.PresenceWriteActor(payload); ok {
+		// A write whose payload names its writer: a cleared override is attributed to them.
+		mcph.RefreshPresence(ctx, id)
+		e.evaluateOneBy(id, actor)
+		return
+	}
 	endpointID, transition, ok := store.ParsePresenceTransitionPayload(payload)
 	if !ok {
 		return // not a payload this version wrote: nothing to act on

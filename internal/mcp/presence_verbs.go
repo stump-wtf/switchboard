@@ -57,7 +57,8 @@ const (
 type presenceStore interface {
 	EndpointPresence(ctx context.Context, endpointID string) (store.EndpointPresence, error)
 	SetEndpointOverride(ctx context.Context, endpointID string, o store.Override) (store.EndpointPresence, error)
-	ClearEndpointOverride(ctx context.Context, endpointID string) (store.EndpointPresence, error)
+	// ClearEndpointOverride takes who cleared it, so the transition is recorded against them.
+	ClearEndpointOverride(ctx context.Context, endpointID string, by ...string) (store.EndpointPresence, error)
 }
 
 // pendingCounter counts the caller's push-eligible pending todos (store.CountPendingDoorbellTodos).
@@ -280,7 +281,7 @@ func (h *Handler) clockIn(ctx context.Context, ps presenceStore, endpointID stri
 		if row.Override == "" {
 			return row, nil
 		}
-		return ps.ClearEndpointOverride(ctx, endpointID)
+		return ps.ClearEndpointOverride(ctx, endpointID, store.PresenceByAgent) // attributed to the agent
 	}
 	// Already in by the agent's own clock-in: a repeat changes nothing further (REQ "Presence
 	// Verbs": the verbs are idempotent), so it neither extends nor shortens the running one.

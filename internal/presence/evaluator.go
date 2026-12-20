@@ -52,10 +52,16 @@ type Transition struct {
 	From string
 	// To is the effective presence after it ("in"/"out").
 	To string
-	// ChangedBy is who made the change: "agent", "operator:<human_id>", "shift" or "default".
+	// ChangedBy is who made the change: "agent", "operator:<human_id>" or "shift". It is "default"
+	// only when nothing stored decides and no writer was named to the evaluation — a cleared
+	// override found by the periodic sweep (EvaluateBy).
 	ChangedBy string
 	// Reason is the digest's reason for a return (see Reason), and "" for a departure.
 	Reason string
+	// Until is when the new effective presence next changes on its own — an override's end or the
+	// next shift boundary — or nil when nothing stored ends it. For the audit log (SPEC-0022 REQ
+	// "Presence Error Handling and Audit").
+	Until *time.Time
 	// ChangedAt is the database clock's instant of the claim. With EndpointID it identifies the
 	// transition, so an instance can tell one endpoint's next return from its last.
 	ChangedAt time.Time
@@ -81,14 +87,27 @@ type TransitionStore interface {
 // An in-to-out change is claimed exactly like a return, so the endpoint's next return is a
 // transition again; only a return carries a digest, which is the caller's decision to make.
 func Evaluate(ctx context.Context, st TransitionStore, now time.Time, candidates []Candidate) ([]Transition, error) {
+	return EvaluateBy(ctx, st, now, candidates, "")
+}
+
+// EvaluateBy is Evaluate right after a presence write made by actor (`agent` or
+// `operator:<human_id>`; empty for nobody in particular). The actor matters for one case: a
+// CLEARED override leaves the shift or the default deciding, and nothing on the row says who
+// cleared it. The transition is then recorded against the actor instead of "default" (SPEC-0022
+// REQ "Presence Error Handling and Audit"). When a shift or a live override decides, its own
+// origin is the attribution and the actor is not used.
+func EvaluateBy(ctx context.Context, st TransitionStore, now time.Time, candidates []Candidate, actor string) ([]Transition, error) {
 	var claimed []Transition
 	for _, c := range candidates {
-		to, source, _ := Effective(c.Inputs, now)
+		to, source, until := Effective(c.Inputs, now)
 		if to == c.Seen {
 			continue
 		}
 		by := ChangedBy(c.Inputs, source)
-		t := Transition{EndpointID: c.ID, Slug: c.Slug, From: c.Seen, To: to, ChangedBy: by}
+		if by == SourceDefault && actor != "" {
+			by = actor
+		}
+		t := Transition{EndpointID: c.ID, Slug: c.Slug, From: c.Seen, To: to, ChangedBy: by, Until: until}
 		t.Reason = Reason(t, c, now)
 		claimedT, ok, err := st.ClaimPresenceTransition(ctx, c.ID, to, by, t.Reason)
 		if err != nil {
@@ -115,11 +134,16 @@ func EvaluateAll(ctx context.Context, st TransitionStore, now time.Time) ([]Tran
 
 // EvaluateEndpoint is Evaluate over one endpoint, right after a presence write named it.
 func EvaluateEndpoint(ctx context.Context, st TransitionStore, now time.Time, endpointID string) ([]Transition, error) {
+	return EvaluateEndpointBy(ctx, st, now, endpointID, "")
+}
+
+// EvaluateEndpointBy is EvaluateEndpoint for a write made by actor (see EvaluateBy).
+func EvaluateEndpointBy(ctx context.Context, st TransitionStore, now time.Time, endpointID, actor string) ([]Transition, error) {
 	c, err := st.PresenceCandidate(ctx, endpointID)
 	if err != nil {
 		return nil, err
 	}
-	return Evaluate(ctx, st, now, []Candidate{c})
+	return EvaluateBy(ctx, st, now, []Candidate{c}, actor)
 }
 
 // ChangedBy is who a transition is recorded against (SPEC-0022 REQ "Presence Error Handling and

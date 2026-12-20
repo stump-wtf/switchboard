@@ -204,7 +204,10 @@ func (s *Store) writePresenceForHuman(ctx context.Context, what string, endpoint
 		`UPDATE endpoints SET `+set+` WHERE id = $1`+presenceOwnerPredicate+
 			` AND state = 'active' RETURNING `+endpointPresenceColumns, args...), &p)
 	if err == nil {
-		s.notifyPresence(ctx, endpointID)
+		// The writer rides the notification (PresenceWritePayload), so the evaluation it triggers
+		// records WHO cleared an override or a shift: a clear leaves the default deciding, and
+		// "default" names nobody (SPEC-0022 REQ "Presence Error Handling and Audit", issue #470).
+		s.notifyPresence(ctx, endpointID, PresenceByOperator+":"+ownerHumanID)
 		return p, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
@@ -225,8 +228,13 @@ func (s *Store) writePresenceForHuman(ctx context.Context, what string, endpoint
 }
 
 // notifyPresence tells every instance that this endpoint's presence columns moved. Latency only.
-func (s *Store) notifyPresence(ctx context.Context, endpointID string) {
-	_, _ = s.pool.Exec(ctx, `SELECT pg_notify('`+presenceNotifyQueue+`', $1)`, endpointID)
+// With a by, the payload names the writer (PresenceWritePayload); without one it is the bare id.
+func (s *Store) notifyPresence(ctx context.Context, endpointID string, by ...string) {
+	payload := endpointID
+	if len(by) > 0 && by[0] != "" {
+		payload = PresenceWritePayload(endpointID, by[0])
+	}
+	_, _ = s.pool.Exec(ctx, `SELECT pg_notify('`+presenceNotifyQueue+`', $1)`, payload)
 }
 
 // Override is an override to set on an endpoint: which presence, who set it, and its optional
@@ -265,8 +273,11 @@ func (s *Store) SetEndpointOverride(ctx context.Context, endpointID string, o Ov
 }
 
 // ClearEndpointOverride removes an endpoint's override, whichever way it leaned. An endpoint with
-// no override is left as it is. An unknown endpoint is ErrNotFound.
-func (s *Store) ClearEndpointOverride(ctx context.Context, endpointID string) (EndpointPresence, error) {
+// no override is left as it is. An unknown endpoint is ErrNotFound. An optional `by` is who
+// cleared it (`agent` or `operator:<human_id>`): it is not stored — there is no override left to
+// attribute — but it rides the notification, so the transition the clear causes is recorded
+// against the clearer rather than against "default".
+func (s *Store) ClearEndpointOverride(ctx context.Context, endpointID string, by ...string) (EndpointPresence, error) {
 	var p EndpointPresence
 	err := scanEndpointPresence(s.pool.QueryRow(ctx, `
 		UPDATE endpoints SET presence_override = NULL, override_by = NULL, override_until = NULL, override_set_at = NULL
@@ -278,7 +289,7 @@ func (s *Store) ClearEndpointOverride(ctx context.Context, endpointID string) (E
 	if err != nil {
 		return EndpointPresence{}, fmt.Errorf("store: clear endpoint override: %w", err)
 	}
-	s.notifyPresence(ctx, endpointID)
+	s.notifyPresence(ctx, endpointID, by...)
 	return p, nil
 }
 
