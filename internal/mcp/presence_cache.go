@@ -35,10 +35,10 @@ import (
 	"github.com/stump-wtf/switchboard/internal/presence"
 )
 
-// presenceStore is the store slice the cache reads through. It is deliberately NOT part of
+// presenceInputSource is the store slice the cache reads through. It is deliberately NOT part of
 // ToolStore: a store without it simply keeps every endpoint in, which was the behavior before
 // presence existed.
-type presenceStore interface {
+type presenceInputSource interface {
 	EndpointPresenceInputs(ctx context.Context, endpointIDs []string) (map[string]presence.Inputs, error)
 }
 
@@ -51,7 +51,7 @@ const presenceRefreshTimeout = 3 * time.Second
 // one query. Ids this instance holds no session for are not kept: there is nothing here they could
 // hold. An error is logged and the previous entries stand.
 func (h *Handler) RefreshPresence(ctx context.Context, endpointIDs ...string) {
-	ps, ok := h.store.(presenceStore)
+	ps, ok := h.store.(presenceInputSource)
 	if !ok {
 		return
 	}
@@ -112,7 +112,7 @@ func (h *Handler) attachedEndpointsLocked() []string {
 // the notification and periodic refreshes own changes — and a store without the read, or one that
 // fails, leaves no entry, which reads as in.
 func (h *Handler) loadPresence(ctx context.Context, endpointID string) {
-	ps, ok := h.store.(presenceStore)
+	ps, ok := h.store.(presenceInputSource)
 	if !ok {
 		return
 	}
