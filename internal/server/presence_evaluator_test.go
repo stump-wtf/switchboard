@@ -10,6 +10,8 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -225,25 +227,27 @@ func mustReads(st *runnerStore) int {
 }
 
 // An evaluation already running for an endpoint is not started again, and another endpoint's is
-// not held up by it; once each has finished its guard is released, so the next write starts a
-// fresh one rather than being swallowed forever.
-func TestEvaluateOneCollapsesRushesPerEndpointAndReleases(t *testing.T) {
+// not held up by it; a write that lands during one is kept (not dropped) and evaluated once it
+// finishes; and once each has finished its guard is released, so the next write starts a fresh
+// one rather than being swallowed forever.
+func TestEvaluateOneKeepsARushPerEndpointAndReleases(t *testing.T) {
 	st := &runnerStore{candidate: presence.Candidate{ID: "ep-1", Slug: "one", Seen: presence.In}, gate: make(chan struct{})}
 	e := newPresenceEvaluator(st, testLogger(), nil)
 	e.evaluateOne("ep-1")
 	waitReads(t, st, 1)
 
-	e.evaluateOne("ep-1") // in flight: collapsed, not queued
+	e.evaluateOne("ep-1") // in flight: kept for the pass that follows it, not started alongside
+	e.evaluateOne("ep-1") // and again: both coalesce into that one further evaluation
 	e.evaluateOne("ep-2") // another endpoint: not held by ep-1's guard
 	waitReads(t, st, 2)
 	e.mu.Lock()
-	rushing := len(e.rushing)
+	rushing, pending := len(e.rushing), len(e.pending)
 	e.mu.Unlock()
-	if rushing != 2 {
-		t.Fatalf("%d endpoints marked as rushing, want ep-1 and ep-2", rushing)
+	if rushing != 2 || pending != 1 {
+		t.Fatalf("%d endpoints marked as rushing and %d pending, want 2 and 1 (ep-1)", rushing, pending)
 	}
 
-	close(st.gate) // both evaluations finish
+	close(st.gate) // both evaluations finish; ep-1's is then run once more
 	deadline := time.After(5 * time.Second)
 	for {
 		e.mu.Lock()
@@ -255,6 +259,144 @@ func TestEvaluateOneCollapsesRushesPerEndpointAndReleases(t *testing.T) {
 		select {
 		case <-deadline:
 			t.Fatalf("%d endpoints still marked as rushing after their evaluations returned", rushing)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	if reads := mustReads(st); reads != 3 {
+		t.Fatalf("the endpoint was evaluated %d times, want 3: the first, one more for the two writes kept, and no busy loop", reads)
+	}
+}
+
+// twoWriteStore is a TransitionStore over one endpoint whose row a test writes to directly: each
+// read returns the row as it stands at that instant, and a claim moves presence_seen. Its first
+// read blocks until `gate` closes, so a test can write again while an evaluation is in flight.
+type twoWriteStore struct {
+	mu    sync.Mutex
+	row   presence.Candidate
+	reads int
+	// moves is each claimed transition, in order: to and who it is recorded against.
+	moves [][2]string
+	gate  chan struct{}
+}
+
+func (s *twoWriteStore) PresenceCandidates(context.Context) ([]presence.Candidate, error) {
+	return nil, nil
+}
+
+func (s *twoWriteStore) PresenceCandidate(context.Context, string) (presence.Candidate, error) {
+	s.mu.Lock()
+	c := s.row
+	s.reads++
+	gate := s.gate
+	s.gate = nil // only the first read waits
+	s.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	return c, nil
+}
+
+func (s *twoWriteStore) ClaimPresenceTransition(_ context.Context, id, to, by, reason string) (presence.Transition, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.row.Seen == to {
+		return presence.Transition{}, false, nil
+	}
+	s.row.Seen = to
+	s.moves = append(s.moves, [2]string{to, by})
+	return presence.Transition{EndpointID: id, Slug: s.row.Slug, ChangedAt: time.Unix(1, 0).UTC()}, true, nil
+}
+
+func (s *twoWriteStore) write(override, by string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.row.Inputs = presence.Inputs{Override: override, OverrideBy: by}
+}
+
+// Two rapid writes for one endpoint — an operator's clock-out, then another's clear, the second
+// landing while the first's evaluation is still in flight — are BOTH evaluated: the second runs
+// once the first is over, not at the next 30-second sweep. Both transitions are claimed in order
+// and each audit line names the writer of its own write. Before this the second notification was
+// dropped, so the return was found by the sweep and audited against nobody.
+//
+// Governing: SPEC-0022 REQ "Presence Error Handling and Audit" (issue #675).
+func TestAMidEvaluationWriteIsEvaluatedAfterAndAuditedWithItsOwnWriter(t *testing.T) {
+	gate := make(chan struct{})
+	st := &twoWriteStore{gate: gate, row: presence.Candidate{ID: "ep-1", Slug: "one", Seen: presence.In}}
+	logs := &lockedBuffer{} // a sink this test reads while the evaluator still writes
+	e := newPresenceEvaluator(st, slog.New(slog.NewTextHandler(logs, nil)), nil)
+	h := &recordingHandler{}
+	ctx := context.Background()
+
+	st.write(presence.Out, "operator:h1")
+	onPresenceNotification(ctx, "ep-1|write|operator:h1", h, e)
+	for deadline := time.After(5 * time.Second); ; {
+		st.mu.Lock()
+		reads := st.reads
+		st.mu.Unlock()
+		if reads == 1 {
+			break // that evaluation is in flight, held on the gate
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("the endpoint was read %d times, want 1", reads)
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	st.write("", "") // h2 clears h1's override
+	onPresenceNotification(ctx, "ep-1|write|operator:h2", h, e)
+	onPresenceNotification(ctx, "ep-1|write|operator:h2", h, e) // a repeat: still one further evaluation
+	close(gate)
+
+	waitIdleEvaluator(t, e)
+	time.Sleep(20 * time.Millisecond)
+	st.mu.Lock()
+	reads := st.reads
+	st.mu.Unlock()
+	if reads != 2 {
+		t.Fatalf("the endpoint was evaluated %d times, want exactly 2: one per write, and no busy loop", reads)
+	}
+	st.mu.Lock()
+	moves := append([][2]string(nil), st.moves...)
+	st.mu.Unlock()
+	want := [][2]string{{presence.Out, "operator:h1"}, {presence.In, "operator:h2"}}
+	if len(moves) != 2 || moves[0] != want[0] || moves[1] != want[1] {
+		t.Fatalf("claimed %+v, want %+v in that order", moves, want)
+	}
+	var audited []string
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "endpoint presence changed") {
+			audited = append(audited, line)
+		}
+	}
+	re := regexp.MustCompile(` to=(\S+) source=(\S+) `)
+	if len(audited) != 2 {
+		t.Fatalf("%d audit lines, want 2:\n%s", len(audited), logs.String())
+	}
+	for i, line := range audited {
+		m := re.FindStringSubmatch(line)
+		if m == nil || m[1] != want[i][0] || m[2] != want[i][1] {
+			t.Fatalf("audit line %d is %q, want to=%s source=%s", i, line, want[i][0], want[i][1])
+		}
+	}
+}
+
+// waitIdleEvaluator blocks until no evaluation is in flight and none is pending.
+func waitIdleEvaluator(t *testing.T, e *presenceEvaluator) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		e.mu.Lock()
+		busy := len(e.rushing) + len(e.pending)
+		e.mu.Unlock()
+		if busy == 0 {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the evaluator did not go idle within 5s")
 		case <-time.After(time.Millisecond):
 		}
 	}
