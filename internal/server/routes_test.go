@@ -135,6 +135,10 @@ var sessionRoutes = map[string]bool{
 	"POST /endpoints/{id}/revoke": true,
 	"POST /endpoints/{id}/delete": true, // permanently delete a revoked endpoint (SPEC-0007)
 	"POST /endpoints/{id}/lease":  true, // edit the default claim lease in place (ADR-0043)
+	// The endpoint card's presence controls (SPEC-0022 REQ-7), owner-scoped in the store write.
+	"POST /endpoints/{id}/presence":       true,
+	"POST /endpoints/{id}/presence/clear": true,
+	"POST /endpoints/{id}/shift":          true,
 	// The endpoint card's notify-hook controls (SPEC-0024 REQ-10), owner-scoped in the store.
 	"POST /endpoints/{id}/hooks/{hookID}/disable": true,
 	"POST /endpoints/{id}/hooks/{hookID}/enable":  true,
