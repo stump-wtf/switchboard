@@ -157,6 +157,18 @@ type Config struct {
 	// (SWITCHBOARD_A2A_PEER_CARD_TTL)
 	// Governing: SPEC-0039 REQ "Card Cache and Refresh".
 	A2APeerCardTTL time.Duration
+	// A2ASendRPS is the per-endpoint refill rate of the A2A SendMessage task-creation limiter, in
+	// todos per second. It bounds *using* a grant — how fast one already-approved friend endpoint
+	// may create work — independent of SPEC-0010's friend-request quota, which bounds *acquiring*
+	// one. Unset means DefaultA2ASendRPS; a non-positive or malformed value fails startup
+	// (Validate). (SWITCHBOARD_A2A_SEND_RPS)
+	// Governing: SPEC-0018 REQ "Task-Creation Volume Rate Limiting".
+	A2ASendRPS int
+	// A2ASendBurst is the A2A SendMessage limiter's bucket capacity per endpoint: how many todos
+	// one endpoint may create at once before throttling starts. Unset means DefaultA2ASendBurst; a
+	// non-positive or malformed value fails startup (Validate). (SWITCHBOARD_A2A_SEND_BURST)
+	// Governing: SPEC-0018 REQ "Task-Creation Volume Rate Limiting".
+	A2ASendBurst int
 	// notifyHookMaxRaw keeps the env value so Validate can reject a malformed one instead of
 	// silently applying the default to a typo.
 	notifyHookMaxRaw string
@@ -234,6 +246,16 @@ const (
 	DefaultWebhookBurst   = 20
 )
 
+// DefaultA2ASendRPS and DefaultA2ASendBurst are the per-endpoint SendMessage limiter's refill rate
+// and bucket capacity when SWITCHBOARD_A2A_SEND_RPS / SWITCHBOARD_A2A_SEND_BURST are unset
+// (SPEC-0018 REQ "Task-Creation Volume Rate Limiting"): one todo per second sustained with a
+// twenty-deep burst — conservative for handing work to a human's queue, with room for a busy,
+// already-approved peer to raise both.
+const (
+	DefaultA2ASendRPS   = 1
+	DefaultA2ASendBurst = 20
+)
+
 // DefaultDocsBaseURL is where the landing page's docs links point when SWITCHBOARD_DOCS_BASE_URL
 // is unset: the hosted docs site, which resolves for every deployment, self-hosted included (#563).
 const DefaultDocsBaseURL = "https://switchboard.stump.wtf/docs"
@@ -251,6 +273,8 @@ func FromEnv() Config {
 		"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT": strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT")),
 		"SWITCHBOARD_RELAY_MAX_ATTEMPTS":    strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_MAX_ATTEMPTS")),
 		"SWITCHBOARD_A2A_PEER_CARD_TTL":     strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_PEER_CARD_TTL")),
+		"SWITCHBOARD_A2A_SEND_RPS":          strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_SEND_RPS")),
+		"SWITCHBOARD_A2A_SEND_BURST":        strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_SEND_BURST")),
 	}
 	redirect := os.Getenv("SWITCHBOARD_OIDC_REDIRECT_URL")
 	if redirect == "" {
@@ -288,6 +312,8 @@ func FromEnv() Config {
 		NotifyHookAllowCIDRs:       strings.TrimSpace(os.Getenv("SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS")),
 		A2ACardFetchAllowCIDRs:     strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS")),
 		A2APeerCardTTL:             parsePositiveDuration(envRaw["SWITCHBOARD_A2A_PEER_CARD_TTL"], DefaultA2APeerCardTTL),
+		A2ASendRPS:                 parsePositiveInt(envRaw["SWITCHBOARD_A2A_SEND_RPS"], DefaultA2ASendRPS),
+		A2ASendBurst:               parsePositiveInt(envRaw["SWITCHBOARD_A2A_SEND_BURST"], DefaultA2ASendBurst),
 		notifyHookMaxRaw:           notifyHookMaxRaw,
 		WebhookRateRPS:             parsePositiveInt(webhookRateRaw, DefaultWebhookRateRPS),
 		WebhookBurst:               parsePositiveInt(webhookBurstRaw, DefaultWebhookBurst),
@@ -423,6 +449,12 @@ func (c Config) Validate() error {
 	if c.WebhookBurst < 1 && c.webhookBurstRaw != "" {
 		return fmt.Errorf("config: SWITCHBOARD_WEBHOOK_BURST=%q must be a positive integer (deliveries per client IP before throttling; the default is %d)", c.webhookBurstRaw, DefaultWebhookBurst)
 	}
+	if c.A2ASendRPS < 1 && c.relayRaw["SWITCHBOARD_A2A_SEND_RPS"] != "" {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_SEND_RPS=%q must be a positive integer (todos per second per endpoint; the default is %d)", c.relayRaw["SWITCHBOARD_A2A_SEND_RPS"], DefaultA2ASendRPS)
+	}
+	if c.A2ASendBurst < 1 && c.relayRaw["SWITCHBOARD_A2A_SEND_BURST"] != "" {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_SEND_BURST=%q must be a positive integer (todos per endpoint before throttling; the default is %d)", c.relayRaw["SWITCHBOARD_A2A_SEND_BURST"], DefaultA2ASendBurst)
+	}
 	if _, err := provider.ParseAllowedOrigins(c.ProviderReadAllowedOrigins); err != nil {
 		return fmt.Errorf("config: SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS=%q: %w", c.ProviderReadAllowedOrigins, err)
 	}
@@ -452,6 +484,21 @@ func (c Config) WebhookLimiterBounds() (float64, float64) {
 	}
 	if burst < 1 {
 		burst = DefaultWebhookBurst
+	}
+	return rps, burst
+}
+
+// A2ASendLimiterBounds resolves the A2A SendMessage limiter's (rps, burst). A production Config
+// comes from FromEnv, where Validate has already rejected a malformed value; a Config built as a
+// literal whose values are zero resolves to the defaults rather than a zero-capacity bucket that
+// would throttle everything. Governing: SPEC-0018 REQ "Task-Creation Volume Rate Limiting".
+func (c Config) A2ASendLimiterBounds() (float64, float64) {
+	rps, burst := float64(c.A2ASendRPS), float64(c.A2ASendBurst)
+	if rps < 1 {
+		rps = DefaultA2ASendRPS
+	}
+	if burst < 1 {
+		burst = DefaultA2ASendBurst
 	}
 	return rps, burst
 }

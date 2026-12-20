@@ -15,6 +15,21 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **`message/send` creates todos on the A2A task surface.** An A2A client holding a vended endpoint
+  credential can now create work over switchboard's native A2A binding. `message/send` resolves the
+  target queue — the message's `contextId`, or the endpoint's sole scoped queue when it has exactly
+  one — and rides the same `create_for` backend MCP uses, so an A2A-created todo and an MCP-created
+  one are the same row under the same lease/retry/dedup/dead-letter semantics. The answer is the
+  todo projected as a `Task`: id is the todo's id, status `submitted`, history bounded by
+  `configuration.historyLength` (unset = no limit, 0 = none, N = the N most recent). The message's
+  own `messageId` doubles as the idempotency key, so a retried handoff dedups against the first
+  attempt. A `configuration.pushNotificationConfig` is SSRF-validated before the todo is created and
+  stored for the task. Task creation is rate-limited per endpoint — `SWITCHBOARD_A2A_SEND_RPS` /
+  `SWITCHBOARD_A2A_SEND_BURST`, default 1 todo/s with a burst of 20 — independent of the
+  friend-request quota, and a throttled call answers 429 with the stable `-32000` code
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "SendMessage Requires a Vended Endpoint",
+  [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
 - **The agent relay holds a clocked-out peer's todos and re-fires them at clock-in.** A relay no
   longer fires for an `a2a` peer endpoint whose effective presence is `out`: the todos stay
   `pending` and unclaimed. When the endpoint comes back `in`, the instance that claims the
