@@ -443,6 +443,10 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **Main builds again.** Two merged changes each declared a `presenceStore` interface in the MCP
+  package, which stopped `go build ./...`; the presence cache's interface is renamed
+  `presenceInputSource`. No behaviour changes.
+
 - **An endpoint that is clocked out is no longer rung, and its todos keep their re-rings.** Presence
   now holds the doorbell ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),
   [SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Held Doorbells"). While an
