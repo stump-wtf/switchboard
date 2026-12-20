@@ -249,17 +249,21 @@ endpoint's effective presence is `in`, and relays fire under REQ-1 alone.
 
 A relay MUST NOT fire while its endpoint's effective presence is `out`, and todos created while the
 endpoint is out stay `pending`, as SPEC-0022 requires. When the endpoint's presence changes from `out`
-to `in` and it has at least one push-eligible pending todo, each such peer MUST receive one backlog
-relay covering them, decided by the same conditional `presence_seen` update that decides the
-SPEC-0022 digest, so a transition produces one notification per peer across all instances and
-restarts. A peer endpoint whose owner set `ignore_presence` MUST fire under REQ-1 regardless of
-presence.
+to `in` and it has at least one push-eligible pending todo, each such peer MUST receive one relay
+per waiting todo — each with its full payload, its own stable message id and its own callback,
+exactly as if that todo had just become ready, and never one relay covering several todos, because
+a peer must be able to work what it is sent (ADR-0060). The pass is decided by the same
+conditional `presence_seen` update that decides the SPEC-0022 digest, so a transition produces one
+relay per waiting todo per peer across all instances and restarts. One pass MUST re-fire at most the
+50 oldest waiting todos; the rest stay `pending` and claimable by pull. A peer endpoint whose owner
+set `ignore_presence` MUST fire under REQ-1 regardless of presence.
 
 #### Scenario: Clocked-out endpoint holds its relay
 
 - **GIVEN** a peer endpoint that is `out`
 - **WHEN** 3 push-eligible todos are created
-- **THEN** no relay fires, and at clock-in the peer receives one backlog relay covering the 3 todos
+- **THEN** no relay fires, and at clock-in the peer receives 3 relays, one per todo, each with its
+  full payload and its own callback
 
 ### REQ-7: Observability
 
