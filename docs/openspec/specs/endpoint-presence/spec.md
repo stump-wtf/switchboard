@@ -1,5 +1,5 @@
 ---
-status: approved
+status: implemented
 date: 2026-09-17
 implements: [ADR-0027]
 requires: [SPEC-0003, SPEC-0006, SPEC-0007, SPEC-0011, SPEC-0014]
@@ -405,16 +405,33 @@ until when.
 ### Requirement: Presence Error Handling and Audit
 
 Every presence change MUST record who made it (`agent`, `operator:<human_id>`, or `shift`) and when,
-on the endpoint row, and MUST emit a structured log line with the endpoint slug, old and new effective
-presence, source, and `until`. A digest that cannot be written to a session's stream MUST be logged
-and dropped under SPEC-0011's lossy rules. Its todos keep `last_ringed_at` unchanged, because only a
-digest actually written marks them. No presence operation may log a credential.
+on the endpoint row, and MUST emit one structured log line with the endpoint slug, old and new
+effective presence, source, and `until`. A cleared override leaves the shift or the default deciding
+and nothing on the row to attribute, so the change MUST be recorded against who cleared it — the
+agent's `clock_in` or the operator's route — and is attributed to `default` only when no writer is
+known, as when the periodic evaluation finds it. A digest that cannot be written to a session's
+stream MUST be logged with the endpoint and its reason, and dropped under SPEC-0011's lossy rules.
+Its todos keep `last_ringed_at` unchanged, because only a digest actually written — written and
+flushed to the session's stream — marks them, so the next sweep reaches them. No presence operation
+may log a credential, in whole or in part.
 
 #### Scenario: Digest write fails
 
 - **WHEN** a digest write to a session's stream fails
 - **THEN** the failure is logged with endpoint and reason, and the summarized todos' `last_ringed_at`
   is unchanged
+
+#### Scenario: A dropped digest's todos are the sweep's
+
+- **WHEN** a digest's write to a session's stream fails, and the heartbeat sweep next runs after the
+  todos' first backoff from creation has elapsed
+- **THEN** the sweep rings those todos, because nothing marked them
+
+#### Scenario: A cleared clock-out is recorded against who cleared it
+
+- **WHEN** an agent's `clock_out` is followed by its own `clock_in` on an endpoint with no shift
+- **THEN** the return is recorded with `presence_changed_by = agent`, and the audit line says
+  `source = agent`, `until = never`
 
 ## Security Requirements
 
