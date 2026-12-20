@@ -1,8 +1,8 @@
 ---
-title: Endpoint presence: clock in, clock out, shifts
+title: Endpoint presence and shifts
 ---
 
-# Endpoint presence: clock in, clock out, shifts
+# Endpoint presence and shifts
 
 Every endpoint is either **in** or **out**. An endpoint that is in takes doorbells. One that is out
 does not: its doorbells are **held**, so no push is sent and no ring budget is spent, and when it
