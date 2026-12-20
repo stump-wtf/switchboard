@@ -386,7 +386,7 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 		},
 		"MarkDigestRung": func(t *testing.T) error {
 			id := f.seedHeld(t, "pending")
-			if n, err := s.MarkDigestRung(ctx, ep, []string{id}, time.Now()); err != nil || n != 0 {
+			if n, err := s.MarkDigestRung(ctx, ep, []string{id}); err != nil || n != 0 {
 				return fmt.Errorf("MarkDigestRung marked %d rows (%v); a held todo is never summarized", n, err)
 			}
 			return nil

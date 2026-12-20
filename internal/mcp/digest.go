@@ -13,7 +13,7 @@ package mcp
 //
 // COUNT, THEN MARK. The backlog is counted, the digest is written, and only a successful write
 // marks exactly the rows that were counted (store.MarkDigestRung): last_ringed_at moves to the
-// digest time, ring_attempts does not. A failed write marks nothing, so those todos keep their
+// digest time on the DATABASE clock, the one the sweep compares against, ring_attempts does not. A failed write marks nothing, so those todos keep their
 // schedule and the heartbeat sweep reaches them. The mark is never recomputed from a second read,
 // so a todo that arrived in between was never summarized and is not swept into it.
 //
@@ -93,7 +93,7 @@ type digestDelivery struct {
 // seams: a store without it sends no digest, which is the behavior before this story.
 type digestStore interface {
 	PendingDoorbellTodosSummary(ctx context.Context, endpointID string) ([]store.DigestTodo, error)
-	MarkDigestRung(ctx context.Context, endpointID string, ids []string, at time.Time) (int64, error)
+	MarkDigestRung(ctx context.Context, endpointID string, ids []string) (int64, error)
 	PendingReconnectTodosSummary(ctx context.Context, endpointID string, since time.Time) ([]store.DigestTodo, error)
 }
 
@@ -170,7 +170,7 @@ func (h *Handler) sendDigest(label, endpointID, reason string, summary []store.D
 	}
 	mctx, mcancel := context.WithTimeout(context.Background(), digestStoreTimeout)
 	defer mcancel()
-	marked, err := h.store.(digestStore).MarkDigestRung(mctx, endpointID, ids, at)
+	marked, err := h.store.(digestStore).MarkDigestRung(mctx, endpointID, ids)
 	if err != nil {
 		// Delivered but unmarked: the sweep reaches those todos on their own backoff, so this
 		// costs an early re-ring, never a lost one. It is not retried — the digest went out.

@@ -232,22 +232,29 @@ const (
 		ORDER BY t.created_at, t.id`
 )
 
-// MarkDigestRung sets last_ringed_at to `at` on exactly the counted rows — the ids handed in,
-// never a queue or endpoint predicate, and never a second read of the backlog — without touching
-// ring_attempts. Only rows still pending and unquarantined on that endpoint are marked: a todo claimed or completed
+// MarkDigestRung sets last_ringed_at on exactly the counted rows — the ids handed in, never a
+// queue or endpoint predicate, and never a second read of the backlog — without touching
+// ring_attempts.
+//
+// The stamp is the database's `now()`, the same clock RingUnclaimed's backoff predicate compares
+// against (issue #470, from the #667 review). It was the application's clock, so an instance
+// running more than a backoff step ahead of the database could stamp a todo into its own future,
+// and one running behind stamped it into its past and had the sweep re-ring a digest-marked todo
+// early. The digest time the handler logged is not needed here: the sweep only ever reads this
+// column against the database clock, so it must be written with it too. Only rows still pending and unquarantined on that endpoint are marked: a todo claimed or completed
 // between the count and the mark has no use for last_ringed_at, and a row that is not one of the
 // counted ids cannot be marked by accident. Returns how many rows were marked.
 //
 // A marked todo therefore waits its next backoff from the digest, un-rung twice for the same
 // window and never starved (SPEC-0022 scenarios "Digest does not starve or double-ring a todo",
 // "A todo arriving during the digest is not swept into the mark").
-func (s *Store) MarkDigestRung(ctx context.Context, endpointID string, ids []string, at time.Time) (int64, error) {
+func (s *Store) MarkDigestRung(ctx context.Context, endpointID string, ids []string) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE todos SET last_ringed_at = $3
-		WHERE endpoint_id = $1 AND id = ANY($2::text[]) AND state = 'pending' AND queue <> 'quarantine'`, endpointID, ids, at)
+		UPDATE todos SET last_ringed_at = now()
+		WHERE endpoint_id = $1 AND id = ANY($2::text[]) AND state = 'pending' AND queue <> 'quarantine'`, endpointID, ids)
 	if err != nil {
 		return 0, fmt.Errorf("store: mark digest rung: %w", err)
 	}

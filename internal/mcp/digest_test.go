@@ -80,7 +80,8 @@ func (f *digestFakeStore) PendingDoorbellTodosSummary(_ context.Context, endpoin
 	return append([]store.DigestTodo(nil), f.summary[endpointID]...), nil
 }
 
-func (f *digestFakeStore) MarkDigestRung(_ context.Context, _ string, ids []string, at time.Time) (int64, error) {
+func (f *digestFakeStore) MarkDigestRung(_ context.Context, _ string, ids []string) (int64, error) {
+	at := time.Now() // the database clock the real mark stamps with
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.markErr != nil {
