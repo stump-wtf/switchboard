@@ -302,7 +302,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// The payload is a bare endpoint id after a presence write — refresh, then evaluate that
 	// endpoint now — or a claimed transition's broadcast "<id>|<to>|<changed_at>|<reason>", on
 	// which a return also delivers this instance's clock-in digest (presence_evaluator.go).
-	evaluator := newPresenceEvaluator(st, log, mcph.DeliverDigest)
+	evaluator := newPresenceEvaluator(st, log, onReturn(ctx, mcph, relayTrigger))
 	go listenEndpointPresence(ctx, cfg.DatabaseURL, log, func(nctx context.Context, payload string) {
 		onPresenceNotification(nctx, payload, mcph, evaluator)
 	})

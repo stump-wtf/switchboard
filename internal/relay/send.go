@@ -202,10 +202,8 @@ func (s *Poster) post(ctx context.Context, r Relay, body *a2a.SendRequest) (int,
 	// After the guard approved the address and before the dial: a peer that calls back while it is
 	// still answering must resolve. The dial below is pinned to target's addresses, so nothing can
 	// slip between the check and the connection.
-	if r.Token != "" {
-		if err := s.Store.SetRelayCallback(ctx, r.EndpointID, r.TodoID, cred.Hash(r.Token), ""); err != nil {
-			return 0, fmt.Errorf("%w: record callback token", ErrRetryable)
-		}
+	if err := s.recordCallbackToken(ctx, r); err != nil {
+		return 0, err
 	}
 	encoded, err := json.Marshal(body)
 	if err != nil {
@@ -263,6 +261,18 @@ func (s *Poster) post(ctx context.Context, r Relay, body *a2a.SendRequest) (int,
 		return status, nil
 	}
 	return status, nil
+}
+
+// recordCallbackToken writes the relay's callback token's hash on its todo before the dial, so a
+// callback that lands while the peer is still answering resolves.
+func (s *Poster) recordCallbackToken(ctx context.Context, r Relay) error {
+	if r.Token == "" {
+		return nil
+	}
+	if err := s.Store.SetRelayCallback(ctx, r.EndpointID, r.TodoID, cred.Hash(r.Token), ""); err != nil {
+		return fmt.Errorf("%w: record callback token", ErrRetryable)
+	}
+	return nil
 }
 
 // classifyTransport maps a transport error to the worker's sentinels. The message is the class

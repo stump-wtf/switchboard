@@ -4,7 +4,9 @@ package relay
 // todo's transition into `pending` becomes a relay. It is the peer-transport twin of the channel
 // doorbell — same committed-transition seam (store.TodoReadyHook, SPEC-0024 REQ-6), same SPEC-0011
 // sender gate, since the store applies both before it fires the hook — branched on the todo's
-// endpoint transport marker: `mcp` rings the doorbell and produces nothing here, `a2a` is relayed.
+// endpoint transport marker: `mcp` rings the doorbell and produces nothing here, `a2a` is relayed
+// — unless the peer is clocked out, when the relay is held until the claimed clock-in transition re-fires it
+// (SPEC-0040 REQ-6, backlog.go).
 //
 // It fires for `created` and `requeued` only. A doorbell heartbeat re-ring never reaches the ready
 // hook, `stalled` and `resumed` are not transitions, and a deduped redelivery or a todo leaving
@@ -15,7 +17,7 @@ package relay
 // The hook must never block, so OnTodoReady only parks the todo on a bounded staging queue; the
 // transport read, the claim and the hand-off to the delivery worker happen on a staging worker.
 //
-// Governing: ADR-0060, SPEC-0040 REQ-1 "Trigger and Sender Gate", REQ-4; SPEC-0039 REQ "Transport
+// Governing: ADR-0060, SPEC-0040 REQ-1 "Trigger and Sender Gate", REQ-4, REQ-6; SPEC-0039 REQ "Transport
 // Marker"; SPEC-0024 REQ-6.
 
 import (
@@ -69,6 +71,8 @@ type TriggerOptions struct {
 	ClaimTTL time.Duration
 	// CardRefresher checks the peer's card TTL before a relay dials it. Nil skips the check.
 	CardRefresher CardRefresher
+	// Now is the clock the presence hold is decided at. Nil is time.Now.
+	Now func() time.Time
 }
 
 // CardRefresher refreshes a peer's cached card when it is past its TTL, before the relay dials

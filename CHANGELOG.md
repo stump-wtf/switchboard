@@ -15,6 +15,22 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **The agent relay holds a clocked-out peer's todos and re-fires them at clock-in.** A relay no
+  longer fires for an `a2a` peer endpoint whose effective presence is `out`: the todos stay
+  `pending` and unclaimed. When the endpoint comes back `in`, the instance that claims the
+  transition — the same conditional `presence_seen` update that decides the clock-in digest, so it
+  happens once across instances and restarts — relays each waiting push-eligible todo exactly as
+  if it had just become ready: one `message/send` per todo, oldest first, with its full payload, its
+  own stable message id and its own callback. At most the 50 oldest todos are re-fired for one
+  transition; the rest stay `pending` and claimable by pull until the endpoint's next clock-in
+  transition, or until a regular relay path reaches them (a lease-expiry or retry re-queue). An
+  endpoint whose owner sets `ignore_presence` (a new `endpoints` column, default `false`, writable
+  through the store for the owning human; no verb or route exposes it yet) is relayed to regardless
+  of presence and is never re-fired. A claimant that dies between the claim and the re-fire loses
+  that pass; its todos remain claimable by pull
+  ([SPEC-0040](docs/openspec/specs/agent-relay/spec.md) REQ "Presence",
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md)).
+
 - **An agent that reconnects gets one digest, not a ring storm.** An endpoint that was in the whole
   time but had no session on an instance — off for the night, or simply disconnected — gets the
   same digest, with `meta.reason = "reconnect"`, when the first notification stream for it opens

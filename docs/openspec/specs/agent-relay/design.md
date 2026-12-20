@@ -236,7 +236,11 @@ columns loses only relay state.
   turns.
 - Backlog relay shape at clock-in: one relay covering N todos, or N relays? SPEC-0024 chose per-todo
   notifications with receiver-side debounce for hooks; relay v1 follows suit unless the delivery
-  counters show a burst problem.
+  counters show a burst problem. **Decided with REQ-6 (#651):** the clock-in re-fire is per-todo — one full relay per
+  push-eligible pending todo, oldest first, at most 50 per claimed transition, each with its
+  payload and its own callback (`internal/relay/backlog.go`). A single covering message naming
+  only identifiers was tried and withdrawn: a pure A2A peer cannot work a todo from its id, and
+  the relay-held claim blocks `claim_next`.
 - Whether the callback route should accept frames for *multiple* relays of the same todo (requeue
   produces a new token per attempt) in one POST, or one frame set per token. v1: one token per relay
   attempt; revisit if peers batch.

@@ -13,7 +13,7 @@ package relay
 // callback on another instance or after a restart finds it by the todo alone. It carries no lease
 // token; the claimant identity is the fence.
 //
-// Governing: ADR-0060 ("The relay holds the claim"), SPEC-0040 REQ-1, REQ-4.
+// Governing: ADR-0060 ("The relay holds the claim", "Presence"), SPEC-0040 REQ-1, REQ-4, REQ-6.
 
 import (
 	"context"
@@ -47,8 +47,8 @@ type TriggerStore interface {
 	RecordRelayOutcome(ctx context.Context, o store.RelayOutcome) (store.RelayHealth, bool, error)
 }
 
-// prepare resolves one staged todo: is its endpoint a peer, and can the relay hold the todo? Only
-// then is a relay handed to the delivery worker. Every other outcome is quiet by design — the todo
+// prepare resolves one staged todo: is its endpoint a peer, is it in, and can the relay hold the
+// todo? Only then is a relay handed to the delivery worker. Every other outcome is quiet by design — the todo
 // is `pending` and the queue loses nothing (REQ-1's lossless contract).
 func (t *Trigger) prepare(ctx context.Context, n notice) {
 	todo := n.todo
@@ -81,6 +81,20 @@ func (t *Trigger) prepare(ctx context.Context, n notice) {
 				t.log.Warn("agent relay: re-read peer after card refresh", "endpoint", todo.EndpointID, "todo", todo.ID)
 			}
 		}
+	}
+	// The presence hold (SPEC-0040 REQ-6): a peer that is effectively `out` is not relayed to. The
+	// todo is untouched — pending, unclaimed — and the claimed clock-in transition re-fires
+	// it (backlog.go) when the endpoint is back. Read off the row just resolved, decided
+	// by presence.Effective at this instant; an endpoint that ignores presence is never held. A
+	// presence that cannot be decided (a shift that no longer parses) holds too: relaying an
+	// endpoint that may be out is the one side this must not fail on.
+	if held, herr := peer.Held(t.now()); held || herr != nil {
+		if herr != nil {
+			t.log.Warn("agent relay held: presence undecidable", "endpoint", todo.EndpointID, "todo", todo.ID, "err", herr)
+		} else {
+			t.log.Debug("agent relay held: endpoint is out", "peer", peer.AgentID, "endpoint", todo.EndpointID, "todo", todo.ID)
+		}
+		return
 	}
 	ttl := t.opts.ClaimTTL
 	if ttl <= 0 {
@@ -222,4 +236,13 @@ func claimTTLFor(ctx context.Context, st peerReader, endpointID string, override
 		return lease.DefaultTTL
 	}
 	return lease.TTL(0, peer.DefaultLeaseTTLSeconds)
+}
+
+// now is the trigger's clock; nil is time.Now. It is a seam, not an option: the hold (REQ-6) and
+// the single-relay path a re-fired todo takes (backlog.go) read the same instant a test decides.
+func (t *Trigger) now() time.Time {
+	if t.opts.Now != nil {
+		return t.opts.Now()
+	}
+	return time.Now()
 }
