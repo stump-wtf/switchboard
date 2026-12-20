@@ -33,6 +33,7 @@ import (
 	"github.com/stump-wtf/switchboard/internal/buildinfo"
 	"github.com/stump-wtf/switchboard/internal/cred"
 	"github.com/stump-wtf/switchboard/internal/oauthsrv"
+	"github.com/stump-wtf/switchboard/internal/presence"
 	"github.com/stump-wtf/switchboard/internal/routing"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
@@ -280,6 +281,12 @@ type Handler struct {
 	// session goes away, so the map tracks live endpoints rather than growing forever.
 	doorbellRR map[string]uint64
 
+	// presence caches each attached endpoint's presence inputs by endpoint id (presence_cache.go):
+	// heldLocked answers from it on the doorbell hot path with no query. Loaded on session
+	// creation, refreshed by RefreshPresence. Entries leave with the endpoint's last session.
+	// Governing: ADR-0027, SPEC-0022 REQ-5 "Held Doorbells".
+	presence map[string]presence.Inputs
+
 	wg        sync.WaitGroup
 	done      chan struct{}
 	closeOnce sync.Once
@@ -305,6 +312,7 @@ func New(st ToolStore, log *slog.Logger) *Handler {
 		idleTimeout: sessionIdleTimeout,
 		sessions:    map[string]*mcpSession{},
 		doorbellRR:  map[string]uint64{},
+		presence:    map[string]presence.Inputs{},
 		done:        make(chan struct{}),
 	}
 	if sb, err := routing.NewSandbox(""); err == nil {

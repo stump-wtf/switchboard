@@ -47,16 +47,56 @@ const (
 // drops, because a dead listener would silently degrade every cross-process wakeup for the life
 // of the process. Governing: SPEC-0004 REQ "In-Database Wakeups via LISTEN/NOTIFY".
 func listenTodoReady(ctx context.Context, dsn string, log *slog.Logger, onReady func(ctx context.Context, payload string)) {
+	listenNotify(ctx, dsn, listenChannel, log, onReady)
+}
+
+// presenceChannel is the store's presence channel (store's presenceNotifyQueue): every endpoint
+// presence write sends the endpoint id on it.
+const presenceChannel = "endpoint_presence"
+
+// listenEndpointPresence is listenTodoReady for the presence channel: every notification names one
+// endpoint whose presence inputs just changed — on ANY instance — and refreshes this instance's
+// copy. That refresh is what bounds a cross-instance presence change to seconds (SPEC-0022 REQ-5
+// "Held Doorbells": 5 seconds from the broadcast); the periodic re-read in presenceRefresher is the
+// bound when a notification is lost.
+func listenEndpointPresence(ctx context.Context, dsn string, log *slog.Logger, onChanged func(ctx context.Context, endpointID string)) {
+	listenNotify(ctx, dsn, presenceChannel, log, onChanged)
+}
+
+// presenceRefreshInterval is how often each instance re-reads its endpoints' presence inputs. Well
+// inside SPEC-0022's 30-second fallback bound, so a change made the instant after one tick is still
+// observed with margin; one small indexed query per tick, nothing per session.
+const presenceRefreshInterval = 10 * time.Second
+
+// presenceRefresher re-reads the presence cache on a timer: the safety net for a presence write
+// whose notification this instance never received (connection down between LISTEN and the NOTIFY, a
+// dropped packet). Context-managed like the reaper. Governing: SPEC-0022 REQ-5 "Held Doorbells".
+func presenceRefresher(ctx context.Context, log *slog.Logger, refresh func(ctx context.Context), interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			rctx, cancel := context.WithTimeout(ctx, nudgeTimeout)
+			refresh(rctx)
+			cancel()
+		}
+	}
+}
+
+func listenNotify(ctx context.Context, dsn, channel string, log *slog.Logger, onNotify func(ctx context.Context, payload string)) {
 	backoff := listenBackoffMin
 	for ctx.Err() == nil {
-		listening, err := runListen(ctx, dsn, log, onReady)
+		listening, err := runListen(ctx, dsn, channel, log, onNotify)
 		if ctx.Err() != nil {
 			return // shutdown: the connection error (if any) is just the cancel propagating
 		}
 		if listening {
 			backoff = listenBackoffMin // the connection was healthy; don't punish the retry
 		}
-		log.Warn("todo_ready listener disconnected; reconnecting", "err", err, "backoff", backoff)
+		log.Warn("listener disconnected; reconnecting", "channel", channel, "err", err, "backoff", backoff)
 		select {
 		case <-ctx.Done():
 			return
@@ -72,7 +112,7 @@ func listenTodoReady(ctx context.Context, dsn string, log *slog.Logger, onReady 
 // connection or ctx dies. The returned bool reports whether the LISTEN was established (drives
 // backoff reset). The deferred Close uses a fresh context because ctx is typically already
 // cancelled on the shutdown path.
-func runListen(ctx context.Context, dsn string, log *slog.Logger, onReady func(ctx context.Context, payload string)) (bool, error) {
+func runListen(ctx context.Context, dsn, channel string, log *slog.Logger, onReady func(ctx context.Context, payload string)) (bool, error) {
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		return false, err
@@ -82,10 +122,10 @@ func runListen(ctx context.Context, dsn string, log *slog.Logger, onReady func(c
 		defer cancel()
 		_ = conn.Close(closeCtx)
 	}()
-	if _, err := conn.Exec(ctx, "LISTEN "+listenChannel); err != nil {
+	if _, err := conn.Exec(ctx, "LISTEN "+channel); err != nil {
 		return false, err
 	}
-	log.Info("listening for todo_ready wakeups", "channel", listenChannel)
+	log.Info("listening for notifications", "channel", channel)
 	for {
 		n, err := conn.WaitForNotification(ctx)
 		if err != nil {
