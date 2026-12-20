@@ -693,6 +693,12 @@ func newRouter(d routerDeps) chi.Router {
 		// (SPEC-0015 REQ "Wizard Interaction Pattern"), like revoke.
 		pr.Get("/endpoints/{id}/hooks/{hookID}/delete", d.webh.DeleteNotifyHookConfirm)
 		pr.Post("/endpoints/{id}/hooks/{hookID}/delete", d.webh.DeleteNotifyHook)
+		// The endpoint card's presence controls (SPEC-0022 REQ-7): clock in/out, clear the override,
+		// and set or clear the shift. Owner-scoped in the store write, CSRF-checked by the group,
+		// and 404 for anything the signed-in human does not own. Governing: ADR-0027 (#469).
+		pr.Post("/endpoints/{id}/presence", d.webh.ClockEndpoint)
+		pr.Post("/endpoints/{id}/presence/clear", d.webh.ClearEndpointPresence)
+		pr.Post("/endpoints/{id}/shift", d.webh.SetEndpointShift)
 		// Friends view + approval flow (SPEC-0015 REQ "Friends View And Approval Flow"; SPEC-0010
 		// approval-is-vend). The handlers 404 until the friending capability is enabled (capability
 		// gating lives in the handler, so the routes stay classified session-gated for the route-table

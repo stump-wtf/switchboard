@@ -120,6 +120,11 @@ type endpointCard struct {
 	LeaseLabel   string
 	LeaseInput   string
 	LeaseError   string
+	// Presence is the endpoint's effective presence, source, next change and held-todo counts
+	// (SPEC-0022 REQ-7). PresenceLoaded is false when the read failed, so the card says presence
+	// is unavailable rather than showing a default of "in" it cannot vouch for.
+	Presence       presenceCard
+	PresenceLoaded bool
 }
 
 // hookRow is one notify hook on an endpoint card. URL is redacted server-side (scheme, host and
@@ -325,6 +330,7 @@ func (h *Handler) endpointCards(r *http.Request, human *store.Human) []endpointC
 		card := h.cardFromStore(ep, human.DisplayName)
 		card.Hooks, card.HooksUnavailable = hookRows(hooks[ep.ID]), hooksErr != nil
 		card.Webhooks = byEndpoint[ep.ID]
+		card.Presence, card.PresenceLoaded = h.loadPresence(r.Context(), ep.ID, human.ID)
 		cards = append(cards, card)
 	}
 	return cards
