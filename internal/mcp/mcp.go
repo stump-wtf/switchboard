@@ -81,6 +81,10 @@ func instructionsFor(def *int) string {
 	return `Todos routed to you arrive as <channel source="switchboard"> doorbell events ` +
 		`(notifications/claude/channel) on this session's notification stream. The durable todo ` +
 		`queue is the record: a doorbell is only a hint, and a missed push is never a lost todo.` + "\n" +
+		`A doorbell with meta.kind "digest" and no meta.todo_id is a summary of the work that waited ` +
+		`while this endpoint was out: how many todos, on which queues. It names no todo. Answer it ` +
+		`with claim_next, once per turn, until there is none left.` + "\n" +
+		`Every other doorbell names one todo in meta.todo_id: claim that id, then do the work.` + "\n" +
 		`Take work with claim_next, or with claim for a specific todo id. list_todos, where this ` +
 		`endpoint grants it, shows waiting work; you do not need it to work the queue.` + "\n" +
 		`Every claim holds a lease for ` + seconds + ` seconds (` + whose + `) unless you pass ` +
@@ -291,6 +295,11 @@ type Handler struct {
 	// Governing: ADR-0027, SPEC-0022 REQ-5 "Held Doorbells".
 	presence map[string]presence.Inputs
 
+	// digestSeen is, per endpoint with a session here, the transition this instance last sent a
+	// digest for (digest.go). A claimant delivers on claiming AND hears its own broadcast, so this
+	// is what keeps that to one digest. Entries leave with the endpoint's last session.
+	digestSeen map[string]string
+
 	wg        sync.WaitGroup
 	done      chan struct{}
 	closeOnce sync.Once
@@ -317,6 +326,7 @@ func New(st ToolStore, log *slog.Logger) *Handler {
 		sessions:    map[string]*mcpSession{},
 		doorbellRR:  map[string]uint64{},
 		presence:    map[string]presence.Inputs{},
+		digestSeen:  map[string]string{},
 		done:        make(chan struct{}),
 	}
 	if sb, err := routing.NewSandbox(""); err == nil {

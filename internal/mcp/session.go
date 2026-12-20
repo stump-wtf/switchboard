@@ -59,6 +59,12 @@ type mcpSession struct {
 	// blocked"): the publisher never blocks on it, and the pump drains it onto the stream.
 	doorbells chan store.Todo
 
+	// digests carries the clock-in digest to the same pump (digest.go): one frame per transition,
+	// with the reply that says whether the stream took it. Separate from doorbells because a digest
+	// is not a todo — there is no todo to put on that buffer — and nil on a session built without
+	// one, which then simply cannot take a digest.
+	digests chan digestDelivery
+
 	// inflight counts HTTP requests currently being served for this session. An open notification
 	// stream (hanging GET) keeps inflight > 0, so it also keeps the session from idling out.
 	inflight atomic.Int64
@@ -240,6 +246,7 @@ func (h *Handler) createSession(r *http.Request, ep store.AuthEndpoint) (*mcpSes
 		server:     srv,
 		ep:         ep,
 		doorbells:  make(chan store.Todo, doorbellBuffer),
+		digests:    make(chan digestDelivery, digestBuffer),
 	}
 	s.lastSeen.Store(time.Now().UnixNano())
 
@@ -299,6 +306,7 @@ func (h *Handler) reapOnClose(s *mcpSession) {
 	if !stillLive {
 		delete(h.doorbellRR, s.endpointID)
 		delete(h.presence, s.endpointID) // the next session loads it fresh
+		delete(h.digestSeen, s.endpointID)
 	}
 	h.mu.Unlock()
 	if live {

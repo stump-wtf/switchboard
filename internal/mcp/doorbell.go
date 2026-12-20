@@ -203,35 +203,66 @@ func (h *Handler) ringOnAttach(s *mcpSession) {
 // stream is open the write is rejected and the doorbell is dropped with a log line — never
 // retried into a blocking path (SPEC-0011 REQ "Error Handling Standards"). The pump exits when
 // reapOnClose closes the buffer after the session ends.
+//
+// The clock-in digest rides the same pump (digest.go), because it is the one goroutine that
+// writes this session's stream. A digest carries its own reply: its todos are marked only if the
+// write succeeded, so unlike a todo doorbell the caller has to be told the outcome.
 func (h *Handler) pump(s *mcpSession) {
 	defer h.wg.Done()
-	for t := range s.doorbells {
-		msg, err := channelNotification(t)
-		if err != nil {
-			h.log.Error("mcp doorbell encode", "slug", s.slug, "todo_id", t.ID, "err", err)
-			continue
-		}
-		if err := s.conn.Write(context.Background(), msg); err != nil {
-			// Expected whenever the agent holds no open notification stream: the push is only a
-			// hint, so it is logged and dropped, and the todo stays pending for the pull loop.
-			h.log.Debug("mcp doorbell dropped", "slug", s.slug, "todo_id", t.ID, "err", err)
-			// One failure is routine. A session that has failed every push in a row is a deaf
-			// consumer — attached, initialized, and receiving nothing — which is the failure this
-			// warning exists to make visible. Emitted once per failure run, not once per push, so a
-			// busy queue cannot turn it into a flood.
-			if n := s.doorbellFails.Add(1); n >= doorbellDeafThreshold && s.doorbellWarned.CompareAndSwap(false, true) {
-				h.log.Warn("mcp doorbell undeliverable — consumer attached but receiving nothing",
-					"slug", s.slug, "session", s.id, "consecutive_failures", n, "err", err)
+	for {
+		select {
+		case t, ok := <-s.doorbells:
+			if !ok {
+				h.failQueuedDigests(s)
+				return
 			}
-		} else {
-			h.log.Debug("mcp doorbell delivered", "slug", s.slug, "todo_id", t.ID, "queue", t.Queue)
-			// Recovered: reset the run so a later outage warns again rather than staying silent
-			// because it already warned once in this session's lifetime.
-			if s.doorbellFails.Swap(0) >= doorbellDeafThreshold {
-				h.log.Info("mcp doorbell recovered", "slug", s.slug, "session", s.id)
-			}
-			s.doorbellWarned.Store(false)
+			h.writeTodoDoorbell(s, t)
+		case d := <-s.digests:
+			d.reply <- s.conn.Write(context.Background(), d.msg)
 		}
+	}
+}
+
+// failQueuedDigests answers every digest still queued behind a session that has ended, so no
+// caller waits out its timeout for a write that will never happen. Nothing is marked.
+func (h *Handler) failQueuedDigests(s *mcpSession) {
+	for {
+		select {
+		case d := <-s.digests:
+			d.reply <- errDigestSessionClosed
+		default:
+			return
+		}
+	}
+}
+
+// writeTodoDoorbell encodes and writes one todo doorbell, and keeps the deaf-consumer accounting.
+func (h *Handler) writeTodoDoorbell(s *mcpSession, t store.Todo) {
+	msg, err := channelNotification(t)
+	if err != nil {
+		h.log.Error("mcp doorbell encode", "slug", s.slug, "todo_id", t.ID, "err", err)
+		return
+	}
+	if err := s.conn.Write(context.Background(), msg); err != nil {
+		// Expected whenever the agent holds no open notification stream: the push is only a
+		// hint, so it is logged and dropped, and the todo stays pending for the pull loop.
+		h.log.Debug("mcp doorbell dropped", "slug", s.slug, "todo_id", t.ID, "err", err)
+		// One failure is routine. A session that has failed every push in a row is a deaf
+		// consumer — attached, initialized, and receiving nothing — which is the failure this
+		// warning exists to make visible. Emitted once per failure run, not once per push, so a
+		// busy queue cannot turn it into a flood.
+		if n := s.doorbellFails.Add(1); n >= doorbellDeafThreshold && s.doorbellWarned.CompareAndSwap(false, true) {
+			h.log.Warn("mcp doorbell undeliverable — consumer attached but receiving nothing",
+				"slug", s.slug, "session", s.id, "consecutive_failures", n, "err", err)
+		}
+	} else {
+		h.log.Debug("mcp doorbell delivered", "slug", s.slug, "todo_id", t.ID, "queue", t.Queue)
+		// Recovered: reset the run so a later outage warns again rather than staying silent
+		// because it already warned once in this session's lifetime.
+		if s.doorbellFails.Swap(0) >= doorbellDeafThreshold {
+			h.log.Info("mcp doorbell recovered", "slug", s.slug, "session", s.id)
+		}
+		s.doorbellWarned.Store(false)
 	}
 }
 
@@ -309,7 +340,12 @@ func channelNotification(t store.Todo) (*jsonrpc.Request, error) {
 		"todo_id": neutralize(t.ID),
 		"queue":   neutralize(t.Queue),
 	}
-	if t.Kind != "" {
+	// A todo whose own kind is "digest" is not announced as one: `kind = digest` with no
+	// `todo_id` is how a consumer tells the clock-in digest from a todo doorbell (SPEC-0011 REQ
+	// "Push Notification Shape"), so the todo's kind moves to its own key when it would collide.
+	if t.Kind == digestKind {
+		meta["todo_kind"] = neutralize(t.Kind)
+	} else if t.Kind != "" {
 		meta["kind"] = neutralize(t.Kind)
 	}
 	if t.Source != "" {
