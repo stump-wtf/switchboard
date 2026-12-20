@@ -157,7 +157,7 @@ func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture) *dig
 		if err != nil {
 			t.Fatalf("initialize: %v", err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("initialize status = %d", resp.StatusCode)
 		}
@@ -234,14 +234,25 @@ func watchTransitions(t *testing.T, ctx context.Context, dsn, ep string) *transi
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	if _, err := conn.Exec(ctx, `LISTEN endpoint_presence`); err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	w := &transitionWatcher{ready: make(chan struct{}, 64)}
+	// The connection is used by one goroutine only: it is closed after that goroutine has left,
+	// never from under it.
+	wctx, wcancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		wcancel()
+		<-done
+		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = conn.Close(closeCtx)
+	})
 	go func() {
-		for ctx.Err() == nil {
-			n, err := conn.WaitForNotification(ctx)
+		defer close(done)
+		for {
+			n, err := conn.WaitForNotification(wctx)
 			if err != nil {
 				return
 			}
