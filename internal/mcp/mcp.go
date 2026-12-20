@@ -82,7 +82,8 @@ func instructionsFor(def *int) string {
 		`(notifications/claude/channel) on this session's notification stream. The durable todo ` +
 		`queue is the record: a doorbell is only a hint, and a missed push is never a lost todo.` + "\n" +
 		`A doorbell with meta.kind "digest" and no meta.todo_id is a summary of the work that waited ` +
-		`while this endpoint was out: how many todos, on which queues. It names no todo. Answer it ` +
+		`while this endpoint was out or had no session: how many todos, on which queues. It names ` +
+		`no todo. Answer it ` +
 		`with claim_next, once per turn, until there is none left.` + "\n" +
 		`Every other doorbell names one todo in meta.todo_id: claim that id, then do the work.` + "\n" +
 		`Take work with claim_next, or with claim for a specific todo id. list_todos, where this ` +

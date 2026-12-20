@@ -15,6 +15,23 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **An agent that reconnects gets one digest, not a ring storm.** An endpoint that was in the whole
+  time but had no session on an instance — off for the night, or simply disconnected — gets the
+  same digest, with `meta.reason = "reconnect"`, when the first notification stream for it opens
+  on that instance and at least one push-eligible todo is waiting. It carries what the clock-in
+  digest carries — counts, queue names, the oldest wait, and no todo id — marks the todos it
+  counted as rung without spending ring budget, and only when it was written. At most one goes out
+  per endpoint per instance per 10 minutes, so an agent that crashes and reconnects every 30
+  seconds is not rung repeatedly; the gate is per instance (two instances may each send one) and
+  lives in process memory, so a restart may send one more. An endpoint that is out gets nothing.
+  A reconnect digest never repeats a clock-in digest: it counts only the todos nobody has surfaced
+  in that 10-minute window, and the catch-up ring on attach runs after it, so the todos it
+  summarized are not then rung one by one ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md)
+  REQ "Clock-In Digest", scenarios "Reconnect after a night off", "Reconnect loop" and "Reconnect
+  digest replaces individual rings";
+  [ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md)). This settles #431 for
+  the digest's own todos: a reconnect is answered with a digest, never a per-todo ring. The attach
+  catch-up for an endpoint that is out is gated by #469.
 - **A returning agent gets one digest of what waited.** When an endpoint's effective presence goes
   from `out` to `in` — a `clock_in`, an operator change, a shift start or an override ending — its
   session receives one `notifications/claude/channel` digest instead of a doorbell per todo:
@@ -31,8 +48,8 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   [ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md)). A presence evaluator
   runs every 30 seconds on each instance and right after any presence write. The session
   `instructions` now describe both doorbell shapes, and a todo whose own kind is `digest` carries
-  it as `meta.todo_kind` so it cannot be mistaken for one. The reconnect digest is not part of
-  this change: a session that opens its stream is still rung for waiting work one todo at a time.
+  it as `meta.todo_kind` so it cannot be mistaken for one. The reconnect digest is the next
+  entry.
 
 - **Agents can clock out, clock in and ask about their presence.** Every endpoint session is offered
   three new verbs, `clock_out`, `clock_in` and `presence`, without a re-vend: they are self verbs,
