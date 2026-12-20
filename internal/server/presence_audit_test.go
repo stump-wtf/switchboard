@@ -185,8 +185,15 @@ func TestNoPresenceOperationLogsACredential(t *testing.T) {
 		{"clock_out", map[string]any{"endpoint": f.slug}}, // refused: a self verb names nothing
 		{"clock_in", map[string]any{"for": "9h"}},         // refused: over the cap
 	} {
-		// The result is not under test here; the log is.
+		// The result is not under test here; the log is. Each write's own evaluation is waited
+		// out before the next, so the test has a change whose attribution it can check.
 		_ = rawToolCall(t, ctx, a, f, call.verb, call.args)
+		if call.verb == "clock_out" && len(call.args) == 0 {
+			// The first write's change is claimed before the next: two writes inside one
+			// evaluation's latency collapse to "nothing changed" (evaluateOneBy).
+			_ = a.waitLog(t, "from=in to=out")
+			a.waitIdle(t)
+		}
 	}
 	a.eval.sweep(ctx)
 	assertNoCredential(t, a.logs.String(), f.token)
