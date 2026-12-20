@@ -1,8 +1,8 @@
 package server
 
 // The evaluator's hand-off to the agent relay (SPEC-0040 REQ-6 "Presence", issue #651): a return
-// this instance claims delivers the digest AND the peer endpoint's one backlog relay, both decided
-// by the same conditional presence_seen claim. Driven through the real evaluator over the real
+// this instance claims delivers the digest AND re-fires the peer endpoint's held todos, one relay
+// each, both decided by the same conditional presence_seen claim. Driven through the real evaluator over the real
 // store, with a recording sender in place of the peer.
 //
 // Skips without SWITCHBOARD_TEST_DATABASE_URL like the digest tests it shares a fixture with.
@@ -50,10 +50,10 @@ func (s *recordingSender) relayAt(t *testing.T, i int) relay.Relay {
 	return s.relays[i]
 }
 
-// TestOnReturnSendsOneBacklogRelay: the endpoint is clocked out, two todos arrive and are held,
-// and the evaluator's own sweep that claims the clock-in is what sends the backlog — nobody calls
-// the trigger directly.
-func TestOnReturnSendsOneBacklogRelay(t *testing.T) {
+// TestOnReturnReFiresOneRelayPerTodo: the endpoint is clocked out, two todos arrive and are
+// held, and the evaluator's own sweep that claims the clock-in is what re-fires them — one relay
+// per todo, nobody calls the trigger directly.
+func TestOnReturnReFiresOneRelayPerTodo(t *testing.T) {
 	ctx, f, inst := newDigestFixture(t)
 	st := inst.st
 	var human, agent string
@@ -104,37 +104,39 @@ func TestOnReturnSendsOneBacklogRelay(t *testing.T) {
 	for reads.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if n := reads.Load(); n < 2 {
-		t.Fatalf("the trigger decided the hold for %d todos, want 2", n)
+	if n := reads.Load(); n < 2 || peer.count(t) != 0 {
+		t.Fatalf("while out: %d holds decided, %d relays sent; want 2 and 0", n, peer.count(t))
 	}
-	// Back in: the sweep claims the return, and the claimant's hand-off sends the backlog.
+	// Back in: the sweep claims the return, and the claimant's hand-off re-fires each todo.
 	if _, err := st.ClearEndpointOverride(ctx, f.ep); err != nil {
 		t.Fatalf("clock in: %v", err)
 	}
 	eval.sweep(ctx)
 	deadline = time.Now().Add(5 * time.Second)
-	for peer.count(t) == 0 && time.Now().Before(deadline) {
+	for peer.count(t) < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if n := peer.count(t); n != 1 {
-		t.Fatalf("the peer received %d relays at clock-in, want one backlog", n)
+	if n := peer.count(t); n != 2 {
+		t.Fatalf("the peer received %d relays at clock-in, want one per todo (2)", n)
 	}
-	r := peer.relayAt(t, 0)
-	b, ok := r.Work.(relay.Backlog)
-	if !ok {
-		t.Fatalf("the relay carries %T, want a backlog", r.Work)
+	got := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		r := peer.relayAt(t, i)
+		wi, ok := r.Work.(relay.WorkItem)
+		if !ok {
+			t.Fatalf("relay %d carries %T, want a full work item", i, r.Work)
+		}
+		got[wi.TodoID] = true
 	}
-	got := make([]string, 0, len(b.Items))
-	for _, it := range b.Items {
-		got = append(got, it.TodoID)
-	}
-	if len(got) != 2 || got[0] != ids[0] || got[1] != ids[1] {
-		t.Fatalf("the backlog names %v, want %v", got, ids)
+	for _, id := range ids {
+		if !got[id] {
+			t.Fatalf("todo %s was not re-fired", id)
+		}
 	}
 	// A second sweep, as a restart's startup pass would run, claims nothing and sends nothing.
 	eval.sweep(ctx)
 	time.Sleep(50 * time.Millisecond)
-	if n := peer.count(t); n != 1 {
-		t.Fatalf("the peer received %d relays after a second sweep, want still 1", n)
+	if n := peer.count(t); n != 2 {
+		t.Fatalf("the peer received %d relays after a second sweep, want still 2", n)
 	}
 }

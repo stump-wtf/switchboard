@@ -96,14 +96,13 @@ func (e *presenceEvaluator) announce(claimed []presence.Transition) {
 // presenceEvaluateTimeout bounds one evaluation, including the digest the claimant sends.
 const presenceEvaluateTimeout = 30 * time.Second
 
-// relayBacklogTrigger is the agent relay's half of a claimed return (SPEC-0040 REQ-6): the one
-// backlog relay the claimant sends the peer for the todos that waited while it was out.
-// *relay.Trigger satisfies it; the digest's and the relay's are both decided by this same claim,
 // onReturn is the evaluator's onIn: for a return THIS instance claimed, this instance's clock-in
-// digest, and the peer endpoint's backlog relay. The digest runs inline, as before; the backlog
-// reads and claims off the evaluator's goroutine under its own bound, so a slow store never holds
-// the next evaluation of any endpoint. A nil relay (nothing can be relayed on this deployment)
-// sends no backlog, exactly as it sends no single relay.
+// digest, and the agent relay's re-fire of the peer endpoint's held todos (SPEC-0040 REQ-6, one
+// relay per todo). The digest's and the re-fire's are both decided by this same claim, so neither
+// can happen twice for one transition. The digest runs inline, as before; the re-fire lists its
+// todos off the evaluator's goroutine under its own bound, so a slow store never holds the next
+// evaluation of any endpoint. A nil relay (nothing can be relayed on this deployment) re-fires
+// nothing, exactly as it sends no single relay.
 func onReturn(ctx context.Context, mcph presenceHandler, rt *relay.Trigger) func(presence.Transition) {
 	return func(t presence.Transition) {
 		mcph.DeliverDigest(t)

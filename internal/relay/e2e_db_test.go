@@ -106,8 +106,12 @@ func e2eStart(t *testing.T, st *store.Store, send func(context.Context, Relay, i
 
 // e2eStartClock is e2eStart with the trigger's clock injected, for the presence hold and the
 // backlog (SPEC-0040 REQ-6): a test decides "Saturday" rather than waiting for it.
-func e2eStartClock(t *testing.T, st *store.Store, send func(context.Context, Relay, int) (int, error), now func() time.Time) *e2eRelay {
+func e2eStartClock(t *testing.T, st *store.Store, send func(context.Context, Relay, int) (int, error), now func() time.Time, queue ...int) *e2eRelay {
 	t.Helper()
+	queueSize := 16
+	if len(queue) > 0 {
+		queueSize = queue[0]
+	}
 	e := &e2eRelay{st: st, relays: make(chan Relay, 64)}
 	w := New(Options{
 		Sender: &fakeSender{fn: func(ctx context.Context, r Relay, attempt int) (int, error) {
@@ -118,7 +122,7 @@ func e2eStartClock(t *testing.T, st *store.Store, send func(context.Context, Rel
 			}
 			return 200, nil
 		}},
-		QueueSize: 16, Workers: 2, AttemptTimeout: time.Second, Backoff: []time.Duration{5 * time.Millisecond, 5 * time.Millisecond},
+		QueueSize: queueSize, Workers: 2, AttemptTimeout: time.Second, Backoff: []time.Duration{5 * time.Millisecond, 5 * time.Millisecond},
 	})
 	e.tr = NewTrigger(TriggerOptions{Store: st, Worker: w, ClaimTTL: 2 * time.Second, Now: now})
 	st.AddTodoReadyHook(e.tr.OnTodoReady)

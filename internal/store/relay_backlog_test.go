@@ -14,7 +14,7 @@ import (
 )
 
 // RelayBacklogTodos lists exactly the push-eligible pending todos of the endpoint, oldest first,
-// and charges nothing; an unverified delivery's todo, a claimed one and another endpoint's are not
+// whole rows with their payloads, and charges nothing; an unverified delivery's todo, a claimed one and another endpoint's are not
 // in it. (A quarantined row is covered by TestQuarantineDefaultFilterCoversEveryTodoMethod.)
 func TestRelayBacklogTodosListsThePushEligiblePending(t *testing.T) {
 	s, ctx := testStore(t)
@@ -32,8 +32,11 @@ func TestRelayBacklogTodosListsThePushEligiblePending(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	if len(got) != 1 || got[0].ID != first.ID || got[0].Queue != digestQueue || got[0].Title != "first" {
+	if len(got) != 1 || got[0].ID != first.ID || got[0].Queue != digestQueue || got[0].Title != "first" || got[0].EndpointID != ep {
 		t.Fatalf("backlog = %+v; want only %s, and not the unverified todo %s", got, first.ID, unverified.ID)
+	}
+	if string(got[0].Payload) != string(first.Payload) {
+		t.Fatalf("the listed todo lost its payload: %q", got[0].Payload)
 	}
 	if a, _ := ringRow(t, s, ctx, first.ID); a != 0 {
 		t.Fatalf("listing charged a ring attempt (%d)", a)
