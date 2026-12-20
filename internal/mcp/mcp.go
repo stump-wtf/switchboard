@@ -264,6 +264,10 @@ type Handler struct {
 
 	idleTimeout time.Duration
 
+	// now is the clock the presence self verbs decide with (presence_verbs.go); tests replace it.
+	// Nil reads as time.Now.
+	now func() time.Time
+
 	// streamKeepAlive overrides defaultStreamKeepAlive: the gap between keep-alive comments on an
 	// idle standalone notification stream (keepalive.go). Nil reads as the default, and it is read
 	// per request so opening a stream never races the install.

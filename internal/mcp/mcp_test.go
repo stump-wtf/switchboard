@@ -740,9 +740,10 @@ func TestHandshake(t *testing.T) {
 		t.Fatal("tools capability not advertised")
 	}
 
-	// tools/list advertises exactly the endpoint's allowlisted verbs (SPEC-0014 REQ "Agent Tool
-	// Surface over MCP") — this endpoint was vended with list_todos + claim only, and list_todos
-	// implies get_todo (SPEC-0034 REQ-8).
+	// tools/list advertises the endpoint's allowlisted verbs (SPEC-0014 REQ "Agent Tool Surface
+	// over MCP") — this endpoint was vended with list_todos + claim only, and list_todos implies
+	// get_todo (SPEC-0034 REQ-8) — plus the three presence self verbs every session holds
+	// whatever its grant (SPEC-0022 REQ "Self Verbs Are Unscoped").
 	tools, err := cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
@@ -752,7 +753,7 @@ func TestHandshake(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	sort.Strings(names)
-	if want := []string{"claim", "get_todo", "list_todos"}; !slices.Equal(names, want) {
+	if want := []string{"claim", "clock_in", "clock_out", "get_todo", "list_todos", "presence"}; !slices.Equal(names, want) {
 		t.Fatalf("advertised tools = %v, want %v", names, want)
 	}
 
