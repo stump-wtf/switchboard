@@ -414,3 +414,71 @@ func TestMarkDigestRungMarksOnlyTheCountedPendingRows(t *testing.T) {
 		t.Fatalf("malformed scope: %d rows, %v", len(summary), err)
 	}
 }
+
+// The reconnect digest counts only what nobody has surfaced in its window (#467, SPEC-0022 REQ
+// "Clock-In Digest" scenarios "Reconnect after a night off" and "Reconnect loop"). A todo marked
+// by a clock-in digest, or rung by a doorbell, since the window opened is left out — so a
+// returning endpoint is not told the same backlog twice — while a never-rung todo and one last
+// surfaced before the window both count. And once the reconnect digest's own mark is written, the
+// attach catch-up that follows it on the same stream finds nothing to ring (scenario "Reconnect
+// digest replaces individual rings"): a marked row is inside the attach ring's cooldown.
+func TestPendingReconnectTodosSummaryCountsOnlyTheUnsurfaced(t *testing.T) {
+	s, ctx := testStore(t)
+	ep := seedEndpoint(t, s, ctx, "presence-reconnect", digestQueue)
+
+	night := []Todo{seedDigestTodo(t, s, ctx, ep, "night-1", true), seedDigestTodo(t, s, ctx, ep, "night-2", true),
+		seedDigestTodo(t, s, ctx, ep, "night-3", true)}
+	ids := []string{night[0].ID, night[1].ID, night[2].ID}
+
+	// Nobody attached all night: everything counts, whatever the window.
+	window := 10 * time.Minute
+	if got, err := s.PendingReconnectTodosSummary(ctx, ep, time.Now().Add(-window)); err != nil || len(got) != 3 {
+		t.Fatalf("night's backlog: %d rows, %v; want 3", len(got), err)
+	}
+	if got, err := s.PendingReconnectTodosSummary(ctx, ep, time.Now()); err != nil || len(got) != 3 {
+		t.Fatalf("never-rung todos with a window at now: %d rows, %v; want 3", len(got), err)
+	}
+
+	// The clock-in digest summarized two of them a minute ago; the third was rung two hours ago.
+	clockIn := time.Now().Truncate(time.Microsecond)
+	if n, err := s.MarkDigestRung(ctx, ep, ids[:2], clockIn); err != nil || n != 2 {
+		t.Fatalf("clock-in mark: %d rows, %v", n, err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE todos SET ring_attempts = 1, last_ringed_at = now() - interval '2 hours' WHERE id = $1`, ids[2]); err != nil {
+		t.Fatalf("ring the third: %v", err)
+	}
+	since := clockIn.Add(-time.Minute) // the window opened before the clock-in digest
+	got, err := s.PendingReconnectTodosSummary(ctx, ep, since)
+	if err != nil || len(got) != 1 || got[0].ID != ids[2] {
+		t.Fatalf("reconnect summary = %+v, %v; want only the todo the clock-in digest did not summarize", got, err)
+	}
+	if all, err := s.PendingDoorbellTodosSummary(ctx, ep); err != nil || len(all) != 3 {
+		t.Fatalf("the clock-in summary changed: %d rows, %v; want 3", len(all), err)
+	}
+	// A window that opened after every surfacing: the whole backlog counts again, once.
+	if got, err = s.PendingReconnectTodosSummary(ctx, ep, clockIn.Add(time.Second)); err != nil || len(got) != 3 {
+		t.Fatalf("window after every surfacing: %+v, %v; want 3", got, err)
+	}
+	// A window opening exactly at a surfacing leaves that todo out: strictly older counts.
+	if got, err = s.PendingReconnectTodosSummary(ctx, ep, clockIn); err != nil || len(got) != 1 || got[0].ID != ids[2] {
+		t.Fatalf("window at the mark: %+v, %v; want only the third", got, err)
+	}
+
+	// The reconnect digest goes out and marks what it counted, at the digest time.
+	at := time.Now().Truncate(time.Microsecond)
+	if n, err := s.MarkDigestRung(ctx, ep, []string{ids[2]}, at); err != nil || n != 1 {
+		t.Fatalf("reconnect mark: %d rows, %v", n, err)
+	}
+	if rung, err := s.RingOnAttach(ctx, ep, []string{digestQueue}); err != nil || len(rung) != 0 {
+		t.Fatalf("the attach catch-up rang %d todo(s) the digest just summarized (%v)", len(rung), err)
+	}
+	if attempts, _ := ringRow(t, s, ctx, ids[2]); attempts != 1 {
+		t.Fatalf("the attach catch-up spent a ring on a summarized todo: attempts = %d", attempts)
+	}
+	if got, err = s.PendingReconnectTodosSummary(ctx, ep, at.Add(-window)); err != nil || len(got) != 0 {
+		t.Fatalf("after the reconnect digest: %+v, %v; want nothing unsummarized", got, err)
+	}
+	if malformed, err := s.PendingReconnectTodosSummary(ctx, "not-an-endpoint", since); err != nil || len(malformed) != 0 {
+		t.Fatalf("malformed scope: %d rows, %v", len(malformed), err)
+	}
+}
