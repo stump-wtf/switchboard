@@ -101,6 +101,13 @@ type e2eRelay struct {
 // e2eStart subscribes a trigger to st's ready hook, beside whatever is already there.
 func e2eStart(t *testing.T, st *store.Store, send func(context.Context, Relay, int) (int, error)) *e2eRelay {
 	t.Helper()
+	return e2eStartClock(t, st, send, nil)
+}
+
+// e2eStartClock is e2eStart with the trigger's clock injected, for the presence hold and the
+// backlog (SPEC-0040 REQ-6): a test decides "Saturday" rather than waiting for it.
+func e2eStartClock(t *testing.T, st *store.Store, send func(context.Context, Relay, int) (int, error), now func() time.Time) *e2eRelay {
+	t.Helper()
 	e := &e2eRelay{st: st, relays: make(chan Relay, 64)}
 	w := New(Options{
 		Sender: &fakeSender{fn: func(ctx context.Context, r Relay, attempt int) (int, error) {
@@ -113,7 +120,7 @@ func e2eStart(t *testing.T, st *store.Store, send func(context.Context, Relay, i
 		}},
 		QueueSize: 16, Workers: 2, AttemptTimeout: time.Second, Backoff: []time.Duration{5 * time.Millisecond, 5 * time.Millisecond},
 	})
-	e.tr = NewTrigger(TriggerOptions{Store: st, Worker: w, ClaimTTL: 2 * time.Second})
+	e.tr = NewTrigger(TriggerOptions{Store: st, Worker: w, ClaimTTL: 2 * time.Second, Now: now})
 	st.AddTodoReadyHook(e.tr.OnTodoReady)
 	go e.tr.Run(context.Background())
 	t.Cleanup(e.tr.Stop)
@@ -136,7 +143,7 @@ func (e *e2eRelay) assertNoRelay(t *testing.T) {
 	t.Helper()
 	select {
 	case r := <-e.relays:
-		t.Fatalf("unexpected relay for todo %s", r.TodoID)
+		t.Fatalf("unexpected relay for todo %s carrying %T", r.TodoID, r.Work)
 	case <-time.After(300 * time.Millisecond):
 	}
 }
