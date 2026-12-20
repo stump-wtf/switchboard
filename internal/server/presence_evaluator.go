@@ -1,0 +1,144 @@
+package server
+
+// The presence evaluator as it runs on an instance (SPEC-0022 REQ "Clock-In Digest", issue #466).
+//
+// presence.Evaluate is pure: given the stored rows and a clock it claims the transitions that are
+// due. This file is when it runs —
+//
+//   - on a ticker, at least every presence.MinEvaluateInterval, so a shift start or an override
+//     expiry that nobody triggered is still detected;
+//   - at once, on every instance, after any presence write: each write notifies endpoint_presence
+//     with the endpoint id, and every instance's listener answers it by evaluating that endpoint.
+//
+// Several instances therefore evaluate the same endpoint at the same moment, which is the point:
+// the claim is a conditional row update, exactly one of them wins, and only the winner acts here.
+// An evaluation already running for an endpoint is not started again; the next tick covers it.
+//
+// Every claimed transition is logged with the endpoint slug, old and new presence and who changed
+// it (SPEC-0022 REQ "Presence Error Handling and Audit"). A return is handed to onIn, which
+// delivers this instance's digest; an instance hearing the transition's broadcast does the same,
+// so the claimant and its neighbours each send at most one.
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/stump-wtf/switchboard/internal/presence"
+	"github.com/stump-wtf/switchboard/internal/store"
+)
+
+// presenceEvaluator runs the transition evaluator on one instance.
+type presenceEvaluator struct {
+	store presence.TransitionStore
+	log   *slog.Logger
+	// onIn receives each transition this instance claimed whose endpoint came back in.
+	onIn func(presence.Transition)
+
+	mu      sync.Mutex
+	rushing map[string]bool // endpoints with an evaluation in flight
+}
+
+func newPresenceEvaluator(st presence.TransitionStore, log *slog.Logger, onIn func(presence.Transition)) *presenceEvaluator {
+	return &presenceEvaluator{store: st, log: log, onIn: onIn, rushing: map[string]bool{}}
+}
+
+// sweep is one periodic pass: every candidate endpoint, once.
+func (e *presenceEvaluator) sweep(ctx context.Context) {
+	claimed, err := presence.EvaluateAll(ctx, e.store, time.Now())
+	if err != nil {
+		e.log.Warn("presence evaluator", "err", err)
+		return
+	}
+	e.announce(claimed)
+}
+
+// evaluateOne is the immediate evaluation after a presence write named endpointID. It never
+// queues behind another evaluation of the same endpoint and never blocks the listener.
+func (e *presenceEvaluator) evaluateOne(endpointID string) {
+	e.mu.Lock()
+	if e.rushing[endpointID] {
+		e.mu.Unlock()
+		return
+	}
+	e.rushing[endpointID] = true
+	e.mu.Unlock()
+	go func() {
+		defer func() {
+			e.mu.Lock()
+			delete(e.rushing, endpointID)
+			e.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), presenceEvaluateTimeout)
+		defer cancel()
+		claimed, err := presence.EvaluateEndpoint(ctx, e.store, time.Now(), endpointID)
+		if err != nil {
+			e.log.Warn("presence evaluator", "endpoint_id", endpointID, "err", err)
+			return
+		}
+		e.announce(claimed)
+	}()
+}
+
+// announce logs each transition this instance claimed and hands a return to the digest.
+func (e *presenceEvaluator) announce(claimed []presence.Transition) {
+	for _, t := range claimed {
+		e.log.Info("endpoint presence changed", "slug", t.Slug, "endpoint_id", t.EndpointID,
+			"from", t.From, "to", t.To, "source", t.ChangedBy, "reason", t.Reason)
+		if t.To == presence.In && e.onIn != nil {
+			e.onIn(t)
+		}
+	}
+}
+
+// presenceEvaluateTimeout bounds one evaluation, including the digest the claimant sends.
+const presenceEvaluateTimeout = 30 * time.Second
+
+// runPresenceEvaluator is the periodic loop: one pass per interval until ctx ends.
+// Governing: SPEC-0022 REQ "Clock-In Digest" (a periodic evaluation at least every 30 seconds).
+func runPresenceEvaluator(ctx context.Context, e *presenceEvaluator, interval time.Duration) {
+	e.sweep(ctx) // once at startup: an override may have ended while this instance was down
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			sctx, cancel := context.WithTimeout(ctx, presenceEvaluateTimeout)
+			e.sweep(sctx)
+			cancel()
+		}
+	}
+}
+
+// onPresenceNotification is what an instance does with one payload on endpoint_presence.
+//
+// A bare endpoint id is a presence write, on this or any instance: refresh the cached inputs
+// (the doorbell hold, SPEC-0022 REQ-5), then evaluate that endpoint now.
+//
+// "<id>|<to>|<changed_at>|<reason>" (store.PresenceTransitionPayload) is a claimed
+// transition's broadcast, sent by the claimant alone: refresh, and on a return deliver this
+// instance's digest for it. The claimant hears its own broadcast too, after delivering on
+// claiming; the handler keeps that to one digest.
+func onPresenceNotification(ctx context.Context, payload string, mcph presenceHandler, e *presenceEvaluator) {
+	endpointID, transition, ok := store.ParsePresenceTransitionPayload(payload)
+	if !ok {
+		return // not a payload this version wrote: nothing to act on
+	}
+	mcph.RefreshPresence(ctx, endpointID)
+	if transition == nil {
+		e.evaluateOne(endpointID)
+		return
+	}
+	if transition.To == presence.In {
+		mcph.DeliverDigest(*transition)
+	}
+}
+
+// presenceHandler is the MCP handler's surface the presence channel drives.
+type presenceHandler interface {
+	RefreshPresence(ctx context.Context, endpointIDs ...string)
+	DeliverDigest(t presence.Transition)
+}

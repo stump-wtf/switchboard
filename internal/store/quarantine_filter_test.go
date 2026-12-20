@@ -358,6 +358,26 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			}
 			return nil
 		},
+		"PendingDoorbellTodosSummary": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			got, err := s.PendingDoorbellTodosSummary(ctx, ep)
+			if err != nil {
+				return fmt.Errorf("PendingDoorbellTodosSummary: %v", err)
+			}
+			for _, d := range got {
+				if d.ID == id {
+					return fmt.Errorf("PendingDoorbellTodosSummary counted the held todo")
+				}
+			}
+			return nil
+		},
+		"MarkDigestRung": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			if n, err := s.MarkDigestRung(ctx, ep, []string{id}, time.Now()); err != nil || n != 0 {
+				return fmt.Errorf("MarkDigestRung marked %d rows (%v); a held todo is never summarized", n, err)
+			}
+			return nil
+		},
 		"PendingDoorbellTodosByQueue": func(t *testing.T) error {
 			id := f.seedHeld(t, "pending")
 			got, err := s.PendingDoorbellTodosByQueue(ctx, QueueQuarantine, 200)
