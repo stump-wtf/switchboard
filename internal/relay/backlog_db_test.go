@@ -547,3 +547,45 @@ func TestE2EReFireIsCappedOldestFirst(t *testing.T) {
 		}
 	}
 }
+
+// TestE2EToDoPastTheCapWaitsForTheNextClockIn: a todo past MaxBacklogTodos is not lost from
+// push. It is not relayed by the transition that capped it, and nothing else reaches it — it was
+// never staged, so no retry or lease expiry re-fires it — but the endpoint's next claimed
+// out-to-in transition relays it. A second sweep with no departure in between sends nothing.
+func TestE2EToDoPastTheCapWaitsForTheNextClockIn(t *testing.T) {
+	pool, ctx := e2ePool(t)
+	st := store.New(pool)
+	_, _, peer := e2eEndpoint(t, ctx, st, "cap-again-peer", true)
+	if _, err := st.SetEndpointOverride(ctx, peer, store.Override{Presence: presence.Out, By: store.PresenceByAgent}); err != nil {
+		t.Fatalf("override out: %v", err)
+	}
+	e := e2eStartClock(t, st, nil, nil, MaxBacklogTodos+2)
+	clockedOut(t, ctx, st, peer, time.Now())
+	var want []string
+	for i := 0; i < MaxBacklogTodos+2; i++ {
+		want = append(want, create(t, ctx, st, peer, fmt.Sprintf("cap2-%03d", i), true).ID)
+	}
+	left := want[MaxBacklogTodos:]
+	if _, err := st.ClearEndpointOverride(ctx, peer); err != nil {
+		t.Fatalf("clock in: %v", err)
+	}
+	e.tr.RelayBacklog(ctx, mustClockIn(t, ctx, st, peer, time.Now()))
+	assertIDs(t, relayIDs(waitForRelays(t, e, MaxBacklogTodos)), want[:MaxBacklogTodos])
+	for _, id := range left {
+		if td := todoState(t, ctx, st, peer, id); td.State != "pending" || td.Owner != "" {
+			t.Fatalf("a todo past the cap is %s/%q; want pending and unclaimed", td.State, td.Owner)
+		}
+	}
+	// Out again and back: the next claimed return relays exactly what the cap left behind.
+	if _, err := st.SetEndpointOverride(ctx, peer, store.Override{Presence: presence.Out, By: store.PresenceByAgent}); err != nil {
+		t.Fatalf("override out again: %v", err)
+	}
+	clockedOut(t, ctx, st, peer, time.Now())
+	if _, err := st.ClearEndpointOverride(ctx, peer); err != nil {
+		t.Fatalf("clock in again: %v", err)
+	}
+	e.tr.RelayBacklog(ctx, mustClockIn(t, ctx, st, peer, time.Now()))
+	assertIDs(t, relayIDs(waitForRelays(t, e, len(left))), left)
+	assertClaimedByRelay(t, ctx, st, peer, left)
+	e.assertNoRelay(t)
+}
