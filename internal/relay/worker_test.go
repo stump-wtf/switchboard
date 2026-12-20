@@ -412,6 +412,7 @@ func TestNewDefaults(t *testing.T) {
 	if !newMessageIDMatcher(newMessageID()) {
 		t.Error("message id is not msg_ plus a 26-character ULID")
 	}
+	TestMessageIDsAreUniquePerRelay(t)
 }
 
 func newMessageIDMatcher(id string) bool {
@@ -603,5 +604,31 @@ func TestWorkerStopBoundsTheDrain(t *testing.T) {
 	}
 	if bounded == nil || bounded["undrained"].(float64) != 4 || bounded["timeout_ms"].(float64) != 300 {
 		t.Fatalf("drain line = %v, want 4 undrained of 6", bounded)
+	}
+}
+
+// TestMessageIDsAreUniquePerRelay checks the property SPEC-0040 REQ-2 leans on: the message id of
+// one relay differs from another's, while the time prefix is really the time. A mint that kept only
+// the lowest 5 bits (one character, 32 possible ids) failed here on every run, where two relays
+// collided only now and then.
+func TestMessageIDsAreUniquePerRelay(t *testing.T) {
+	seen := make(map[string]struct{}, 256)
+	for i := 0; i < 256; i++ {
+		id := newMessageID()
+		if !newMessageIDMatcher(id) {
+			t.Fatalf("message id %q is not msg_ plus a 26-character ULID", id)
+		}
+		if _, dup := seen[id]; dup {
+			t.Fatalf("message id %q minted twice in %d relays", id, i+1)
+		}
+		seen[id] = struct{}{}
+		// The first 10 characters carry the millisecond time, the last 16 the 80 random bits:
+		// neither may be all zeros.
+		if strings.Trim(id[4:14], "0") == "" {
+			t.Fatalf("message id %q carries no time", id)
+		}
+		if strings.Trim(id[14:], "0") == "" {
+			t.Fatalf("message id %q carries no random bits", id)
+		}
 	}
 }

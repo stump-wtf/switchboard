@@ -441,7 +441,7 @@ func newMessageID() string {
 	out := make([]byte, 26)
 	mask := big.NewInt(31)
 	for i := 25; i >= 0; i-- {
-		out[i] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[n.And(n, mask).Int64()]
+		out[i] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[new(big.Int).And(n, mask).Int64()]
 		n.Rsh(n, 5)
 	}
 	return "msg_" + string(out)
