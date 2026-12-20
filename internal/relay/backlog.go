@@ -1,108 +1,65 @@
 package relay
 
-// The clock-in backlog relay (SPEC-0040 REQ-6 "Presence"). While a peer endpoint is effectively
-// `out` its relays are held (claim.go) and its todos stay `pending`. When the endpoint comes back
-// `in`, ONE relay tells the peer everything that waited, instead of one relay per todo.
+// The clock-in re-fire (SPEC-0040 REQ-6 "Presence"). While a peer endpoint is effectively `out`
+// its relays are held (claim.go) and its todos stay `pending`. When the endpoint comes back `in`,
+// each push-eligible pending todo is relayed exactly as if it had just become ready: one relay
+// per todo, through the single-relay path, with its full payload, its own stable message id and
+// its own callback. There is no covering message — a peer must be able to work what it is sent
+// (ADR-0060: the work rides in the message), and a list of identifiers is not work.
 //
-// Who sends it is not decided here. The instance that claimed the out-to-in transition — the same
-// conditional presence_seen update that decides the SPEC-0022 digest (store.ClaimPresenceTransition,
-// presence.Evaluate) — is the only one that calls RelayBacklog, so a transition produces one
-// backlog relay per peer across all instances and after a restart, with no second detector and no
-// process state. A claimant that dies between the claim and the send loses that backlog, like a
-// lost digest: at-most-once, and the todos are still `pending` and claimable by pull.
+// Who fires them is not decided here. The instance that claimed the out-to-in transition — the
+// same conditional presence_seen update that decides the SPEC-0022 digest
+// (store.ClaimPresenceTransition, presence.Evaluate) — is the only one that calls RelayBacklog,
+// so a transition produces its relays once per peer across all instances and after a restart,
+// with no second detector and no process state. A claimant that dies between the claim and the
+// re-fire loses that pass: at-most-once, like a lost digest, and the todos are still `pending`
+// and claimable by pull.
 //
-// The relay-held claim, for a backlog: each todo is claimed on the peer's behalf BEFORE the send,
-// exactly as a single relay's is, and the message is built from exactly the todos that were
-// claimed. That keeps the state machine honest in both directions — the peer's frames (REQ-3)
-// apply under the relay's claim as for any single relay, and no claim is ever held for a todo the
-// peer was not told about, because a todo that could not be claimed is simply not in the message.
-// A backlog that is not delivered (queue full, every attempt failed, abandoned at shutdown) gives
-// every claim back, as a single relay gives back its one.
-//
-// Each item carries its own callback, so a frame for one todo of a backlog resolves to that todo
-// alone through the unchanged callback route: a `failed` frame fails that todo under the retry
-// backoff (its retry re-fires as a single relay, REQ-1) and leaves its siblings untouched.
+// What a re-fired todo meets is exactly what a freshly ready one meets, because it takes the same
+// path: RelayBacklog only parks the todos on the staging queue, and prepare (claim.go) re-reads
+// the peer, re-applies the presence hold at the instant it runs, claims the todo on the peer's
+// behalf and hands the relay to the delivery worker. So the relay-held claim stays honest without
+// a second copy of the rule: a todo that cannot be claimed is sent for by nobody, nothing is sent
+// to an endpoint that is `out` again, and an undelivered relay gives its claim back.
 //
 // Governing: ADR-0060 ("Presence"), SPEC-0040 REQ-6, REQ-1; SPEC-0022 REQ "Clock-In Digest".
 
 import (
 	"context"
 	"errors"
-	"fmt"
-	"strings"
-	"time"
 
-	"github.com/stump-wtf/switchboard/internal/lease"
 	"github.com/stump-wtf/switchboard/internal/presence"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
 
-// MaxBacklogTodos is how many todos one backlog relay names: the oldest. With titles cut at 200
-// characters the request stays a few tens of KiB, well inside the body bounds REQ-2 works with
-// (64 KiB read of a response, 256 KiB of a callback frame). Todos past the bound are left
-// `pending`, unclaimed and claimable by pull, and a warning names how many.
+// MaxBacklogTodos is how many todos one claimed transition re-fires: the oldest. It bounds the
+// burst a long absence produces on the peer and on this instance's queues. The rest stay
+// `pending`, unclaimed and claimable by pull; they are picked up by the endpoint's next claimed
+// out-to-in transition, or by any regular relay path that reaches them (a todo pulled and
+// re-queued by lease expiry or retry re-fires under REQ-1). A warning names how many were left.
 const MaxBacklogTodos = 50
 
-// Backlog is the work a clock-in backlog relay carries: the transition that produced it, and the
-// todos it covers — only what the peer needs to tell them apart, never a payload or work order.
-type Backlog struct {
-	// Reason is the digest reason of the return (presence.Reason*): clock_in, operator,
-	// shift_start or override_end.
-	Reason string
-	// ChangedAt is the instant identifying the transition (presence.Transition.ChangedAt).
-	ChangedAt time.Time
-	// Items are the claimed todos, oldest first.
-	Items []BacklogItem
-}
-
-// BacklogItem is one todo a backlog names. Token is that todo's own per-relay callback token
-// (REQ-3): never serialized into the data part as a token, never logged; the sender renders it
-// into the item's callback URL.
-type BacklogItem struct {
-	TodoID  string
-	Queue   string
-	Title   string
-	Attempt int
-	Token   string
-}
-
-// Todos lists every todo id the relay r holds a claim on: its own, and a backlog's items.
-func Todos(r Relay) []string {
-	b, ok := r.Work.(Backlog)
-	if !ok {
-		if r.TodoID == "" {
-			return nil
-		}
-		return []string{r.TodoID}
-	}
-	ids := make([]string, 0, len(b.Items))
-	for _, it := range b.Items {
-		ids = append(ids, it.TodoID)
-	}
-	return ids
-}
-
-// BacklogStore is the store slice the backlog relay needs on top of TriggerStore. *store.Store
+// BacklogStore is the store slice the re-fire needs on top of TriggerStore. *store.Store
 // satisfies it.
 type BacklogStore interface {
 	TriggerStore
 	// RelayBacklogTodos lists the endpoint's push-eligible pending todos, oldest first.
-	RelayBacklogTodos(ctx context.Context, endpointID string, limit int) ([]store.BacklogTodo, error)
+	RelayBacklogTodos(ctx context.Context, endpointID string, limit int) ([]store.Todo, error)
 }
 
-// RelayBacklog sends the clock-in backlog relay for a return THIS instance claimed: `tr` is a
-// transition with To == "in" that the caller won through store.ClaimPresenceTransition (through
-// presence.Evaluate). A caller that did not win it must not call this, because the claim is what
-// makes the relay single; a second call for one transition would be a second backlog relay.
+// RelayBacklog re-fires the relays held while the endpoint was out, for a return THIS instance
+// claimed: `tr` is a transition with To == "in" that the caller won through
+// store.ClaimPresenceTransition (through presence.Evaluate). A caller that did not win it must not
+// call this, because the claim is what makes the pass single; a second call for one transition
+// would be a second pass.
 //
 // It does nothing, and sends nothing, for: an endpoint that is not a live peer or whose relay is
-// disabled (REQ-5), a peer that ignores presence (REQ-1 already relayed it — and it never gets a
-// backlog), an endpoint that is `out` again by the time this runs, and one with no push-eligible
-// pending todo. An endpoint whose todos were all claimed elsewhere (pulled by a session) has no
-// items and so no relay: nothing is sent for a todo that is somebody else's.
+// disabled (REQ-5), a peer that ignores presence (REQ-1 already relayed its todos as they came),
+// and one with no push-eligible pending todo. The presence hold is not re-applied here: the
+// todos take the single-relay path, which applies it when it runs.
 //
-// The read, the claims and the hand-off are off the ingest path and bounded by ctx; only the
-// Enqueue is on it, and it never blocks (REQ-4).
+// The read is off the ingest path and bounded by ctx. Parking never blocks (REQ-4): a staging
+// queue with no room sheds the todo, counted as a dropped relay, and the todo is untouched.
 func (t *Trigger) RelayBacklog(ctx context.Context, tr presence.Transition) {
 	if t.opts.Worker == nil || tr.EndpointID == "" || tr.To != presence.In {
 		return
@@ -112,14 +69,11 @@ func (t *Trigger) RelayBacklog(ctx context.Context, tr presence.Transition) {
 		t.log.Warn("agent relay: backlog not supported by store", "endpoint", tr.EndpointID)
 		return
 	}
-	t.backlog(ctx, bs, tr)
-}
-
-// backlog is RelayBacklog once the store is known to list backlog todos.
-func (t *Trigger) backlog(ctx context.Context, bs BacklogStore, tr presence.Transition) {
+	// Is it a peer at all, and one that has not opted out? One read, so an `mcp` endpoint or a
+	// return that REQ-1 already served costs nothing more.
 	peer, err := bs.RelayPeer(ctx, tr.EndpointID)
 	if errors.Is(err, store.ErrNotFound) {
-		return // not a peer, or a peer the relay disabled: no relay, so no backlog
+		return // not a peer, or a peer the relay disabled
 	}
 	if err != nil {
 		if ctx.Err() == nil {
@@ -128,82 +82,28 @@ func (t *Trigger) backlog(ctx context.Context, bs BacklogStore, tr presence.Tran
 		return
 	}
 	if peer.IgnorePresence {
-		return // REQ-1 alone governs this peer: its todos were relayed as they came (REQ-6)
+		return // REQ-6: REQ-1 alone governs this peer, and it never gets a re-fire
 	}
-	// The transition was claimed, but the endpoint may have gone `out` again before this ran (an
-	// override, a shift end). Its todos wait for the next return; nothing is sent to a peer that
-	// is out. Undecidable holds too, as the single relay's hold does.
-	if held, herr := peer.Held(t.now()); held || herr != nil {
-		t.log.Warn("agent relay: backlog skipped", "endpoint", tr.EndpointID, "held", held, "err", herr)
-		return
-	}
-	todos, err := bs.RelayBacklogTodos(ctx, tr.EndpointID, MaxBacklogTodos)
+	todos, err := bs.RelayBacklogTodos(ctx, tr.EndpointID, MaxBacklogTodos+1)
 	if err != nil {
 		if ctx.Err() == nil {
 			t.log.Error("agent relay: backlog read", "endpoint", tr.EndpointID, "err", err)
 		}
 		return
 	}
-	ttl := t.opts.ClaimTTL
-	if ttl <= 0 {
-		ttl = lease.TTL(0, peer.DefaultLeaseTTLSeconds)
-	}
-	b := Backlog{Reason: tr.Reason, ChangedAt: tr.ChangedAt}
-	for _, td := range todos {
-		claimed, _, cerr := bs.ClaimTodoWith(ctx, tr.EndpointID, td.ID, RelayClaimant,
-			store.ClaimOpts{TTL: ttl, Claimant: RelayClaimant})
-		if cerr != nil {
-			// ErrConflict (claimed by a session, terminal, interrupt) or ErrNotFound: not this
-			// relay's to tell the peer about. Left out of the message, and no claim is held.
-			if ctx.Err() == nil && !errors.Is(cerr, store.ErrConflict) && !errors.Is(cerr, store.ErrNotFound) {
-				t.log.Error("agent relay: backlog claim", "endpoint", tr.EndpointID, "todo", td.ID, "err", cerr)
-			}
-			continue
-		}
-		b.Items = append(b.Items, BacklogItem{
-			TodoID: td.ID, Queue: td.Queue, Title: td.Title, Attempt: claimed.Attempt, Token: newRelayToken(),
-		})
-	}
-	if len(b.Items) == 0 {
+	if len(todos) == 0 {
 		return
 	}
-	if len(todos) == MaxBacklogTodos {
-		t.log.Warn("agent relay backlog bounded", "endpoint", tr.EndpointID, "limit", MaxBacklogTodos)
+	if len(todos) > MaxBacklogTodos {
+		t.log.Warn("agent relay backlog bounded", "endpoint", tr.EndpointID, "fired", MaxBacklogTodos,
+			"left_pending", len(todos)-MaxBacklogTodos)
+		todos = todos[:MaxBacklogTodos]
 	}
-	r := Relay{PeerID: peer.AgentID, EndpointID: tr.EndpointID, TodoID: b.Items[0].TodoID,
-		Queue: b.Items[0].Queue, URL: peer.URL, Work: b}
 	t.log.Info("agent relay backlog", "peer", peer.AgentID, "endpoint", tr.EndpointID,
-		"todos", len(b.Items), "reason", tr.Reason)
-	if !t.opts.Worker.Enqueue(r) {
-		reason := "queue_full"
-		if t.opts.Worker.Stopped() {
-			reason = "shutdown"
-		}
-		t.releaseAll(r, reason)
+		"todos", len(todos), "reason", tr.Reason)
+	// Oldest first, each as a fresh `created` notice: the ready hook's own entrance, so what
+	// follows is the single relay's rule book and not a variant of it.
+	for _, td := range todos {
+		t.OnTodoReady(td, store.ReadyCreated)
 	}
-}
-
-// releaseAll gives back the claim of every todo relay r holds.
-func (t *Trigger) releaseAll(r Relay, reason string) {
-	for _, id := range Todos(r) {
-		t.release(Relay{PeerID: r.PeerID, EndpointID: r.EndpointID, TodoID: id}, reason)
-	}
-}
-
-// Text is the text part of a backlog relay: one line, count first, naming the queues.
-func (b Backlog) Text() string {
-	return fmt.Sprintf("%d todo(s) pending since this endpoint was clocked out: %s", len(b.Items), strings.Join(b.Queues(), ", "))
-}
-
-// Queues lists the backlog's queues once each, in first-seen order.
-func (b Backlog) Queues() []string {
-	var out []string
-	seen := map[string]bool{}
-	for _, it := range b.Items {
-		if !seen[it.Queue] {
-			seen[it.Queue] = true
-			out = append(out, it.Queue)
-		}
-	}
-	return out
 }

@@ -1,7 +1,7 @@
 package store
 
 // The agent relay's presence surface (SPEC-0040 REQ-6 "Presence", issue #651): the endpoint's
-// `ignore_presence` opt-out, and the pending todos a clock-in backlog relay covers.
+// `ignore_presence` opt-out, and the pending todos a claimed clock-in transition re-fires.
 //
 // The hold itself is one read: RelayPeer returns the endpoint's presence row and RelayPeer.Held
 // decides from it, through presence.Effective like every other presence answer — there is no
@@ -37,33 +37,22 @@ func (s *Store) SetEndpointIgnorePresenceForHuman(ctx context.Context, endpointI
 	return nil
 }
 
-// BacklogTodo is one push-eligible pending todo a clock-in backlog relay names (SPEC-0040 REQ-6):
-// its id, to claim it under and to tell the peer, its queue, and its title. The backlog carries
-// nothing else about the row — no payload, no work order — so nothing else leaves the store here.
-// Rows come back oldest first, so a bounded backlog covers the todos that waited longest.
-type BacklogTodo struct {
-	ID      string
-	Queue   string
-	Title   string
-	Attempt int
-}
-
 // RelayBacklogTodos lists the push-eligible pending todos of endpointID, oldest first, at most
-// limit: what a backlog relay covers. The predicate is PendingDoorbellTodosSummary's — the rows a
-// doorbell would ring for, under the SPEC-0011 sender gate — so a peer is told about exactly what
-// its return makes deliverable, and nothing that is paused (ADR-0048), quarantined or claimed.
-// Reading charges nothing: no ring attempt, no claim, no mark.
-func (s *Store) RelayBacklogTodos(ctx context.Context, endpointID string, limit int) ([]BacklogTodo, error) {
+// limit: the todos a claimed clock-in transition re-fires one relay each for. The predicate is
+// PendingDoorbellTodosSummary's — the rows a doorbell would ring for, under the SPEC-0011 sender
+// gate — so a peer is relayed exactly what its return makes deliverable, and nothing that is
+// paused (ADR-0048), quarantined or claimed. Whole rows, payload included: the relay carries the
+// work (ADR-0060). Reading charges nothing: no ring attempt, no claim, no mark.
+func (s *Store) RelayBacklogTodos(ctx context.Context, endpointID string, limit int) ([]Todo, error) {
 	if err := endpointScope(endpointID); err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
 		return nil, nil
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT t.id, t.queue, t.title, t.attempt FROM todos t
-		JOIN endpoints ep ON ep.id = t.endpoint_id AND ep.state = 'active'
+	rows, err := s.pool.Query(ctx, `SELECT `+todoCols+` FROM todos t
 		WHERE t.endpoint_id = $1
+		  AND EXISTS (SELECT 1 FROM endpoints ep WHERE ep.id = t.endpoint_id AND ep.state = 'active')
 		  AND t.state = 'pending' AND t.queue <> 'quarantine'
 		  AND t.event_id IS NOT NULL
 		  AND EXISTS (SELECT 1 FROM events ev WHERE ev.id = t.event_id AND (ev.verified OR ev.trust_mode = 'token'))
@@ -73,13 +62,13 @@ func (s *Store) RelayBacklogTodos(ctx context.Context, endpointID string, limit 
 		return nil, fmt.Errorf("store: relay backlog todos: %w", err)
 	}
 	defer rows.Close()
-	var out []BacklogTodo
+	var out []Todo
 	for rows.Next() {
-		var b BacklogTodo
-		if err := rows.Scan(&b.ID, &b.Queue, &b.Title, &b.Attempt); err != nil {
+		td, err := scanTodo(rows)
+		if err != nil {
 			return nil, fmt.Errorf("store: relay backlog todos: %w", err)
 		}
-		out = append(out, b)
+		out = append(out, td)
 	}
 	return out, rows.Err()
 }

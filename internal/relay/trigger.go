@@ -5,8 +5,8 @@ package relay
 // doorbell — same committed-transition seam (store.TodoReadyHook, SPEC-0024 REQ-6), same SPEC-0011
 // sender gate, since the store applies both before it fires the hook — branched on the todo's
 // endpoint transport marker: `mcp` rings the doorbell and produces nothing here, `a2a` is relayed
-// — unless the peer is clocked out, when the relay is held until the clock-in backlog (SPEC-0040
-// REQ-6, backlog.go).
+// — unless the peer is clocked out, when the relay is held until the claimed clock-in transition re-fires it
+// (SPEC-0040 REQ-6, backlog.go).
 //
 // It fires for `created` and `requeued` only. A doorbell heartbeat re-ring never reaches the ready
 // hook, `stalled` and `resumed` are not transitions, and a deduped redelivery or a todo leaving
@@ -71,7 +71,7 @@ type TriggerOptions struct {
 	ClaimTTL time.Duration
 	// CardRefresher checks the peer's card TTL before a relay dials it. Nil skips the check.
 	CardRefresher CardRefresher
-	// Now is the clock the presence hold and the clock-in backlog are decided at. Nil is time.Now.
+	// Now is the clock the presence hold is decided at. Nil is time.Now.
 	Now func() time.Time
 }
 

@@ -65,9 +65,7 @@ type Sender interface {
 	Send(ctx context.Context, r Relay, attempt int) (status int, err error)
 }
 
-// Relay is one logical delivery: one message/send for one todo transition to one peer — or, for
-// the clock-in backlog (SPEC-0040 REQ-6, backlog.go), one message/send naming several todos, with
-// Work a Backlog and TodoID and Queue the first item's. MessageID
+// Relay is one logical delivery: one message/send for one todo transition to one peer. MessageID
 // is stable across all attempts so the peer can dedup. URL is the peer's card url; it is given to
 // the Sender and never logged. Work is the work item the message carries, passed to the Sender
 // untouched. Token is the per-relay callback token (SPEC-0040 REQ-3): minted with MessageID, stable
@@ -94,11 +92,6 @@ type Delivery struct {
 	Status     *int   // the last HTTP status, nil when the attempt failed before a response
 	Result     string // the last attempt's result (Result*)
 	Err        error  // the last attempt's classified error; nil when delivered
-	// Held is every todo whose claim the relay held, its own TodoID first: one for a single
-	// relay, one per item for a clock-in backlog (SPEC-0040 REQ-6). It is how a caller that
-	// holds claims on the relay's behalf (REQ-1) gives back exactly those when it was not
-	// delivered.
-	Held []string
 }
 
 // Metrics is the SPEC-0040 REQ-7 counter seam; *metrics.Metrics satisfies it and is nil-safe.
@@ -356,7 +349,7 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 	if r.Token == "" {
 		r.Token = newRelayToken()
 	}
-	out := Delivery{PeerID: r.PeerID, EndpointID: r.EndpointID, TodoID: r.TodoID, MessageID: r.MessageID, Held: Todos(r)}
+	out := Delivery{PeerID: r.PeerID, EndpointID: r.EndpointID, TodoID: r.TodoID, MessageID: r.MessageID}
 	// betweenAttempts is set when an attempt failed with a retry pending: the relay has NOT
 	// failed, it was about to try again.
 	betweenAttempts := false

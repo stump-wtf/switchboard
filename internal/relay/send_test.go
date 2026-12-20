@@ -34,19 +34,17 @@ type sendStore struct {
 	auth   store.PeerAuthSecret
 	hashes []string
 	tasks  []string
-	todos  []string // the todo each token hash was written on
 }
 
 func (f *sendStore) RelayPeerAuth(context.Context, string) (store.PeerAuthSecret, error) {
 	return f.auth, nil
 }
 
-func (f *sendStore) SetRelayCallback(_ context.Context, _, id, tokenHash, taskID string) error {
+func (f *sendStore) SetRelayCallback(_ context.Context, _, _, tokenHash, taskID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hashes = append(f.hashes, tokenHash)
 	f.tasks = append(f.tasks, taskID)
-	f.todos = append(f.todos, id)
 	return nil
 }
 

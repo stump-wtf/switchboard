@@ -101,83 +101,6 @@ type dataPart struct {
 	Payload      json.RawMessage `json:"payload"`
 }
 
-// backlogItemPart is one todo a backlog names (SPEC-0040 REQ-6): its identifiers and title, its
-// attempt, and its own callback — the push config that todo's frames go to, so a frame for one
-// todo of a backlog resolves to that todo alone.
-type backlogItemPart struct {
-	TodoID        string `json:"todo_id"`
-	Queue         string `json:"queue"`
-	Title         string `json:"title"`
-	Attempt       int    `json:"attempt"`
-	CallbackURL   string `json:"callback_url"`
-	CallbackToken string `json:"callback_token"`
-}
-
-// backlogDataPart is a backlog relay's data part: count first, then the queues and the todos. No
-// payload, work order or routing trace rides it.
-type backlogDataPart struct {
-	Pending      int               `json:"pending"`
-	Queues       []string          `json:"queues"`
-	Reason       string            `json:"reason"`
-	ChangedAt    string            `json:"changed_at"`
-	MessageID    string            `json:"message_id"`
-	RelayAttempt int               `json:"relay_attempt"`
-	SentAt       string            `json:"sent_at"`
-	Todos        []backlogItemPart `json:"todos"`
-}
-
-// buildBacklogRequest is the one `message/send` a clock-in backlog relay puts on the wire
-// (SPEC-0040 REQ-6): a count-first text part, a data part naming every todo it covers, the stable
-// message id, and per-item callbacks.
-//
-// The top-level PushNotificationConfig is carried only when the backlog is a single todo. One
-// config cannot be right for several: a peer that honors only it would post every item's frames
-// against the first todo, and a `completed` frame for the last would close the first. So a
-// multi-todo backlog names each todo's callback on that item and carries none at the top level,
-// on purpose.
-func buildBacklogRequest(r Relay, s *Poster, attempt int, now time.Time) (*a2a.SendRequest, error) {
-	b, ok := r.Work.(Backlog)
-	if !ok || len(b.Items) == 0 {
-		return nil, fmt.Errorf("%w: backlog relay carries no todos", ErrPermanent)
-	}
-	data := backlogDataPart{
-		Queues: b.Queues(), Reason: b.Reason, ChangedAt: b.ChangedAt.UTC().Format(time.RFC3339),
-		MessageID: r.MessageID, RelayAttempt: attempt, SentAt: now.UTC().Format(time.RFC3339),
-	}
-	for _, it := range b.Items {
-		if it.Token == "" {
-			return nil, fmt.Errorf("%w: backlog item has no callback", ErrPermanent)
-		}
-		data.Todos = append(data.Todos, backlogItemPart{
-			TodoID: it.TodoID, Queue: it.Queue, Title: a2a.SummaryText(it.Title), Attempt: it.Attempt,
-			CallbackURL: s.CallbackURL(it.Token), CallbackToken: it.Token,
-		})
-	}
-	data.Pending = len(data.Todos)
-	encoded, err := json.Marshal(data)
-	if err != nil {
-		return nil, fmt.Errorf("%w: encode backlog", ErrPermanent)
-	}
-	req := &a2a.SendRequest{
-		JSONRPC: "2.0", ID: r.MessageID, Method: a2a.MethodSendMessage,
-		Params: a2a.SendParams{
-			Message: a2a.Message{
-				Role: a2a.RoleUser, MessageID: r.MessageID,
-				Parts: []a2a.Part{
-					{Kind: "text", Text: b.Text()},
-					{Kind: "data", Data: encoded},
-				},
-			},
-		},
-	}
-	if len(b.Items) == 1 {
-		req.Params.Configuration = &a2a.SendConfiguration{PushNotificationConfig: &a2a.PushNotificationConfig{
-			ID: r.MessageID, URL: data.Todos[0].CallbackURL, Token: b.Items[0].Token,
-		}}
-	}
-	return req, nil
-}
-
 // buildSendRequest is the one `message/send` a relay puts on the wire: the summary text part, the
 // work item data part, the stable message id, and the push config pointing at the callback.
 func buildSendRequest(r Relay, callbackURL string, attempt int, now time.Time) (*a2a.SendRequest, error) {
@@ -248,16 +171,11 @@ func (s *Poster) Send(ctx context.Context, r Relay, attempt int) (status int, er
 	if s.Validator == nil || s.Store == nil {
 		return 0, ErrRetryable
 	}
-	if _, isBacklog := r.Work.(Backlog); !isBacklog && (r.Token == "" || s.CallbackBaseURL == "") {
+	if r.Token == "" || s.CallbackBaseURL == "" {
 		// Without a callback the peer could never close the loop, so nothing is sent.
 		return 0, fmt.Errorf("%w: relay has no callback", ErrPermanent)
 	}
-	var reqBody *a2a.SendRequest
-	if _, isBacklog := r.Work.(Backlog); isBacklog {
-		reqBody, err = buildBacklogRequest(r, s, attempt, time.Now())
-	} else {
-		reqBody, err = buildSendRequest(r, s.CallbackURL(r.Token), attempt, time.Now())
-	}
+	reqBody, err := buildSendRequest(r, s.CallbackURL(r.Token), attempt, time.Now())
 	if err != nil {
 		return 0, err
 	}
@@ -334,14 +252,10 @@ func (s *Poster) post(ctx context.Context, r Relay, body *a2a.SendRequest) (int,
 	read, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
 	status := resp.StatusCode
 	if status >= 200 && status < 300 {
-		if _, isBacklog := r.Work.(Backlog); !isBacklog {
-			// A backlog's response Task id belongs to the batch, not to any one todo, so it is
-			// recorded on none; each todo's own id is what its item named.
-			if taskID := a2a.TaskIDFromSendResponse(read); taskID != "" {
-				if err := s.Store.SetRelayCallback(ctx, r.EndpointID, r.TodoID, "", taskID); err != nil {
-					// Advisory (design.md): the delivery stands; the callback is the source of truth.
-					return status, nil
-				}
+		if taskID := a2a.TaskIDFromSendResponse(read); taskID != "" {
+			if err := s.Store.SetRelayCallback(ctx, r.EndpointID, r.TodoID, "", taskID); err != nil {
+				// Advisory (design.md): the delivery stands; the callback is the source of truth.
+				return status, nil
 			}
 		}
 		return status, nil
@@ -350,18 +264,8 @@ func (s *Poster) post(ctx context.Context, r Relay, body *a2a.SendRequest) (int,
 }
 
 // recordCallbackToken writes the relay's callback token's hash on its todo before the dial, so a
-// callback that lands while the peer is still answering resolves. A backlog's callback is per
-// todo (SPEC-0040 REQ-6): each item's token is written on its own todo, and the relay's own token
-// — which no item carries — on none, so a frame for one of them resolves to that todo alone.
+// callback that lands while the peer is still answering resolves.
 func (s *Poster) recordCallbackToken(ctx context.Context, r Relay) error {
-	if b, ok := r.Work.(Backlog); ok {
-		for _, it := range b.Items {
-			if err := s.Store.SetRelayCallback(ctx, r.EndpointID, it.TodoID, cred.Hash(it.Token), ""); err != nil {
-				return fmt.Errorf("%w: record backlog callback token", ErrRetryable)
-			}
-		}
-		return nil
-	}
 	if r.Token == "" {
 		return nil
 	}

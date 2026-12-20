@@ -83,8 +83,8 @@ func (t *Trigger) prepare(ctx context.Context, n notice) {
 		}
 	}
 	// The presence hold (SPEC-0040 REQ-6): a peer that is effectively `out` is not relayed to. The
-	// todo is untouched — pending, unclaimed — and the clock-in transition's backlog relay
-	// (backlog.go) names it when the endpoint is back. Read off the row just resolved, decided
+	// todo is untouched — pending, unclaimed — and the claimed clock-in transition re-fires
+	// it (backlog.go) when the endpoint is back. Read off the row just resolved, decided
 	// by presence.Effective at this instant; an endpoint that ignores presence is never held. A
 	// presence that cannot be decided (a shift that no longer parses) holds too: relaying an
 	// endpoint that may be out is the one side this must not fail on.
@@ -143,9 +143,7 @@ func (t *Trigger) onDelivery(d Delivery) {
 	if d.Delivered {
 		return
 	}
-	for _, id := range d.Held {
-		t.release(Relay{PeerID: d.PeerID, EndpointID: d.EndpointID, TodoID: id}, d.Result)
-	}
+	t.release(Relay{PeerID: d.PeerID, EndpointID: d.EndpointID, TodoID: d.TodoID}, d.Result)
 }
 
 // recordOutcome reports a finished relay to its peer's health (SPEC-0040 REQ-5): a delivered one
@@ -185,9 +183,7 @@ func deliveryStatus(d Delivery) int {
 
 // onAbandon gives back the claim of a relay the worker dropped without an outcome at shutdown.
 func (t *Trigger) onAbandon(r Relay) {
-	for _, id := range Todos(r) {
-		t.release(Relay{PeerID: r.PeerID, EndpointID: r.EndpointID, TodoID: id}, "shutdown")
-	}
+	t.release(r, "shutdown")
 }
 
 // release returns a relay-held claim to pending, recording why on the attempt it opened. A release
@@ -243,7 +239,7 @@ func claimTTLFor(ctx context.Context, st peerReader, endpointID string, override
 }
 
 // now is the trigger's clock; nil is time.Now. It is a seam, not an option: the hold (REQ-6) and
-// the backlog (backlog.go) read the same instant a test decides.
+// the single-relay path a re-fired todo takes (backlog.go) read the same instant a test decides.
 func (t *Trigger) now() time.Time {
 	if t.opts.Now != nil {
 		return t.opts.Now()
