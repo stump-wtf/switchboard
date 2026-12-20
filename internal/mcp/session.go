@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/stump-wtf/switchboard/internal/store"
@@ -77,6 +78,11 @@ type mcpSession struct {
 	// makes a session able to receive a doorbell or a digest (issue #470, from the #667 review: a
 	// session with an in-flight POST attracted a digest that then failed to write and was dropped).
 	streams atomic.Int64
+	// streamErr is the last error the stream's socket gave a flush or a keep-alive write, or nil
+	// when the stream is healthy. The SDK's Write reports only its own write: the flush that
+	// pushes the frame to the socket is best-effort and its error is dropped there, so a frame
+	// that died at the socket would otherwise read as delivered (mcpSession.writeDigestFrame).
+	streamErr atomic.Pointer[streamError]
 	// lastSeen is the unix-nano timestamp of the last completed request, for idle expiry.
 	lastSeen atomic.Int64
 
@@ -164,6 +170,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 		// stop() runs when this request ends, so the ticker never outlives the stream.
 		// Governing: SPEC-0014 REQ "Channels Push over the HTTP Stream". (#44)
 		ka := newStreamKeepAliveWriter(w, h.streamKeepAliveInterval())
+		ka.onWriteErr = s.recordStreamErr
 		defer ka.stop()
 		w = &attachHook{ResponseWriter: ka, onHead: func() { go h.onStreamOpen(s) }}
 	case http.MethodPost:
@@ -190,6 +197,36 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 		s.inflight.Add(-1)
 	}()
 	s.transport.ServeHTTP(w, r)
+}
+
+// errDigestFlush answers a digest the transport accepted but the stream's socket did not take.
+var errDigestFlush = errors.New("mcp: digest dropped")
+
+// streamError is the streamErr payload: a pointer, so atomic.Pointer can hold one concrete type
+// and be cleared with nil.
+type streamError struct{ err error }
+
+// recordStreamErr notes that the stream's socket refused a write or a flush. Called by the
+// stream's response writer, from the goroutine that made the write.
+func (s *mcpSession) recordStreamErr(err error) { s.streamErr.Store(&streamError{err: err}) }
+
+// writeDigestFrame writes one digest to the session's stream and reports whether the stream
+// really took it. The SDK's answer covers its own Write; the flush that follows it is
+// best-effort in the SDK and its error is discarded there, so a frame that reached a dead socket
+// reported success and had its todos marked (issue #470). The stream's writer records every such
+// error on the session, so one raised by the flush inside this write fails the digest too: it is
+// then dropped unmarked, like any other failed write, and the sweep reaches its todos.
+//
+// The error is cleared before the write, under the pump's serial use of this session's digest
+// path, so a stale failure from an earlier frame cannot fail this one — though in practice a
+// stream whose socket refused a write is gone and its next frame fails on its own.
+func (h *Handler) writeDigestFrame(s *mcpSession, msg *jsonrpc.Request) error {
+	s.streamErr.Store(nil)
+	err := s.conn.Write(context.Background(), msg)
+	if failed := s.streamErr.Load(); err == nil && failed != nil {
+		err = fmt.Errorf("%w: the stream's flush failed: %w", errDigestFlush, failed.err)
+	}
+	return err
 }
 
 // streaming reports whether the session has an open standalone notification stream, which is the

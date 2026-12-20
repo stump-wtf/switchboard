@@ -10,6 +10,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -40,15 +41,6 @@ const digestTestDB = "switchboard_test_presence_digest"
 
 // digestInstance is one switchboard process: its own pool, store, handler with one streaming
 // session, presence listener and evaluator.
-type digestInstance struct {
-	pool *pgxpool.Pool
-	st   *store.Store
-	h    *mcp.Handler
-	eval *presenceEvaluator
-	// frames is what this instance's session received on its notification stream.
-	frames <-chan frame
-}
-
 // frame is one decoded notifications/claude/channel notification from a session's stream.
 type frame struct {
 	Method string `json:"method"`
@@ -66,7 +58,7 @@ type digestFixture struct {
 	token string
 }
 
-func newDigestFixture(t *testing.T) (context.Context, *digestFixture, *digestInstance) {
+func newDigestFixture(t *testing.T, opts ...digestInstanceOpt) (context.Context, *digestFixture, *digestInstance) {
 	t.Helper()
 	dsn := os.Getenv("SWITCHBOARD_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -113,12 +105,61 @@ func newDigestFixture(t *testing.T) (context.Context, *digestFixture, *digestIns
 		t.Fatalf("endpoint: %v", err)
 	}
 	f := &digestFixture{dsn: dsn, ep: ep.ID, slug: slug, token: token}
-	return ctx, f, newDigestInstance(t, ctx, f)
+	return ctx, f, newDigestInstance(t, ctx, f, opts...)
 }
 
 // newDigestInstance starts one more process against the fixture's database, with a session
 // holding an open notification stream for the fixture's endpoint.
-func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture) *digestInstance {
+type digestInstance struct {
+	pool   *pgxpool.Pool
+	st     *store.Store
+	h      *mcp.Handler
+	eval   *presenceEvaluator
+	frames <-chan frame
+	// logs is everything this instance logged, when the test asked for a recording logger.
+	logs *lockedBuffer
+}
+
+// digestInstanceOpt is how a test shapes an instance before it serves: `configure` tweaks the
+// test server (a write timeout makes the stream's writes really fail), `record` keeps the log.
+type digestInstanceOpt struct {
+	configure func(*http.Server)
+	record    bool
+}
+
+// lockedBuffer is a goroutine-safe bytes.Buffer for a recording slog handler.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// waitLog blocks until want appears in the instance's recorded log, or fails the test.
+func (in *digestInstance) waitLog(t *testing.T, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if out := in.logs.String(); strings.Contains(out, want) {
+			return out
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q in the instance's log; got:\n%s", want, in.logs.String())
+	return ""
+}
+
+func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture, opts ...digestInstanceOpt) *digestInstance {
 	t.Helper()
 	pool, err := db.Connect(ctx, f.dsn)
 	if err != nil {
@@ -126,12 +167,26 @@ func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture) *dig
 	}
 	t.Cleanup(pool.Close)
 	st := store.New(pool)
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var log *slog.Logger
+	var lb *lockedBuffer
+	if len(opts) > 0 && opts[0].record {
+		lb = &lockedBuffer{}
+		log = slog.New(slog.NewTextHandler(lb, nil))
+	} else {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	h := mcp.New(st, log)
 	t.Cleanup(h.Close)
 	r := chi.NewRouter()
 	r.Mount("/mcp", h.Routes())
-	ts := httptest.NewServer(r)
+	// Unstarted, so an option's server configuration lands before the first request reads it.
+	ts := httptest.NewUnstartedServer(r)
+	for _, o := range opts {
+		if o.configure != nil {
+			o.configure(ts.Config)
+		}
+	}
+	ts.Start()
 	t.Cleanup(ts.Close)
 
 	eval := newPresenceEvaluator(st, log, h.DeliverDigest)
@@ -217,7 +272,7 @@ func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture) *dig
 		time.Sleep(5 * time.Millisecond)
 	}
 	time.Sleep(250 * time.Millisecond)
-	return &digestInstance{pool: pool, st: st, h: h, eval: eval, frames: frames}
+	return &digestInstance{pool: pool, st: st, h: h, eval: eval, frames: frames, logs: lb}
 }
 
 // transitionWatcher counts the transition broadcasts on endpoint_presence for the endpoint, on a

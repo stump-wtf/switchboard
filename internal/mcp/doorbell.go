@@ -229,7 +229,7 @@ func (h *Handler) pump(s *mcpSession) {
 			}
 			h.writeTodoDoorbell(s, t)
 		case d := <-s.digests:
-			d.reply <- s.conn.Write(context.Background(), d.msg)
+			d.reply <- h.writeDigestFrame(s, d.msg)
 		}
 	}
 }

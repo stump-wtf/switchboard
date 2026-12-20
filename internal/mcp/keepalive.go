@@ -42,6 +42,12 @@ type streamKeepAliveWriter struct {
 	http.ResponseWriter
 	interval time.Duration
 
+	// onWriteErr, when set, receives the error of every flush or comment write the stream's
+	// socket refuses. net/http's own ResponseWriter.Flush discards it, and so does the SDK's
+	// best-effort flush after a frame, so without this a frame that died at the socket reads as
+	// written (issue #470: a digest is marked only if its write really succeeded).
+	onWriteErr func(error)
+
 	mu      sync.Mutex
 	started bool
 	stopped bool
@@ -113,6 +119,9 @@ func (k *streamKeepAliveWriter) writeComment() bool {
 		return false
 	}
 	if _, err := io.WriteString(k.ResponseWriter, keepAliveComment); err != nil {
+		if k.onWriteErr != nil {
+			k.onWriteErr(err)
+		}
 		return false
 	}
 	k.flushLocked() // best effort, like every other flush here
@@ -141,7 +150,24 @@ func (k *streamKeepAliveWriter) Flush() {
 }
 
 func (k *streamKeepAliveWriter) flushLocked() {
-	_ = http.NewResponseController(k.ResponseWriter).Flush()
+	if err := flushDeepest(k.ResponseWriter); err != nil && k.onWriteErr != nil {
+		k.onWriteErr(err) // the socket refused the flush: the stream is dead (mcpSession.streamErr)
+	}
+}
+
+// flushDeepest flushes the real net/http writer under w and returns ITS error. Every wrapper on
+// the way (this one, the attach hook, the security-header writer) implements the error-less
+// http.Flusher, and http.ResponseController stops at the first of those, so a flush that failed at
+// the socket reads as a success all the way up. Unwrap to the bottom and ask there.
+func flushDeepest(w http.ResponseWriter) error {
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		w = u.Unwrap()
+	}
+	return http.NewResponseController(w).Flush()
 }
 
 func (k *streamKeepAliveWriter) Unwrap() http.ResponseWriter { return k.ResponseWriter }
