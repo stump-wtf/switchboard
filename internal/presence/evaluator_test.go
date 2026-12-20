@@ -132,6 +132,39 @@ func TestEvaluateByAttributesAClearedOverrideToWhoClearedIt(t *testing.T) {
 	}
 }
 
+// An override that ENDED is recorded against whoever set it, found by the sweep with no writer
+// named: the return was made by the agent's or the operator's clock-out reaching its end — its
+// own time, or the shift boundary that ends it — not by the shift or by nobody. Before this the
+// line read `shift` or `default` for it, and the audit trail lost who sent the endpoint home.
+//
+// Governing: SPEC-0022 REQ "Presence Error Handling and Audit" (issue #470).
+func TestAnEndedOverrideIsRecordedAgainstWhoSetIt(t *testing.T) {
+	shift := mustShift(t, "Mon-Fri 09:00-13:00")
+	until := tuesdayNine.Add(-time.Hour)
+	mondayStart := tuesdayNine.Add(-24 * time.Hour) // Monday 09:00: the first boundary after Sunday
+	for _, c := range []struct {
+		name string
+		in   Inputs
+		now  time.Time
+		want string
+	}{
+		{"an agent's, ended by its own time", Inputs{Override: Out, OverrideBy: "agent", OverrideUntil: &until, OverrideSetAt: tuesdayNine.Add(-3 * time.Hour)}, tuesdayNine, "agent"},
+		{"an operator's, ended by its own time", Inputs{Override: Out, OverrideBy: "operator:h1", OverrideUntil: &until, OverrideSetAt: tuesdayNine.Add(-3 * time.Hour)}, tuesdayNine, "operator:h1"},
+		{"an operator's, ended at a shift boundary", Inputs{Shift: &shift, Override: Out, OverrideBy: "operator:h2", OverrideSetAt: mondayStart.Add(-time.Hour)}, mondayStart, "operator:h2"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &transitionFake{candidates: map[string]Candidate{"ep": {ID: "ep", Slug: "ep", Seen: Out, Inputs: c.in}}}
+			got, err := EvaluateEndpoint(context.Background(), f, c.now, "ep") // the sweep: no actor
+			if err != nil || len(got) != 1 || got[0].Reason != ReasonOverrideEnd {
+				t.Fatalf("claimed %+v (%v), want one return with reason override_end", got, err)
+			}
+			if got[0].ChangedBy != c.want {
+				t.Fatalf("the ended override is recorded against %q, want %q", got[0].ChangedBy, c.want)
+			}
+		})
+	}
+}
+
 // An instance that loses the claim acts on nothing: the row already says what it would have
 // written (another instance got there first, or this one did before a restart), and the loser's
 // result is empty rather than a transition it may broadcast or deliver.

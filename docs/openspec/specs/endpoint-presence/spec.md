@@ -409,7 +409,10 @@ on the endpoint row, and MUST emit one structured log line with the endpoint slu
 effective presence, source, and `until`. A cleared override leaves the shift or the default deciding
 and nothing on the row to attribute, so the change MUST be recorded against who cleared it — the
 agent's `clock_in` or the operator's route — and is attributed to `default` only when no writer is
-known, as when the periodic evaluation finds it. A digest that cannot be written to a session's
+known, as when the periodic evaluation finds it. An `out` override that reaches its end — its own
+time or the shift boundary that ends it — MUST likewise be recorded against whoever set it, since
+the row still says who; it is not the shift's change and not `default`. A digest that cannot be written
+to a session's
 stream MUST be logged with the endpoint and its reason, and dropped under SPEC-0011's lossy rules.
 Its todos keep `last_ringed_at` unchanged, because only a digest actually written — written and
 flushed to the session's stream — marks them, so the next sweep reaches them. No presence operation
@@ -432,6 +435,13 @@ may log a credential, in whole or in part.
 - **WHEN** an agent's `clock_out` is followed by its own `clock_in` on an endpoint with no shift
 - **THEN** the return is recorded with `presence_changed_by = agent`, and the audit line says
   `source = agent`, `until = never`
+
+#### Scenario: An ended clock-out is recorded against who set it
+
+- **WHEN** a human clocks an endpoint out until 13:00 on an endpoint with no shift, and the
+  periodic evaluation finds 13:00 passed
+- **THEN** the return is recorded with `presence_changed_by = operator:<human_id>` and reason
+  `override_end`, and the audit line says `source = operator:<human_id>`
 
 ## Security Requirements
 

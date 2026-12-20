@@ -104,11 +104,21 @@ func EvaluateBy(ctx context.Context, st TransitionStore, now time.Time, candidat
 			continue
 		}
 		by := ChangedBy(c.Inputs, source)
+		t := Transition{EndpointID: c.ID, Slug: c.Slug, From: c.Seen, To: to, ChangedBy: by, Until: until}
+		t.Reason = Reason(t, c, now)
+		// An override that ENDED leaves the shift or the default deciding, so the change would
+		// read as the shift's or as nobody's — but it was made by whoever set that override with
+		// an end, or inside a shift whose boundary ends it. The row still says who, so the
+		// transition is theirs.
+		if t.Reason == ReasonOverrideEnd {
+			by = ChangedBy(c.Inputs, overrideSource(c.Inputs))
+		}
+		// A CLEARED override, by contrast, leaves nothing on the row to attribute: the change is
+		// the writer's, when the notification named them.
 		if by == SourceDefault && actor != "" {
 			by = actor
 		}
-		t := Transition{EndpointID: c.ID, Slug: c.Slug, From: c.Seen, To: to, ChangedBy: by, Until: until}
-		t.Reason = Reason(t, c, now)
+		t.ChangedBy = by
 		claimedT, ok, err := st.ClaimPresenceTransition(ctx, c.ID, to, by, t.Reason)
 		if err != nil {
 			return claimed, err
@@ -144,6 +154,15 @@ func EvaluateEndpointBy(ctx context.Context, st TransitionStore, now time.Time, 
 		return nil, err
 	}
 	return EvaluateBy(ctx, st, now, []Candidate{c}, actor)
+}
+
+// overrideSource is the origin of the override on the row: the operator who set it, or the agent.
+// It is what an ended override's transition is attributed to (EvaluateBy).
+func overrideSource(in Inputs) string {
+	if in.OverrideBy == "" || in.OverrideBy == SourceAgent {
+		return SourceAgent
+	}
+	return SourceOperator
 }
 
 // ChangedBy is who a transition is recorded against (SPEC-0022 REQ "Presence Error Handling and
