@@ -104,7 +104,10 @@ the endpoint's `scope.verbs` (REQ "Self Verbs Are Unscoped"):
   Without one, it has no end.
 * **`clock_in {for?}`**: `for` is an optional duration, default `1h`, at most `8h`. When the shift
   (if any) would put the endpoint out, set an `in` override ending at the earlier of now plus `for`
-  and the next shift start. Otherwise, clear any `out` override. `for` over `8h`, zero, negative or
+  and the next shift start. Otherwise, clear any `out` override set by the agent. While an override with
+  `override_by = operator:<human_id>` is live and disagrees with the verb's result, `clock_in` and
+  `clock_out` MUST refuse with the `conflict` code and write nothing; while one is live and agrees
+  with it, they are a no-op. `for` over `8h`, zero, negative or
   unparseable MUST be refused with `invalid_argument`.
 * **`presence {}`**: return `presence` (`in`/`out`), `source` (`shift`, `agent`, `operator`,
   `default`), `until` (when effective presence next changes, or null), `shift` (or null), and
@@ -154,6 +157,14 @@ endpoint, and MUST be idempotent: repeating one changes nothing further.
 
 - **WHEN** an agent that is already out calls `clock_out` again
 - **THEN** the result is the same state, and no digest or other doorbell is sent
+
+#### Scenario: An operator's decision stands over the agent's verbs
+
+- **WHEN** the owning human has clocked the endpoint out with no end, and the agent then calls
+  `clock_in`, and afterwards `clock_out`
+- **THEN** `clock_in` is refused with the `conflict` code and writes nothing, and `clock_out` is a
+  no-op that leaves the operator's override exactly as it was; the endpoint stays out with
+  `source = operator` until the human clears it
 
 ### Requirement: Self Verbs Are Unscoped
 
@@ -371,6 +382,10 @@ for a revoked endpoint. The CLI MUST wrap them as `switchboard endpoint clock-in
 `switchboard endpoint clock-out REF [--until T]`, `switchboard endpoint presence REF`, and
 `switchboard endpoint shift REF [EXPR|--clear]`.
 
+An override the operator sets stands over the agent's own verbs (REQ "Presence Verbs"): while one is
+live, the agent's `clock_in` or `clock_out` can neither replace nor clear it. Only the operator ends
+it, with `DELETE` or by setting presence again.
+
 The board's endpoint card MUST show effective presence, its source, and when it next changes, with a
 control to clock the endpoint in or out and an editor for the shift. An endpoint that is out MUST NOT
 be shown with the deaf-consumer warning. The operator's view of held todos MUST say they are held and
@@ -425,5 +440,8 @@ digest actually written marks them. No presence operation may log a credential.
   from `list_todos`, move a todo, or widen scope. A repeated `clock_in` injection is bounded by the
   8-hour cap and by the shift boundary the override always yields to, so an injected agent cannot
   hold itself awake past its human's shift.
+* An agent cannot undo what its human decided: while an operator's override is live, an agent verb
+  that would overturn it is refused with `conflict` and writes nothing, so a prompt injection that
+  calls `clock_in` cannot wake an endpoint its human sent home (REQ "Presence Verbs").
 * Operator presence routes inherit the operator OAuth guard, ownership check and rate limits of the
   existing `/api/v1/endpoints/{ref}` routes.
