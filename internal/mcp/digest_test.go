@@ -33,9 +33,9 @@ type digestFakeStore struct {
 	summaryErr error
 	markErr    error
 
-	// surfaced stands for last_ringed_at: when each todo was last surfaced, by a digest's mark
-	// (below) or by a test ringing it. The reconnect digest counts only what is older than its
-	// window (digest_reconnect_test.go).
+	// surfaced stands for last_ringed_at: when each todo was last surfaced, which in the fake is
+	// only by a digest's mark. The reconnect digest counts only what is older than its window, or
+	// never surfaced (digest_reconnect_test.go).
 	surfaced    map[string]time.Time
 	reconnectN  int // reads of the reconnect summary
 	surfacedErr error
@@ -57,13 +57,6 @@ func (f *digestFakeStore) PendingReconnectTodosSummary(_ context.Context, endpoi
 		}
 	}
 	return out, nil
-}
-
-// ring stands for a todo doorbell that reached the agent: the todo was surfaced at `at`.
-func (f *digestFakeStore) ring(id string, at time.Time) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.surfaced[id] = at
 }
 
 // reconnectReads is how many times the reconnect summary was read.
