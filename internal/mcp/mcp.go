@@ -300,6 +300,14 @@ type Handler struct {
 	// is what keeps that to one digest. Entries leave with the endpoint's last session.
 	digestSeen map[string]string
 
+	// reconnectRung is, per endpoint, when this instance last sent a reconnect digest (digest.go,
+	// onStreamOpen). It is the reconnect digest's rate limit — one per endpoint per instance per
+	// reconnectDigestTTL, so a crashing and reconnecting agent is not rung repeatedly — and it is
+	// process state on purpose: each instance gates only itself, and a restart may send one more.
+	// Pruned of expired entries on use, so it never grows past the live endpoints.
+	// Governing: ADR-0027; SPEC-0022 REQ "Clock-In Digest" scenario "Reconnect loop".
+	reconnectRung map[string]time.Time
+
 	wg        sync.WaitGroup
 	done      chan struct{}
 	closeOnce sync.Once
@@ -320,14 +328,15 @@ func New(st ToolStore, log *slog.Logger) *Handler {
 		rl:    newRateLimiter(20, 40),
 		// Replay is bounded well under the read budget (5 rps / 20 burst vs. 20 / 40): enough for
 		// interactive local-consumer testing, far too little for amplification or SSRF sweeps.
-		replayRL:    newRateLimiter(5, 20),
-		replayGuard: newReplayGuard(nil),
-		idleTimeout: sessionIdleTimeout,
-		sessions:    map[string]*mcpSession{},
-		doorbellRR:  map[string]uint64{},
-		presence:    map[string]presence.Inputs{},
-		digestSeen:  map[string]string{},
-		done:        make(chan struct{}),
+		replayRL:      newRateLimiter(5, 20),
+		replayGuard:   newReplayGuard(nil),
+		idleTimeout:   sessionIdleTimeout,
+		sessions:      map[string]*mcpSession{},
+		doorbellRR:    map[string]uint64{},
+		presence:      map[string]presence.Inputs{},
+		digestSeen:    map[string]string{},
+		reconnectRung: map[string]time.Time{},
+		done:          make(chan struct{}),
 	}
 	if sb, err := routing.NewSandbox(""); err == nil {
 		h.SetRouter(sb)
