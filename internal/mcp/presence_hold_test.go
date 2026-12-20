@@ -9,9 +9,11 @@ package mcp
 import (
 	"context"
 	"io"
-	"net/http/httptest"
 	"log/slog"
+	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,4 +169,221 @@ func TestPullVerbsUnchangedWhileOut(t *testing.T) {
 	if done.ID != "td_pull_out" || done.State != "done" {
 		t.Fatalf("complete while out = %+v, want td_pull_out done", done)
 	}
+}
+
+// addSession registers a bare session by hand, as the registry tests do. inflight > 0 stands for an
+// open notification stream.
+func addSession(h *Handler, id, endpointID string, streaming bool) *mcpSession {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := &mcpSession{id: id, endpointID: endpointID, slug: id, queues: map[string]bool{"reviews": true},
+		doorbells: make(chan store.Todo, doorbellBuffer)}
+	if streaming {
+		s.inflight.Store(1)
+	}
+	h.sessions[id] = s
+	return s
+}
+
+// closeSessionsOf empties the registry by hand — as the registry tests do — then shuts the
+// handler down, so Close never meets a hand-built session with no SDK session behind it.
+func closeSessionsOf(h *Handler) {
+	h.mu.Lock()
+	h.sessions = map[string]*mcpSession{}
+	h.presence = map[string]presence.Inputs{}
+	h.mu.Unlock()
+	h.Close()
+}
+
+// TestReceiversAreAttachedAndIn: the sweep's receiver list is the attached endpoints narrowed to
+// those effectively in. A streamless session still makes its endpoint a receiver, because
+// PublishTodoReady falls back to it; an endpoint with no cached presence is in by default; the
+// system endpoint is never a receiver.
+func TestReceiversAreAttachedAndIn(t *testing.T) {
+	h := New(newFakeStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	addSession(h, "s-out", "ep-out", true)
+	addSession(h, "s-out-2", "ep-out", false)
+	addSession(h, "s-idle", "ep-idle", false)
+	addSession(h, "s-stream", "ep-stream", true)
+	addSession(h, "s-bare", "ep-bare", false)
+	addSession(h, "s-system", "", true)
+	h.mu.Lock()
+	h.presence["ep-out"] = clockOut()
+	h.mu.Unlock()
+
+	want := "ep-bare,ep-idle,ep-stream"
+	if got := strings.Join(h.Receivers(), ","); got != want {
+		t.Fatalf("Receivers() = %q, want %q", got, want)
+	}
+	// The registry view is presence-blind on purpose: the out endpoint is attached, just not a receiver.
+	if got := strings.Join(h.AttachedEndpoints(), ","); got != "ep-bare,ep-idle,ep-out,ep-stream" {
+		t.Fatalf("AttachedEndpoints() = %q, want the out endpoint still listed", got)
+	}
+	closeSessionsOf(h)
+}
+
+// TestReceiversFollowPresenceRefresh drives a streamless-but-attached session: its endpoint is a
+// receiver while in, leaves the list on a refresh that finds it out, and returns on the next.
+// Excluding it would mean no sweep ever counts its todo and its backoff silently becomes no ring.
+func TestReceiversFollowPresenceRefresh(t *testing.T) {
+	ctx := context.Background()
+	f := newPresenceFakeStore()
+	h := New(f, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	addSession(h, "s-idle", "ep-idle", false)
+	addSession(h, "s-other", "ep-other", false)
+
+	// No entry yet: in.
+	if got := strings.Join(h.Receivers(), ","); got != "ep-idle,ep-other" {
+		t.Fatalf("Receivers() before any load = %q", got)
+	}
+
+	// The periodic path: every attached endpoint, one read.
+	f.setPresence("ep-idle", clockOut())
+	h.RefreshPresence(ctx)
+	if got := strings.Join(h.Receivers(), ","); got != "ep-other" {
+		t.Fatalf("Receivers() with ep-idle out = %q, want ep-other only", got)
+	}
+
+	// The notification path: one endpoint named.
+	f.setPresence("ep-idle", presence.Inputs{})
+	f.setPresence("ep-other", clockOut())
+	h.RefreshPresence(ctx, "ep-idle")
+	// ep-other is still cached as in: a notification names ONE endpoint, and what the store now
+	// says about another is the next notification's or the periodic re-read's business.
+	if got := strings.Join(h.Receivers(), ","); got != "ep-idle,ep-other" {
+		t.Fatalf("Receivers() after refreshing only ep-idle = %q, want ep-idle,ep-other", got)
+	}
+	h.RefreshPresence(ctx)
+	if got := strings.Join(h.Receivers(), ","); got != "ep-idle" {
+		t.Fatalf("Receivers() after the periodic re-read = %q, want ep-idle only", got)
+	}
+
+	// A store that cannot answer changes nothing.
+	f.pmu.Lock()
+	f.inputs = nil
+	f.pmu.Unlock()
+	h.RefreshPresence(ctx)
+	if got := strings.Join(h.Receivers(), ","); got != "ep-idle" {
+		t.Fatalf("Receivers() after an empty read = %q, want the cache left as it was", got)
+	}
+	closeSessionsOf(h)
+}
+
+// TestRefreshKeepsOnlyAttachedEndpoints: the cache tracks live endpoints. A notification for an
+// endpoint with no session here stores nothing, so the map cannot grow with every endpoint ever
+// named, and a session that left between the read and the write takes its entry with it.
+func TestRefreshKeepsOnlyAttachedEndpoints(t *testing.T) {
+	f := newPresenceFakeStore()
+	f.setPresence("ep-elsewhere", clockOut())
+	h := New(f, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	addSession(h, "s-1", "ep-here", true)
+
+	h.RefreshPresence(context.Background(), "ep-elsewhere")
+	h.mu.Lock()
+	_, kept := h.presence["ep-elsewhere"]
+	h.mu.Unlock()
+	if kept {
+		t.Fatal("an endpoint with no session on this instance was cached")
+	}
+	closeSessionsOf(h)
+}
+
+// TestConcurrentPublishAgainstPresenceFlip would catch a presence cache read or written off the
+// registry mutex: four publishers fan out while the endpoint clocks out and in again and again,
+// sessions come and go on the same endpoint, and each refresh writes the cache. Run under -race it
+// fails on an unsynchronized map; without it, the tail proves the ordering — once out is refreshed
+// and the flippers have stopped, nothing further is delivered.
+func TestConcurrentPublishAgainstPresenceFlip(t *testing.T) {
+	f := newPresenceFakeStore()
+	h := New(f, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	const ep = "ep-flip"
+	main := addSession(h, "s-main", ep, true)
+	var delivered atomic.Int64 // counted by the drainer
+	stop := make(chan struct{})
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		for range main.doorbells {
+			delivered.Add(1)
+		}
+	}()
+
+	var published atomic.Int64
+	var wg sync.WaitGroup
+	stopFlip := make(chan struct{})
+	wg.Add(1)
+	go func() { // "another instance" writing presence, each write followed by this instance's refresh
+		defer wg.Done()
+		out := false
+		for {
+			select {
+			case <-stopFlip:
+				return
+			default:
+			}
+			in := presence.Inputs{}
+			if out = !out; out {
+				in = clockOut()
+			}
+			f.setPresence(ep, in)
+			h.RefreshPresence(context.Background(), ep)
+		}
+	}()
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			td := store.Todo{EndpointID: ep, ID: "td_race", Queue: "reviews"}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					h.PublishTodoReady(td)
+					published.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() { // sessions arriving and leaving on the same endpoint meanwhile
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			s := addSession(h, "s-extra", ep, i%2 == 0)
+			h.mu.Lock()
+			delete(h.sessions, s.id)
+			h.mu.Unlock()
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	close(stopFlip)
+	wg.Wait()
+
+	if published.Load() == 0 {
+		t.Fatal("nothing was published; the test proves nothing")
+	}
+	if n := delivered.Load(); n > published.Load() {
+		t.Fatalf("%d deliveries from %d publishes", n, published.Load())
+	}
+
+	// Quiesce out, then nothing more may arrive.
+	f.setPresence(ep, clockOut())
+	h.RefreshPresence(context.Background(), ep)
+	time.Sleep(50 * time.Millisecond) // let anything already buffered reach the drainer
+	before := delivered.Load()
+	for i := 0; i < 200; i++ {
+		h.PublishTodoReady(store.Todo{EndpointID: ep, ID: "td_after", Queue: "reviews"})
+	}
+	if after := delivered.Load(); after != before {
+		t.Fatalf("%d doorbells delivered after the endpoint was refreshed out", after-before)
+	}
+	close(main.doorbells) // every publisher has stopped
+	<-drained
+	closeSessionsOf(h)
 }
