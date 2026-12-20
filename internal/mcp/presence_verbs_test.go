@@ -375,3 +375,104 @@ func TestPresenceStoreFailuresAreInternal(t *testing.T) {
 	t.Cleanup(func() { _ = cs.Close() })
 	callErr(t, hp.ctx, cs, "clock_out", map[string]any{}, codeInternal)
 }
+
+// An operator's override outlives the agent's self verbs (issue #468, settled for SPEC-0022 REQ-7:
+// an operator override "lasts until the operator clears it or sets presence again"). Read literally,
+// REQ "Presence Verbs" had clock_in clear "any" out override — which with no shift left an endpoint
+// in with no end after its operator had time-boxed it out, and had clock_out replace an operator's
+// in unconditionally. The verb now refuses, with a reason, and writes nothing.
+
+// clock_in does not clear an operator's time-boxed clock-out, with or without a shift.
+func TestClockInCannotEndAnOperatorClockOut(t *testing.T) {
+	for _, tc := range []struct{ label, shift string }{
+		{"no shift", ""}, {"inside a shift", weeklyShift},
+	} {
+		hp := newPresenceHarness(t, at(10, 0), tc.shift)
+		until := at(12, 0)
+		hp.f.seed(hp.epID, tc.shift, "out", &until, "operator:human-1")
+		before := hp.f.row(hp.epID)
+
+		msg := callErr(t, hp.ctx, hp.cs, "clock_in", nil, codeConflict)
+		if !strings.Contains(msg, "clocked this endpoint out until "+rfcMonNoon) || !strings.Contains(msg, "clock_in cannot end it") {
+			t.Fatalf("%s: refusal %q does not say who decided and until when", tc.label, msg)
+		}
+		if row := hp.f.row(hp.epID); row != before || hp.f.writeCount() != 0 {
+			t.Fatalf("%s: a refused clock_in changed presence: %+v, %d writes", tc.label, row, hp.f.writeCount())
+		}
+		hp.wantState(hp.call("presence", nil), "out", "operator", rfcMonNoon, tc.shift, "out", rfcMonNoon)
+	}
+	// With no end, the refusal says so.
+	hp := newPresenceHarness(t, at(10, 0), "")
+	hp.f.seed(hp.epID, "", "out", nil, "operator:human-1")
+	msg := callErr(t, hp.ctx, hp.cs, "clock_in", map[string]any{"for": "2h"}, codeConflict)
+	if !strings.Contains(msg, "clocked this endpoint out with no end") {
+		t.Fatalf("refusal %q does not say the clock-out has no end", msg)
+	}
+	if hp.f.writeCount() != 0 {
+		t.Fatalf("a refused clock_in wrote %d times", hp.f.writeCount())
+	}
+}
+
+// clock_out does not replace an operator's clock-in.
+func TestClockOutCannotEndAnOperatorClockIn(t *testing.T) {
+	for _, tc := range []struct {
+		label, shift string
+		until        *time.Time
+	}{
+		{"no shift, no end", "", nil}, {"time-boxed", "", timePtr(at(18, 0))}, {"inside a shift", weeklyShift, nil},
+	} {
+		hp := newPresenceHarness(t, at(10, 0), tc.shift)
+		hp.f.seed(hp.epID, tc.shift, "in", tc.until, "operator:human-1")
+		before := hp.f.row(hp.epID)
+
+		msg := callErr(t, hp.ctx, hp.cs, "clock_out", nil, codeConflict)
+		if !strings.Contains(msg, "clock_out cannot end it") || !strings.Contains(msg, "clocked this endpoint in") {
+			t.Fatalf("%s: refusal %q does not say who decided", tc.label, msg)
+		}
+		if row := hp.f.row(hp.epID); row != before || hp.f.writeCount() != 0 {
+			t.Fatalf("%s: a refused clock_out changed presence: %+v, %d writes", tc.label, row, hp.f.writeCount())
+		}
+		hp.otherUntouched()
+	}
+}
+
+// A verb that agrees with the operator's decision is a no-op: it answers the state and writes
+// nothing, so it neither shortens nor extends what the operator set.
+func TestSelfVerbsAgreeingWithOperatorWriteNothing(t *testing.T) {
+	hp := newPresenceHarness(t, at(10, 0), "")
+	until := at(12, 0)
+	hp.f.seed(hp.epID, "", "in", &until, "operator:human-1")
+	hp.wantState(hp.call("clock_in", map[string]any{"for": "8h"}), "in", "operator", rfcMonNoon, "", "in", rfcMonNoon)
+
+	hp.f.seed(hp.epID, "", "out", &until, "operator:human-1")
+	hp.wantState(hp.call("clock_out", nil), "out", "operator", rfcMonNoon, "", "out", rfcMonNoon)
+	if hp.f.writeCount() != 0 {
+		t.Fatalf("a verb agreeing with the operator wrote %d times", hp.f.writeCount())
+	}
+}
+
+// An operator override that is no longer live blocks nothing: once its end has passed, or a shift
+// boundary has ended it, the agent's verbs act on the row as before.
+func TestSelfVerbsActOnceTheOperatorOverrideHasEnded(t *testing.T) {
+	// Its time box has passed.
+	hp := newPresenceHarness(t, at(10, 0), "")
+	until := at(11, 0)
+	hp.f.seed(hp.epID, "", "out", &until, "operator:human-1")
+	hp.advance(12, 0)
+	hp.wantState(hp.call("clock_out", nil), "out", "agent", "", "", "out", "")
+	if row := hp.f.row(hp.epID); row.OverrideBy != store.PresenceByAgent {
+		t.Fatalf("after the operator's end the agent's override was not set: %+v", row)
+	}
+
+	// A shift boundary ended it: set at 10:00 inside the shift, ended at 13:00.
+	hp = newPresenceHarness(t, at(10, 0), weeklyShift)
+	hp.f.seed(hp.epID, weeklyShift, "in", nil, "operator:human-1")
+	hp.advance(14, 0)
+	hp.wantState(hp.call("clock_in", map[string]any{"for": "2h"}), "in", "agent", rfcMonFou, weeklyShift, "in", rfcMonFou)
+}
+
+const rfcMonNoon = "2026-01-05T12:00:00Z"
+const rfcMonFou = "2026-01-05T16:00:00Z"
+
+// timePtr is a pointer to t, for seeding a time-boxed override.
+func timePtr(t time.Time) *time.Time { return &t }

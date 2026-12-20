@@ -39,6 +39,10 @@ but are no longer advertised.
 | `switchboard endpoint scope widen SLUG\|ID` | Add to an endpoint's scope — a queue, an ingest source type, a verb, a bigger webhook ceiling — without re-vending it. |
 | `switchboard endpoint scope add-queue SLUG\|ID QUEUE` | Give an endpoint one more ingest queue. |
 | `switchboard endpoint scope history SLUG\|ID` | Print the scope widenings an endpoint has had, newest first. |
+| `switchboard endpoint clock-in SLUG\|ID` | Clock an endpoint you own in, with no cap (`--until T`); the agent's own verbs cannot end it. |
+| `switchboard endpoint clock-out SLUG\|ID` | Clock an endpoint you own out (`--until T`, or no end); the agent's own verbs cannot end it. |
+| `switchboard endpoint presence SLUG\|ID` | Show whether an endpoint is in or out, by what, until when (`--clear` removes the override). |
+| `switchboard endpoint shift SLUG\|ID [EXPR]` | Set an endpoint's standing weekly shift, or clear it (`--clear`). |
 | `switchboard endpoint revoke SLUG\|ID` | Kill an endpoint; its credential stops working immediately. |
 | `switchboard agent list` | List your registered agents. |
 | `switchboard todo push ENDPOINT TITLE` | Mint a todo on an endpoint you own and ring its doorbell. |
@@ -208,6 +212,44 @@ on it is torn down. This cannot be undone — vend a new endpoint instead. Names
 | Flag | Meaning |
 |---|---|
 | `-y` | Skip the confirmation prompt. |
+| `--json` | Print the raw API response. |
+
+### `switchboard endpoint clock-in SLUG|ID`, `switchboard endpoint clock-out SLUG|ID`
+
+Clock an endpoint you own in or out without touching its agent. An override set here has **no
+duration cap**, unlike the agent's `clock_in`, and the agent's own `clock_in` or `clock_out`
+cannot end it: you end it, by running the other verb, by `endpoint presence --clear`, or by
+letting `--until` pass. With a shift set, the override still ends at the shift's next boundary.
+An endpoint that is out is not rung: its todos wait, and it can still pull them.
+
+| Flag | Meaning |
+|---|---|
+| `--until T` | When the override ends: an RFC 3339 time, or a duration from now such as `90m` or `2h`. Omitted means no end. |
+| `--clear` | Remove the override instead of setting one. Cannot be combined with `--until`. |
+| `--json` | Print the raw API response. |
+
+### `switchboard endpoint presence SLUG|ID`
+
+Show whether an endpoint you own is `in` or `out`, what decided it (`shift`, `agent`, `operator`
+or `default`), when that next changes, its shift and the zone that shift is read in, and how many
+todos are waiting for a doorbell.
+
+| Flag | Meaning |
+|---|---|
+| `--clear` | Remove any override on the endpoint, the agent's included: the shift or the default decides again. |
+| `--json` | Print the raw API response. |
+
+### `switchboard endpoint shift SLUG|ID [EXPR]`
+
+Set the standing weekly shift of an endpoint you own, or clear it. While the shift puts the
+endpoint out it is not rung, and it is back in at the shift's start. No re-vend: the credential
+and the scope are unchanged. Write the expression as
+`TZ=America/Los_Angeles Mon-Fri 09:00-13:00` — **a shift with no `TZ=` prefix is read in UTC**,
+not in your zone or the server's.
+
+| Flag | Meaning |
+|---|---|
+| `--clear` | Clear the shift instead of setting one. |
 | `--json` | Print the raw API response. |
 
 ## Agents
