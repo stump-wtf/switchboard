@@ -86,17 +86,6 @@ func ringRow(t *testing.T, s *Store, ctx context.Context, id string) (int, *time
 	return attempts, rung
 }
 
-// candidate finds one endpoint's candidate in a list, so an assertion is about it and not about
-// whatever else the shared database holds.
-func candidate(t *testing.T, ctx context.Context, s *Store, ep string) presence.Candidate {
-	t.Helper()
-	c, err := s.PresenceCandidate(ctx, ep)
-	if err != nil {
-		t.Fatalf("candidate: %v", err)
-	}
-	return c
-}
-
 // claimReason is the reason a bare claim carries: a departure has none, a return names the shift.
 func claimReason(to string) string {
 	if to == presence.Out {
@@ -290,11 +279,11 @@ func TestOverrideExpiryDuringRestartIsDecidedOnce(t *testing.T) {
 		t.Fatalf("set override: %v", err)
 	}
 	// The instance records the clock-out, and a minute before the end still sees the agent out.
-	for _, now := range []time.Time{until.Add(-2 * time.Hour), until.Add(-time.Minute)} {
-		if got := mustEvaluate(t, ctx, s, now); (now == until.Add(-2*time.Hour) && (len(got) != 1 || got[0].To != presence.Out)) ||
-			(now != until.Add(-2*time.Hour) && len(got) != 0) {
-			t.Fatalf("evaluation at %s claimed %+v", now, got)
-		}
+	if got := mustEvaluate(t, ctx, s, until.Add(-2*time.Hour)); len(got) != 1 || got[0].To != presence.Out {
+		t.Fatalf("the clock-out claimed %+v, want one departure", got)
+	}
+	if got := mustEvaluate(t, ctx, s, until.Add(-time.Minute)); len(got) != 0 {
+		t.Fatalf("a minute before the override ends claimed %+v", got)
 	}
 	seedDigestTodo(t, s, ctx, ep, "restart", true)
 
