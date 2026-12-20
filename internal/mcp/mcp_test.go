@@ -50,6 +50,8 @@ type fakeStore struct {
 	// cooldown makes a row ring once per attach — and attachCalls records every call's scope.
 	attachRings []store.Todo
 	attachCalls [][]string
+	// onAttach runs after each RingOnAttach call, once the fake's lock is released.
+	onAttach func()
 	// fences holds the open attempt's lease-token hash by todo id (SPEC-0034 REQ-6); absent is
 	// unfenced.
 	fences map[string][]byte
@@ -77,10 +79,16 @@ type fakeStore struct {
 // that is exercising a failing verb must not turn into a spurious catch-up warning.
 func (f *fakeStore) RingOnAttach(_ context.Context, endpointID string, queues []string) ([]store.Todo, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.attachCalls = append(f.attachCalls, append([]string{endpointID}, queues...))
 	out := f.attachRings
 	f.attachRings = nil
+	hook := f.onAttach
+	f.mu.Unlock()
+	// onAttach, when set, runs after the call is recorded and the lock released, so a test can
+	// observe the store as the catch-up ring finds it (digest_reconnect_test.go).
+	if hook != nil {
+		hook()
+	}
 	return out, nil
 }
 

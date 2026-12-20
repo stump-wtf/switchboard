@@ -32,10 +32,50 @@ type digestFakeStore struct {
 	markAt     []time.Time
 	summaryErr error
 	markErr    error
+
+	// surfaced stands for last_ringed_at: when each todo was last surfaced, by a digest's mark
+	// (below) or by a test ringing it. The reconnect digest counts only what is older than its
+	// window (digest_reconnect_test.go).
+	surfaced    map[string]time.Time
+	reconnectN  int // reads of the reconnect summary
+	surfacedErr error
+}
+
+// PendingReconnectTodosSummary is the store's rule: the backlog less every todo surfaced since
+// the window's start. Never surfaced always counts.
+func (f *digestFakeStore) PendingReconnectTodosSummary(_ context.Context, endpointID string, since time.Time) ([]store.DigestTodo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reconnectN++
+	if f.surfacedErr != nil {
+		return nil, f.surfacedErr
+	}
+	var out []store.DigestTodo
+	for _, d := range f.summary[endpointID] {
+		if at, ok := f.surfaced[d.ID]; !ok || at.Before(since) {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+// ring stands for a todo doorbell that reached the agent: the todo was surfaced at `at`.
+func (f *digestFakeStore) ring(id string, at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.surfaced[id] = at
+}
+
+// reconnectReads is how many times the reconnect summary was read.
+func (f *digestFakeStore) reconnectReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reconnectN
 }
 
 func newDigestFakeStore() *digestFakeStore {
-	return &digestFakeStore{presenceFakeStore: newPresenceFakeStore(), summary: map[string][]store.DigestTodo{}}
+	return &digestFakeStore{presenceFakeStore: newPresenceFakeStore(), summary: map[string][]store.DigestTodo{},
+		surfaced: map[string]time.Time{}}
 }
 
 func (f *digestFakeStore) PendingDoorbellTodosSummary(_ context.Context, endpointID string) ([]store.DigestTodo, error) {
@@ -55,6 +95,9 @@ func (f *digestFakeStore) MarkDigestRung(_ context.Context, _ string, ids []stri
 	}
 	f.marks = append(f.marks, append([]string(nil), ids...))
 	f.markAt = append(f.markAt, at)
+	for _, id := range ids {
+		f.surfaced[id] = at
+	}
 	return int64(len(ids)), nil
 }
 
@@ -244,7 +287,10 @@ func TestClockInDigestNeedsSomethingWaiting(t *testing.T) {
 
 // SPEC-0022 scenario "Transition claimed while no session can receive it": with no open stream
 // here the return is recorded and dropped, nothing is marked, and opening a stream afterwards
-// does not get that transition's digest later (at-most-once, not at-least-once).
+// does not get that TRANSITION's digest later (at-most-once, not at-least-once). What the stream
+// gets instead is the reconnect digest (#467, digest_reconnect_test.go), for the same backlog and
+// under its own name — that is how the spec says the return is "covered by the reconnect digest
+// when the first stream opens".
 func TestClockInDigestWithNoOpenStreamIsDroppedNotDeferred(t *testing.T) {
 	f := newDigestFakeStore()
 	token := vend(t, f.fakeStore, "agent-a-11111111", []string{"reviews"}, []string{"list_todos"})
@@ -260,12 +306,14 @@ func TestClockInDigestWithNoOpenStreamIsDroppedNotDeferred(t *testing.T) {
 	if f.markCount() != 0 {
 		t.Fatalf("a digest nobody received marked %d times", f.markCount())
 	}
-	// A stream opens later: the same transition is not waiting for it.
+	// A stream opens later: the transition's digest is not waiting for it; the reconnect one is.
 	sess := rawInitialize(t, ts.URL+"/mcp/agent-a-11111111", token)
 	events, _ := sess.openStream()
 	waitForStream(t, h, sess.id)
+	n := expectDigest(t, events, "the first stream after a dropped transition")
+	digestMeta(t, n, presence.ReasonReconnect, "3")
 	h.DeliverDigest(tr)
-	expectNoDigest(t, events, "a stream opened after the transition")
+	expectNoDigest(t, events, "the transition's own digest")
 }
 
 // SPEC-0022 scenario "Digest write fails": the write to the stream fails, the failure is logged
