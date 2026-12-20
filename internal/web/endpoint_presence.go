@@ -231,7 +231,8 @@ func (h *Handler) ClockEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	_, err := h.store.SetEndpointOverrideForHuman(r.Context(), id, human.ID,
 		store.Override{Presence: in.Presence, By: store.PresenceByOperator + ":" + human.ID, Until: until})
-	if !h.answerPresenceWrite(w, r, id, err) {
+	if err != nil {
+		h.answerPresenceWrite(w, r, err)
 		return
 	}
 	h.log.Info("web endpoint presence set", "human", human.ID, "endpoint", id, "presence", in.Presence, "until", in.Until)
@@ -243,7 +244,8 @@ func (h *Handler) ClearEndpointPresence(w http.ResponseWriter, r *http.Request) 
 	human, _ := auth.FromContext(r.Context())
 	id := chi.URLParam(r, "id")
 	_, err := h.store.ClearEndpointOverrideForHuman(r.Context(), id, human.ID)
-	if !h.answerPresenceWrite(w, r, id, err) {
+	if err != nil {
+		h.answerPresenceWrite(w, r, err)
 		return
 	}
 	h.log.Info("web endpoint presence cleared", "human", human.ID, "endpoint", id)
@@ -274,20 +276,17 @@ func (h *Handler) SetEndpointShift(w http.ResponseWriter, r *http.Request) {
 			h.renderPresenceError(w, r, &human, id, "shift: "+shiftErrorText(err)+". "+tzHint)
 			return
 		}
-		if !h.answerPresenceWrite(w, r, id, err) {
-			return
-		}
+		h.answerPresenceWrite(w, r, err) // 404, 409 or a logged 500
+		return
 	}
 	h.log.Info("web endpoint shift set", "human", human.ID, "endpoint", id, "cleared", shift == nil)
 	http.Redirect(w, r, "/endpoints#sb-ep-"+id, http.StatusSeeOther)
 }
 
-// answerPresenceWrite answers the store's not-found and conflict for a browser, and reports whether
-// the write went through.
-func (h *Handler) answerPresenceWrite(w http.ResponseWriter, r *http.Request, id string, err error) bool {
+// answerPresenceWrite answers the store's not-found and conflict for a browser: another human's
+// endpoint is the same plain 404 as an unknown id, and a revoked one is 409.
+func (h *Handler) answerPresenceWrite(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case err == nil:
-		return true
 	case errors.Is(err, store.ErrNotFound):
 		http.NotFound(w, r)
 	case errors.Is(err, store.ErrConflict):
@@ -295,7 +294,6 @@ func (h *Handler) answerPresenceWrite(w http.ResponseWriter, r *http.Request, id
 	default:
 		h.fail(w, err)
 	}
-	return false
 }
 
 // renderPresenceError re-renders the Endpoints view with 400 and the refusal on the edited card's
