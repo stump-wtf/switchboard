@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/stump-wtf/switchboard/internal/cred"
+	"github.com/stump-wtf/switchboard/internal/presence"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
 
@@ -195,6 +196,27 @@ func TestNoPresenceOperationLogsACredential(t *testing.T) {
 	}
 }
 
+// waitIdle blocks until the instance's evaluator has finished the evaluation a just-seen audit
+// line came from. A notification that arrives while one is in flight is dropped (evaluateOneBy
+// collapses rushes), and the sweep that then finds the change records no writer, so a test of the
+// writer attribution must not write again until the last write's evaluation is over.
+func (a *digestInstance) waitIdle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		a.eval.mu.Lock()
+		busy := len(a.eval.rushing)
+		a.eval.mu.Unlock()
+		if busy == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the evaluator did not go idle within 10s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // rawToolCall calls one tool on a fresh authenticated session of the fixture's endpoint and returns
 // the result's text, or "" when the call failed at the transport.
 func rawToolCall(t *testing.T, ctx context.Context, a *digestInstance, f *digestFixture, verb string, args map[string]any) string {
@@ -245,4 +267,76 @@ func readRPC(t *testing.T, resp *http.Response) string {
 		}
 	}
 	return strings.Join(data, "\n")
+}
+
+// A CLEARED override is recorded against who cleared it, through the real path: the write's
+// NOTIFY names its writer, the instance's listener hands it to the evaluator, and the audit line
+// says so. Before this story it said `default`, because nothing on the row says who cleared it.
+// The two writers are the agent's own clock_in (clearing its clock-out) and an operator's clear
+// (the store call, with its writer, that the DELETE /presence route makes). An override that ENDS on its own is found
+// by the sweep and is the agent's, with `until` set and the `override_end` reason.
+//
+// Governing: SPEC-0022 REQ "Presence Error Handling and Audit", scenario "A cleared clock-out is
+// recorded against who cleared it" (issue #470).
+func TestAClearedOverrideIsAuditedAgainstWhoClearedIt(t *testing.T) {
+	ctx, f, a := newDigestFixture(t, digestInstanceOpt{record: true})
+
+	// The agent's clock_in clears its own clock-out: the return is the agent's.
+	if out := rawToolCall(t, ctx, a, f, "clock_out", map[string]any{}); !strings.Contains(out, `"presence":"out"`) {
+		t.Fatalf("clock_out: %s", out)
+	}
+	waitSeen(t, ctx, a.st, f.ep, "out")
+	_ = a.waitLog(t, "msg=\"endpoint presence changed\"")
+	a.waitIdle(t)
+	if out := rawToolCall(t, ctx, a, f, "clock_in", map[string]any{}); !strings.Contains(out, `"presence":"in"`) {
+		t.Fatalf("clock_in: %s", out)
+	}
+	waitSeen(t, ctx, a.st, f.ep, "in")
+	logs := a.waitLog(t, "to=in")
+	if by, _ := auditRow(t, ctx, a.st, f.ep); by != "agent" {
+		t.Fatalf("after the agent's clock_in cleared its clock-out the row says changed by %q, want agent", by)
+	}
+	assertAuditLine(t, logs, f.slug, "out", "in", "agent")
+
+	// The operator's clear: the same store calls the DELETE /presence route makes through
+	// writePresenceForHuman, with the writer the route names. (The route itself is driven end to
+	// end above, in TestPresenceAuditTrailCoversTheAgentTheOperatorAndTheShift.)
+	human := "h1"
+	actor := store.PresenceByOperator + ":" + human
+	if _, err := a.st.SetEndpointOverride(ctx, f.ep, store.Override{Presence: presence.Out, By: actor}); err != nil {
+		t.Fatalf("operator clock out: %v", err)
+	}
+	waitSeen(t, ctx, a.st, f.ep, "out")
+	_ = a.waitLog(t, "source=operator:"+human)
+	a.waitIdle(t)
+	if _, err := a.st.ClearEndpointOverride(ctx, f.ep, actor); err != nil {
+		t.Fatalf("operator clear: %v", err)
+	}
+	waitSeen(t, ctx, a.st, f.ep, "in")
+	logs = a.waitLog(t, "to=in source=operator:"+human)
+	assertAuditLine(t, logs, f.slug, "out", "in", actor)
+	assertNoCredential(t, a.logs.String(), f.token)
+
+	// An override that ends on its own: the sweep finds it, and it is still the agent's change.
+	until := time.Now().Add(2 * time.Second).UTC()
+	if _, err := a.st.SetEndpointOverride(ctx, f.ep, store.Override{Presence: presence.Out, By: store.PresenceByAgent, Until: &until}); err != nil {
+		t.Fatalf("timed clock out: %v", err)
+	}
+	waitSeen(t, ctx, a.st, f.ep, "out")
+	time.Sleep(until.Sub(time.Now()) + time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		a.eval.sweep(ctx)
+		if p, err := a.st.EndpointPresence(ctx, f.ep); err == nil && p.Seen == "in" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the sweep never found the override's end")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if by, _ := auditRow(t, ctx, a.st, f.ep); by != "agent" {
+		t.Fatalf("after an agent's override ended the row says changed by %q, want agent", by)
+	}
+	assertAuditLine(t, a.logs.String(), f.slug, "out", "in", "agent")
 }
