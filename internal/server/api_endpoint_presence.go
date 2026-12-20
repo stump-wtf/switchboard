@@ -37,8 +37,11 @@ import (
 	"github.com/stump-wtf/switchboard/internal/store"
 )
 
-// presenceOut is the `presence` verb's shape as the operator API returns it (SPEC-0022 REQ-7).
+// presenceOut is the `presence` verb's shape as the operator API returns it (SPEC-0022 REQ-7),
+// plus the endpoint's slug and who set the override.
 type presenceOut struct {
+	// Slug names the endpoint, so a caller that addressed it by id can say which one answered.
+	Slug     string `json:"slug"`
 	Presence string `json:"presence"`
 	Source   string `json:"source"`
 	// Until is when effective presence next actually changes: an override's end, or a shift boundary.
@@ -379,6 +382,7 @@ func (a *apiHandler) presenceView(r *http.Request, found store.EndpointCard, p s
 	now := time.Now()
 	str, source, _ := presence.Effective(in, now)
 	out := presenceOut{
+		Slug:     found.Slug,
 		Presence: str, Source: source, Shift: p.Shift, Override: p.Override, OverrideBy: p.OverrideBy,
 		Note: note,
 	}
