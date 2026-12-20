@@ -51,7 +51,7 @@ const (
 // invocations to do one todo's work, and N-1 of those found the row already claimed. Unicast makes
 // the herd a dispatch decision instead of a billing one.
 //
-// Selection prefers sessions that can actually receive. inflight > 0 means an open notification
+// Selection prefers sessions that can actually receive. streaming() means an open notification
 // stream (the hanging GET), which is exactly the condition under which pump's write succeeds; a
 // session without one has its doorbell dropped at the transport. Ringing a streamless session
 // while a streaming sibling sat idle would be a silent loss, so streaming candidates are tried
@@ -92,7 +92,7 @@ func (h *Handler) PublishTodoReady(t store.Todo) {
 		if !s.queues[t.Queue] {
 			continue
 		}
-		if s.inflight.Load() > 0 {
+		if s.streaming() {
 			streaming = append(streaming, s)
 		} else {
 			idle = append(idle, s)

@@ -69,7 +69,14 @@ type mcpSession struct {
 
 	// inflight counts HTTP requests currently being served for this session. An open notification
 	// stream (hanging GET) keeps inflight > 0, so it also keeps the session from idling out.
+	// It counts EVERY request, so it is not "has an open stream": an in-flight tools/call POST
+	// reads the same. Streaming is `streams`, and the push paths ask streaming().
 	inflight atomic.Int64
+	// streams counts the session's open standalone notification streams (the hanging GET). Only
+	// one of them is where the transport routes a pushed frame, so this — not inflight — is what
+	// makes a session able to receive a doorbell or a digest (issue #470, from the #667 review: a
+	// session with an in-flight POST attracted a digest that then failed to write and was dropped).
+	streams atomic.Int64
 	// lastSeen is the unix-nano timestamp of the last completed request, for idle expiry.
 	lastSeen atomic.Int64
 
@@ -138,6 +145,10 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Bad Request: GET requires an Mcp-Session-Id header", http.StatusBadRequest)
 			return
 		}
+		// From here to the end of this request the session has an open notification stream: the
+		// one place a pushed frame is written (mcpSession.streaming).
+		s.streams.Add(1)
+		defer s.streams.Add(-1)
 		// The standalone notification stream. Once the SDK has registered it — which it does
 		// before committing the response head — send the reconnect digest, on the endpoint's first
 		// open stream here, and then ring the work that was waiting for a consumer
@@ -180,6 +191,12 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 	}()
 	s.transport.ServeHTTP(w, r)
 }
+
+// streaming reports whether the session has an open standalone notification stream, which is the
+// only request under which the transport takes a pushed frame. It is THE streaming test: the todo
+// doorbell's selection (PublishTodoReady) and both digests (digest.go, digest_reconnect.go) use
+// it, so a digest is never queued on a session the doorbell would not itself call streaming.
+func (s *mcpSession) streaming() bool { return s.streams.Load() > 0 }
 
 // attachHook fires onHead exactly once, and only when the wrapped writer's response head commits
 // with 200 — explicitly via WriteHeader, or implicitly via the first unheaded Write. The SDK

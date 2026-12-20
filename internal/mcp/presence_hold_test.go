@@ -171,15 +171,15 @@ func TestPullVerbsUnchangedWhileOut(t *testing.T) {
 	}
 }
 
-// addSession registers a bare session by hand, as the registry tests do. inflight > 0 stands for an
-// open notification stream.
+// addSession registers a bare session by hand, as the registry tests do. A stream counted on
+// mcpSession.streams stands for an open notification stream.
 func addSession(h *Handler, id, endpointID string, streaming bool) *mcpSession {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := &mcpSession{id: id, endpointID: endpointID, slug: id, queues: map[string]bool{"reviews": true},
 		doorbells: make(chan store.Todo, doorbellBuffer)}
 	if streaming {
-		s.inflight.Store(1)
+		s.streams.Store(1)
 	}
 	h.sessions[id] = s
 	return s

@@ -82,14 +82,14 @@ func (h *Handler) reconnectDigest(s *mcpSession) {
 }
 
 // firstOpenStreamLocked reports whether s is the endpoint's only session with an open stream
-// here. Callers hold h.mu. It reuses mcpSession.inflight, which an open notification stream (the
-// hanging GET) keeps above zero, rather than a second counter that could disagree with it.
+// here. Callers hold h.mu. "Open stream" is mcpSession.streaming, the same test the todo doorbell
+// and the clock-in digest apply, so the three cannot disagree about what streaming means.
 func (h *Handler) firstOpenStreamLocked(s *mcpSession) bool {
-	if s.inflight.Load() <= 0 {
+	if !s.streaming() {
 		return false
 	}
 	for _, o := range h.sessions {
-		if o != s && o.endpointID == s.endpointID && o.inflight.Load() > 0 {
+		if o != s && o.endpointID == s.endpointID && o.streaming() {
 			return false
 		}
 	}

@@ -199,7 +199,9 @@ func (h *Handler) markDigestSeen(t presence.Transition) bool {
 
 // queueDigest puts one digest on a streaming session of the endpoint, chosen by session id so
 // which session of the endpoint is woken is stable, and returns that session and the reply the
-// pump answers on; queued is false when no session here has an open stream or its queue is full. The send is under h.mu against the live registry: a session is looked up and
+// pump answers on; queued is false when no session here has an open stream or its queue is full.
+// "Open stream" is mcpSession.streaming, the doorbell's own test — not inflight > 0, which an
+// in-flight POST also satisfies while giving the digest's write no stream to land on. The send is under h.mu against the live registry: a session is looked up and
 // queued in one critical section, so the frame lands on a session that is registered, and a full
 // queue drops rather than blocks. Like every push here, only one session is woken: several
 // sessions on one endpoint are the same agent as competing consumers (ADR-0008).
@@ -208,7 +210,7 @@ func (h *Handler) queueDigest(endpointID string, msg *jsonrpc.Request) (s *mcpSe
 	defer h.mu.Unlock()
 	var chosen *mcpSession
 	for _, s := range h.sessions {
-		if s.endpointID != endpointID || s.inflight.Load() <= 0 || s.digests == nil || s.digestsClosed {
+		if s.endpointID != endpointID || !s.streaming() || s.digests == nil || s.digestsClosed {
 			continue
 		}
 		if chosen == nil || s.id < chosen.id {
