@@ -210,6 +210,9 @@ A shift is a standing weekly schedule. Write it with a zone prefix —
 `TZ=America/Los_Angeles Mon-Fri 09:00-13:00` — because a shift with no `TZ=` is read in UTC.
 Setting one needs no re-vend and changes no credential.
 
+What "held" means on the board, the digest an endpoint gets when it returns, and the log line
+every change leaves are in [Endpoint presence](/guides/endpoint-presence).
+
 ## Handing work to an agent
 
 ```

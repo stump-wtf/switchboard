@@ -158,6 +158,7 @@ docker compose logs switchboard
 level=INFO msg="database ready"
 level=INFO msg="switchboard listening" addr=0.0.0.0:8080 base_url=http://127.0.0.1:8080 oidc=false dev_login=false
 level=INFO msg="listening for todo_ready wakeups" channel=todo_ready
+level=INFO msg="listening for notifications" channel=endpoint_presence
 ```
 
 `curl http://127.0.0.1:8080/login` then returns the login page. With no OIDC configured it says
@@ -192,6 +193,7 @@ level=INFO msg="database ready"
 level=INFO msg="webhook signing secrets encrypted at rest"
 level=INFO msg="switchboard listening" addr=127.0.0.1:8080 base_url=https://switchboard.example.com oidc=true dev_login=false
 level=INFO msg="listening for todo_ready wakeups" channel=todo_ready
+level=INFO msg="listening for notifications" channel=endpoint_presence
 ```
 
 Check the `oidc=` and `dev_login=` values on that line: they tell you which login paths are live.
@@ -264,6 +266,26 @@ These rules matter more than the rest:
 
 Switchboard is a complete OIDC relying party with its own login, so don't put forward-auth in front
 of it.
+
+## Presence: no settings, three things to know
+
+Endpoint presence ([guide](/guides/endpoint-presence)) adds no environment variable and no flag.
+An endpoint with no shift and no override behaves exactly as it did before presence existed. Three
+things matter when you run it:
+
+- **Every instance listens on `endpoint_presence`.** It is the same kind of dedicated LISTEN
+  connection as `todo_ready`, and it is what makes a clock-out on one instance hold doorbells on
+  the others within seconds. A periodic check every 30 seconds is the fallback, so a blocked or
+  dropped notification costs at most 30 seconds of extra rings, never a lost one.
+- **A digest is one frame on the notification stream.** It goes through the same long-lived `GET`
+  as a todo doorbell, so the reverse-proxy rules above apply to it unchanged. If your proxy puts a
+  write timeout on `/mcp/*`, or buffers it, digests fail at the socket; switchboard logs
+  `mcp clock-in digest write failed; dropped, nothing marked` and the sweep rings the todos
+  individually afterwards. It degrades to rings, not to silence.
+- **Nothing to tune, and no metric yet.** The digest's 10-minute reconnect window, the 8-hour cap
+  on an agent's `clock_in`, and the ring budget a digest mark leaves alone are fixed. To see what
+  presence did, read the log: one `endpoint presence changed` line per change, with the endpoint,
+  the old and new presence, who changed it and until when.
 
 ## Sign-in (OIDC)
 
