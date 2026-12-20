@@ -12,7 +12,8 @@ package server
 //
 // Several instances therefore evaluate the same endpoint at the same moment, which is the point:
 // the claim is a conditional row update, exactly one of them wins, and only the winner acts here.
-// An evaluation already running for an endpoint is not started again; the next tick covers it.
+// An evaluation already running for an endpoint is not started again; a write that lands during it is
+// kept and evaluated once it finishes (evaluateOneBy).
 //
 // Every claimed transition is logged with the endpoint slug, old and new presence and who changed
 // it (SPEC-0022 REQ "Presence Error Handling and Audit"). A return is handed to onIn, which
@@ -38,11 +39,12 @@ type presenceEvaluator struct {
 	onIn func(presence.Transition)
 
 	mu      sync.Mutex
-	rushing map[string]bool // endpoints with an evaluation in flight
+	rushing map[string]bool   // endpoints with an evaluation in flight
+	pending map[string]string // endpoints written to mid-evaluation: the latest notification's actor
 }
 
 func newPresenceEvaluator(st presence.TransitionStore, log *slog.Logger, onIn func(presence.Transition)) *presenceEvaluator {
-	return &presenceEvaluator{store: st, log: log, onIn: onIn, rushing: map[string]bool{}}
+	return &presenceEvaluator{store: st, log: log, onIn: onIn, rushing: map[string]bool{}, pending: map[string]string{}}
 }
 
 // setOnIn replaces what a claimed return is handed to, under the evaluator's mutex so a change
@@ -72,28 +74,45 @@ func (e *presenceEvaluator) evaluateOne(endpointID string) {
 
 // evaluateOneBy is evaluateOne for a write whose notification named its actor, so the transition
 // is recorded against them when the write cleared an override or a shift.
+//
+// A write that lands while an evaluation of the same endpoint is in flight is kept, not dropped
+// (issue #675): the in-flight evaluation may already have read the row before that write, so the
+// endpoint is evaluated once more when it finishes, against the latest write's actor. Several
+// writes in one evaluation's flight coalesce into that one further evaluation. Each endpoint has
+// its own goroutine, at most one, and it ends with its last evaluation: nothing outlives a sweep's
+// worth of work after the last write.
 func (e *presenceEvaluator) evaluateOneBy(endpointID, actor string) {
 	e.mu.Lock()
 	if e.rushing[endpointID] {
+		e.pending[endpointID] = actor
 		e.mu.Unlock()
 		return
 	}
 	e.rushing[endpointID] = true
 	e.mu.Unlock()
 	go func() {
-		defer func() {
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), presenceEvaluateTimeout)
+			claimed, err := presence.EvaluateEndpointBy(ctx, e.store, time.Now(), endpointID, actor)
+			cancel()
+			if err != nil {
+				e.log.Warn("presence evaluator", "endpoint_id", endpointID, "err", err)
+			} else {
+				e.announce(claimed)
+			}
 			e.mu.Lock()
-			delete(e.rushing, endpointID)
+			next, again := e.pending[endpointID]
+			if again {
+				delete(e.pending, endpointID)
+			} else {
+				delete(e.rushing, endpointID)
+			}
 			e.mu.Unlock()
-		}()
-		ctx, cancel := context.WithTimeout(context.Background(), presenceEvaluateTimeout)
-		defer cancel()
-		claimed, err := presence.EvaluateEndpointBy(ctx, e.store, time.Now(), endpointID, actor)
-		if err != nil {
-			e.log.Warn("presence evaluator", "endpoint_id", endpointID, "err", err)
-			return
+			if !again {
+				return
+			}
+			actor = next
 		}
-		e.announce(claimed)
 	}()
 }
 

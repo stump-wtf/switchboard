@@ -543,6 +543,14 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **A presence write that lands while its endpoint is being evaluated is no longer dropped.** The
+  evaluator ran one evaluation per endpoint at a time and discarded a second notification that
+  arrived mid-evaluation, so a quick second write (a clock-out cleared straight away) was not
+  re-evaluated until the 30-second sweep and its audit line named no writer. The notification is now
+  kept and the endpoint is evaluated once more, against that write's writer, as soon as the in-flight
+  evaluation finishes; several writes in one flight coalesce into that one further evaluation
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Presence Error Handling and Audit").
+
 - **A digest that died at the socket no longer marks its todos as told.** The transport reports a
   pushed frame as written when its write returns, but the flush that puts it on the socket is
   best-effort and its error was discarded, so a digest written to a dead stream was logged as

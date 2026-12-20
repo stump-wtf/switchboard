@@ -204,9 +204,8 @@ func TestNoPresenceOperationLogsACredential(t *testing.T) {
 }
 
 // waitIdle blocks until the instance's evaluator has finished the evaluation a just-seen audit
-// line came from. A notification that arrives while one is in flight is dropped (evaluateOneBy
-// collapses rushes), and the sweep that then finds the change records no writer, so a test of the
-// writer attribution must not write again until the last write's evaluation is over.
+// line came from. A notification that arrives while one is in flight is evaluated once that one
+// is over (evaluateOneBy), so the test waits for the audit line of each write before the next.
 func (a *digestInstance) waitIdle(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
