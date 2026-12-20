@@ -54,7 +54,7 @@ func (c *steppedClock) now() time.Time {
 // wall-clock sleep that could pass only because a slow runner had not got there yet.
 func (c *steppedClock) waitReads(t *testing.T, n int64) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(relayWait)
 	for c.reads.Load() < n {
 		if time.Now().After(deadline) {
 			t.Fatalf("the trigger read the clock %d times, want at least %d", c.reads.Load(), n)
@@ -142,7 +142,7 @@ func waitForRelays(t *testing.T, e *e2eRelay, n int) []Relay {
 				t.Fatalf("a clock-in relay carries %T, want a full work item", r.Work)
 			}
 			out = append(out, r)
-		case <-time.After(5 * time.Second):
+		case <-time.After(relayWait):
 			t.Fatalf("the peer received %d of %d relays", len(out), n)
 		}
 	}
@@ -294,7 +294,7 @@ func TestE2EUndeliveredReFireReleasesItsClaim(t *testing.T) {
 	}
 	e.tr.RelayBacklog(ctx, mustClockIn(t, ctx, st, peer, monday))
 	waitForRelays(t, e, 1)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(relayWait)
 	for {
 		td := todoState(t, ctx, st, peer, id)
 		if td.State == "pending" && td.Owner == "" {

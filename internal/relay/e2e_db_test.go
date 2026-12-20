@@ -98,6 +98,10 @@ type e2eRelay struct {
 	relays chan Relay
 }
 
+// relayWait is how long a test waits for a relay it expects. Generous for a loaded CI runner,
+// where a relay's store round trips (peer read, presence, claim) can take seconds.
+const relayWait = 20 * time.Second
+
 // e2eStart subscribes a trigger to st's ready hook, beside whatever is already there.
 func e2eStart(t *testing.T, st *store.Store, send func(context.Context, Relay, int) (int, error)) *e2eRelay {
 	t.Helper()
@@ -136,7 +140,7 @@ func (e *e2eRelay) waitRelay(t *testing.T) Relay {
 	select {
 	case r := <-e.relays:
 		return r
-	case <-time.After(5 * time.Second):
+	case <-time.After(relayWait):
 		t.Fatal("no relay was sent")
 		return Relay{}
 	}
@@ -398,12 +402,19 @@ func TestE2ETwoInstancesOneRelay(t *testing.T) {
 		select {
 		case r := <-e.relays:
 			sent <- r
-		case <-time.After(5 * time.Second):
+		case <-time.After(relayWait):
 		}
 	}
 	go waitInstance(one)
 	go waitInstance(two)
-	third := <-sent
+	// Bounded on purpose: if neither instance relayed in time, that is a failure to report, not a
+	// receive to block on for the rest of the package's timeout.
+	var third Relay
+	select {
+	case third = <-sent:
+	case <-time.After(relayWait):
+		t.Fatalf("neither instance relayed todo %s in %s", td2.ID, relayWait)
+	}
 	one.assertNoRelay(t)
 	two.assertNoRelay(t)
 	if n := one.sends.Load() + two.sends.Load(); n != 2 || third.TodoID != td2.ID {
@@ -421,7 +432,7 @@ func TestE2EFailedRelayReleasesTheTodo(t *testing.T) {
 
 	td := create(t, ctx, st, peer, "e2e-1", true)
 	e.waitRelay(t)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(relayWait)
 	for attempts.Load() < 3 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -505,7 +516,7 @@ func TestE2ERelayPostRecordsTheTaskAndCallback(t *testing.T) {
 	if err != nil || found.ID != td.ID {
 		t.Fatalf("by token hash = %s, %v", found.ID, err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(relayWait)
 	for time.Now().Before(deadline) && todoState(t, ctx, st, peer, td.ID).A2ATaskID != "task-7" {
 		time.Sleep(10 * time.Millisecond)
 	}
