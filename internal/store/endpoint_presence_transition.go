@@ -29,11 +29,11 @@ import (
 )
 
 // PresenceTransitionPayload separates the parts of the transition broadcast on
-// endpoint_presence: "<endpoint_id>:<to>:<changed_at>:<reason>". An id is a UUID, which has no
+// endpoint_presence: "<endpoint_id>|<to>|<changed_at>|<reason>". An id is a UUID, which has no
 // colon, a presence is one word and a reason is one snake_case word, so the splits are exact
 // whatever the timestamp's zone writes. The payload a presence WRITE sends is the bare endpoint
 // id, and stays that.
-const presenceTransitionSep = ":"
+const presenceTransitionSep = "|"
 
 // PresenceTransitionPayload builds the broadcast a claimant sends: one notification, naming the
 // endpoint, the presence it now has, and the instant that identifies this transition.
@@ -67,7 +67,7 @@ func scanPresenceCandidate(row pgx.Row) (presence.Candidate, error) {
 		&p.Seen, &p.ChangedAt, &p.ChangedBy); err != nil {
 		return c, fmt.Errorf("store: scan presence candidate: %w", err)
 	}
-	c.Seen = p.Seen
+	c.Seen, c.ChangedAt = p.Seen, p.ChangedAt
 	in, err := p.Inputs()
 	if err != nil {
 		return c, err
@@ -197,7 +197,7 @@ func (s *Store) PendingDoorbellTodosSummary(ctx context.Context, endpointID stri
 
 // MarkDigestRung sets last_ringed_at to `at` on exactly the counted rows — the ids handed in,
 // never a queue or endpoint predicate, and never a second read of the backlog — without touching
-// ring_attempts. Only rows still pending on that endpoint are marked: a todo claimed or completed
+// ring_attempts. Only rows still pending and unquarantined on that endpoint are marked: a todo claimed or completed
 // between the count and the mark has no use for last_ringed_at, and a row that is not one of the
 // counted ids cannot be marked by accident. Returns how many rows were marked.
 //
@@ -210,7 +210,7 @@ func (s *Store) MarkDigestRung(ctx context.Context, endpointID string, ids []str
 	}
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE todos SET last_ringed_at = $3
-		WHERE endpoint_id = $1 AND id = ANY($2::text[]) AND state = 'pending'`, endpointID, ids, at)
+		WHERE endpoint_id = $1 AND id = ANY($2::text[]) AND state = 'pending' AND queue <> 'quarantine'`, endpointID, ids, at)
 	if err != nil {
 		return 0, fmt.Errorf("store: mark digest rung: %w", err)
 	}

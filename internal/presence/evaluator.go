@@ -33,6 +33,8 @@ type Candidate struct {
 	// Slug is the endpoint's slug, for the log line a claimed transition writes.
 	Slug   string
 	Inputs Inputs
+	// ChangedAt is when presence_seen last moved (presence_changed_at), or nil if it never did.
+	ChangedAt *time.Time
 	// Seen is presence_seen: "in" or "out".
 	Seen string
 }
@@ -84,7 +86,7 @@ func Evaluate(ctx context.Context, st TransitionStore, now time.Time, candidates
 		}
 		by := ChangedBy(c.Inputs, source)
 		t := Transition{EndpointID: c.ID, Slug: c.Slug, From: c.Seen, To: to, ChangedBy: by}
-		t.Reason = Reason(t, c.Inputs, now)
+		t.Reason = Reason(t, c, now)
 		claimedT, ok, err := st.ClaimPresenceTransition(ctx, c.ID, to, by, t.Reason)
 		if err != nil {
 			return claimed, err
@@ -136,11 +138,9 @@ func ChangedBy(in Inputs, source string) string {
 // triggered is detected within one interval.
 const MinEvaluateInterval = 30 * time.Second
 
-// overrideEndLookback is how far back Reason looks for an override that was deciding. The
-// evaluator runs at least every 30 seconds (and at once after a write), so an override that has
-// just ended was live this recently; one that ended hours ago, during an outage, reads as what
-// has decided since.
-const overrideEndLookback = time.Minute
+// overrideEdge is how far either side of an override's end Reason samples, to ask whether that
+// instant itself changed the endpoint's presence.
+const overrideEdge = time.Second
 
 // Reason names why an endpoint came back, for the digest's `meta.reason`. It answers only for a
 // return (To == In); anything else has no digest and no reason.
@@ -148,13 +148,20 @@ const overrideEndLookback = time.Minute
 //	agent override     → clock_in        operator override → operator
 //	an override ended  → override_end    the shift started  → shift_start
 //
+// An override "ended" the endpoint's time out when its own end — the earlier of its `until` and
+// the first shift boundary after it was set — is the instant presence went from out to in:
+// sampled either side of that instant, the override still decided before it and the endpoint is
+// in after it. That return is decided once, at or after that instant, so if presence_seen
+// already moved at or after it, this return is a later one and belongs to what decides now.
+//
 // A cleared override is not on the row any more, so a return it caused is named by whatever
-// decides now: the shift's start, or the default, which only a clock_in or an operator's clear
+// decides now: the shift's start, or the default — which only a clock_in or an operator's clear
 // produces, and reads clock_in.
-func Reason(t Transition, in Inputs, now time.Time) string {
+func Reason(t Transition, c Candidate, now time.Time) string {
 	if t.To != In {
 		return ""
 	}
+	in := c.Inputs
 	_, source, _ := Effective(in, now)
 	switch source {
 	case SourceAgent:
@@ -162,11 +169,44 @@ func Reason(t Transition, in Inputs, now time.Time) string {
 	case SourceOperator:
 		return ReasonOperator
 	}
-	if _, before, _ := Effective(in, now.Add(-overrideEndLookback)); before == SourceAgent || before == SourceOperator {
-		return ReasonOverrideEnd
+	if in.Override == Out {
+		if end, ok := overrideEnd(in); ok && !end.After(now) && (c.ChangedAt == nil || c.ChangedAt.Before(end)) {
+			before, _, _ := Effective(in, end.Add(-overrideEdge))
+			after, _, _ := Effective(in, end.Add(overrideEdge))
+			if before == Out && after == In {
+				return ReasonOverrideEnd
+			}
+		}
 	}
 	if source == SourceShift {
 		return ReasonShiftStart
 	}
 	return ReasonClockIn
+}
+
+// overrideEnd is when a stored override ends on its own: its fixed end, the first shift boundary
+// after it was set, whichever is earlier — or never, for an endless one with no shift.
+func overrideEnd(in Inputs) (time.Time, bool) {
+	var until, boundary *time.Time
+	if in.OverrideUntil != nil {
+		u := *in.OverrideUntil
+		until = &u
+	}
+	if in.Shift != nil && !in.OverrideSetAt.IsZero() {
+		if b, ok := in.Shift.NextChange(in.OverrideSetAt); ok {
+			boundary = &b
+		}
+	}
+	switch {
+	case until != nil && boundary != nil:
+		if boundary.Before(*until) {
+			return *boundary, true
+		}
+		return *until, true
+	case until != nil:
+		return *until, true
+	case boundary != nil:
+		return *boundary, true
+	}
+	return time.Time{}, false
 }

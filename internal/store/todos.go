@@ -1876,7 +1876,7 @@ func (s *Store) RingUnclaimed(ctx context.Context, receivers []string) ([]Todo, 
 			    -- first step from the digest, as from creation (SPEC-0011 REQ "Doorbell
 			    -- Heartbeat"; SPEC-0022 scenario "Digest does not starve or double-ring a todo").
 			    OR t.last_ringed_at < now() - (
-			      CASE WHEN t.ring_attempts = 0 THEN $3::interval ELSE (
+			      CASE WHEN t.ring_attempts = 0 THEN $2::interval ELSE (
 			        CASE t.ring_attempts
 			          WHEN 1 THEN $3::interval
 			          WHEN 2 THEN $4::interval

@@ -59,7 +59,7 @@ const presenceChannel = "endpoint_presence"
 // on ANY instance, which is what bounds a cross-instance presence change to seconds (SPEC-0022
 // REQ-5 "Held Doorbells": 5 seconds from the broadcast); the periodic re-read in
 // presenceRefresher is the bound when a notification is lost. A claimed transition sends
-// "<id>:<to>:<changed_at>:<reason>" instead (store.PresenceTransitionPayload), which the callback
+// "<id>|<to>|<changed_at>|<reason>" instead (store.PresenceTransitionPayload), which the callback
 // answers with a refresh and, for a return, this instance's clock-in digest (presence_evaluator.go).
 func listenEndpointPresence(ctx context.Context, dsn string, log *slog.Logger, onChanged func(ctx context.Context, payload string)) {
 	listenNotify(ctx, dsn, presenceChannel, log, onChanged)
