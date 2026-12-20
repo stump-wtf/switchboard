@@ -25,6 +25,19 @@ func (h *Handler) onStreamOpen(s *mcpSession) {
 	h.ringOnAttach(s)
 }
 
+// runStreamOpen is the stream-open goroutine: onStreamOpen, then any installed test hook once
+// that work has finished. Tests wait on the hook's signal instead of a wall-clock delay, so a
+// digest test's backlog is set only after the reconnect digest has read the empty one (#677).
+func (h *Handler) runStreamOpen(s *mcpSession) {
+	h.onStreamOpen(s)
+	h.mu.Lock()
+	hook := h.streamOpenHook
+	h.mu.Unlock()
+	if hook != nil {
+		hook(s)
+	}
+}
+
 // reconnectDigest sends the reconnect digest for the stream s just opened, and nothing else. It
 // sends only when all of these hold:
 //

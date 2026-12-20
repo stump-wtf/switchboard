@@ -172,7 +172,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 		ka := newStreamKeepAliveWriter(w, h.streamKeepAliveInterval())
 		ka.onWriteErr = s.recordStreamErr
 		defer ka.stop()
-		w = &attachHook{ResponseWriter: ka, onHead: func() { go h.onStreamOpen(s) }}
+		w = &attachHook{ResponseWriter: ka, onHead: func() { go h.runStreamOpen(s) }}
 	case http.MethodPost:
 		if s == nil {
 			var err error
