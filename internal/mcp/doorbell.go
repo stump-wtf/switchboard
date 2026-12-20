@@ -160,7 +160,18 @@ const attachRingTimeout = 5 * time.Second
 //
 // @justinabrahms 09/13/2026 - Added: a restarted worker waited out the sweep's first backoff for
 // work that had landed while it was down, and never heard of rows whose ring budget was spent.
+//
+// An endpoint that is out is not rung here either (SPEC-0022 REQ-5 "Held Doorbells"): its work
+// stays pending with its whole ring budget until it is back in. Ringing it would spend that budget
+// on a session that is winding down, and each failed write would count toward the deaf-consumer
+// warning in pump — reading a planned night off as a fault. ADR-0027 names that confusion as the
+// failure presence exists to remove.
+//
+// @joestump-agent 12/20/2026 - Added the presence gate (#469).
 func (h *Handler) ringOnAttach(s *mcpSession) {
+	if h.heldEndpoint(s.endpointID) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), attachRingTimeout)
 	defer cancel()
 	queues := make([]string, 0, len(s.queues))
