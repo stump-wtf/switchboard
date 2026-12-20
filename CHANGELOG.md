@@ -26,6 +26,27 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   is past `SWITCHBOARD_A2A_PEER_CARD_TTL`, the card is re-fetched (a failed refresh keeps the old
   one). A relay the shutdown cancels between attempts is abandoned, not counted as a peer failure. A
   forward migration brings the relay Task id cap to 256 on databases migrated before its correction.
+
+- **Endpoint presence gets its foundation: the model, the columns and the shift grammar.** An
+  endpoint is about to be able to clock out: to stop being rung while its agent is away, and to be
+  handed a digest of what waited when it returns ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),
+  [SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md)). This change lays the part every
+  later story reads and changes nothing an agent or an operator can see yet. A new `internal/presence`
+  package decides effective presence in one pure function, `Effective`: a live override decides,
+  then the endpoint's weekly shift, then the endpoint is in. An override ends at the first shift
+  boundary after it was set, whether that boundary is a shift start or a shift end, so a clock-out at
+  10:00 on a `Mon-Fri 09:00-13:00` shift lasts to 13:00 and no further. `ParseShift` reads the
+  `operating_hours` grammar Harness defines — an optional `TZ=`/`CRON_TZ=` zone, `;`-separated
+  windows, day ranges and lists, overnight windows, `24:00` as an end — with the zone database
+  embedded and membership decided on wall-clock time, so a DST transition shortens or lengthens a
+  window instead of skipping it; a shift with no zone prefix is read in UTC. Migration 0043 adds the
+  presence columns to `endpoints` (shift, override, its anchor and origin, and the effective presence
+  last acted upon). Every default preserves today's behaviour: an endpoint that predates it reads
+  back as `in`. The store reads the columns in the same row wherever an endpoint is already read
+  (vend, the agent's endpoint list, the operator's endpoint cards, and a dedicated read), and writes
+  them through validated set-override, clear-override and set-shift calls that each notify
+  `endpoint_presence`. SPEC-0022's front matter moves from `draft` to `approved`, matching its
+  accepted ADR.
 - **Agent relays close the loop: the token-gated callback route.** The peer's answer to a relay now
   has somewhere to land. `POST /relay/{token}` takes one JSON value in A2A's `StreamResponse` shapes
   (a `Task`, a `TaskStatusUpdateEvent` or a `TaskArtifactUpdateEvent`), and the 128-bit per-relay
