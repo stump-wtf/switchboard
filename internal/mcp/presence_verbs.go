@@ -77,7 +77,7 @@ type clockInIn struct {
 type presenceOut struct {
 	Presence string  `json:"presence" jsonschema:"in or out: whether this endpoint is taking doorbells now"`
 	Source   string  `json:"source" jsonschema:"what decided it: shift, agent, operator, or default (no shift and no override)"`
-	Until    *string `json:"until" jsonschema:"RFC 3339 time this answer stops holding: on clock_in and clock_out, the end of the override just set; on presence, when effective presence next actually changes. Null when the stored state never changes it, such as a clock-out on an endpoint with no shift"`
+	Until    *string `json:"until" jsonschema:"RFC 3339 time this answer stops holding: on clock_in and clock_out, the end of the rule now deciding (the override just set, or the shift's boundary when a clock_in cleared one); on presence, when effective presence next actually changes. Null when the stored state never changes it, such as a clock-out on an endpoint with no shift"`
 	Shift    *string `json:"shift" jsonschema:"this endpoint's weekly shift as its human set it; null when it has none"`
 	// Override and OverrideUntil are the stored override itself, when one is set: what an agent or
 	// the operator last decided, and when it ends. They differ from `until` on purpose — a clock-out
