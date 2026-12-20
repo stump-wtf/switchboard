@@ -15,6 +15,25 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **A returning agent gets one digest of what waited.** When an endpoint's effective presence goes
+  from `out` to `in` — a `clock_in`, an operator change, a shift start or an override ending — its
+  session receives one `notifications/claude/channel` digest instead of a doorbell per todo:
+  `meta.kind = "digest"`, `meta.pending`, `meta.queues` (sorted, comma-joined) and `meta.reason`
+  (`clock_in`, `operator`, `shift_start`, `override_end`). It is sent only when at least one
+  push-eligible todo is waiting, and it names no todo: it carries counts, queue names and the
+  oldest wait, nothing from a webhook body, so an agent answers it with `claim_next`. The todos it
+  counted are marked as rung at the digest time without spending ring budget, so the heartbeat
+  sweep waits the first backoff step from the digest before it rings any of them again. The
+  transition is decided once across all instances and restarts by a conditional update of
+  `presence_seen`; each instance hosting a streaming session for the endpoint sends one digest to
+  one of its own, and a digest that cannot be written is logged and dropped, never retried
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Clock-In Digest",
+  [ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md)). A presence evaluator
+  runs every 30 seconds on each instance and right after any presence write. The session
+  `instructions` now describe both doorbell shapes, and a todo whose own kind is `digest` carries
+  it as `meta.todo_kind` so it cannot be mistaken for one. The reconnect digest is not part of
+  this change: a session that opens its stream is still rung for waiting work one todo at a time.
+
 - **Agents can clock out, clock in and ask about their presence.** Every endpoint session is offered
   three new verbs, `clock_out`, `clock_in` and `presence`, without a re-vend: they are self verbs,
   held by every session whatever its grant because they act only on the caller's own endpoint and
