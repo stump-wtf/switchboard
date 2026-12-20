@@ -66,6 +66,24 @@ func EventVerbs() []string {
 	return []string{"list_webhook_events", "get_webhook_event", "replay_webhook_event"}
 }
 
+// SelfVerbs returns the SPEC-0022 presence verbs in display order: clock_out, clock_in, presence.
+// They are SELF verbs — each acts only on the caller's own endpoint and takes no argument that
+// could name an endpoint, queue, todo or webhook — so the boundary offers them to every
+// authenticated session and no grant holds them. They are therefore deliberately NOT part of
+// AllVerbs, VerbOrder or any preset: the vend wizard and the OAuth consent screen enumerate those,
+// and a self verb is not grantable.
+//
+// Governing: SPEC-0022 REQ "Presence Verbs", REQ "Self Verbs Are Unscoped".
+func SelfVerbs() []string {
+	return []string{"clock_out", "clock_in", "presence"}
+}
+
+// selfVerbs is the set scopeGuard exempts and registerPresenceTools always registers.
+var selfVerbs = verbSet(SelfVerbs())
+
+// IsSelfVerb reports whether verb is one of the unscoped self verbs.
+func IsSelfVerb(verb string) bool { return selfVerbs[verb] }
+
 // WebhookAdminVerbs returns the verbs that change how deliveries reach endpoints, rather than how
 // one endpoint works: the webhook lifecycle, routing, rules and trusted-actor verbs, then the event
 // history including replay. It is the blast-radius set issue #589 describes, the grant a worker lane

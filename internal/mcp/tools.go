@@ -261,6 +261,10 @@ func (h *Handler) registerTools(srv *sdk.Server, ep store.AuthEndpoint) {
 	// endpoint's tools/list cannot carry it: it reaches this loop only when a vend named the verb or
 	// its preset (queue_operator.go, ADR-0056).
 	h.registerQueueOperatorTools(srv, ep)
+	// The SPEC-0022 self verbs (presence_verbs.go) are registered for EVERY session, whatever the
+	// grant holds: they act only on the caller's own endpoint and take nothing that could address
+	// another, so no grant holds them (REQ "Self Verbs Are Unscoped").
+	h.registerPresenceTools(srv, ep)
 }
 
 // scopeGuard intercepts tools/call before dispatch: a known verb (SPEC-0006 agent verb or
@@ -271,8 +275,19 @@ func (h *Handler) scopeGuard(ep store.AuthEndpoint) sdk.Middleware {
 	return func(next sdk.MethodHandler) sdk.MethodHandler {
 		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
 			if method == "tools/call" {
+				if p, ok := req.GetParams().(*sdk.CallToolParamsRaw); ok && selfVerbs[p.Name] {
+					// A self verb is exempt from the allowlist but not from its argument guard: an
+					// argument it does not declare is refused here, with the stable code, before the
+					// tool handler runs (SPEC-0022 REQ "Self Verbs Are Unscoped").
+					if err := checkSelfVerbArgs(p.Name, p.Arguments); err != nil {
+						h.log.Warn("mcp self verb refused an argument", "slug", ep.Slug, "tool", p.Name, "err", err)
+						res := &sdk.CallToolResult{}
+						res.SetError(err)
+						return res, nil
+					}
+				}
 				if p, ok := req.GetParams().(*sdk.CallToolParamsRaw); ok &&
-					(agentVerbs[p.Name] || eventVerbs[p.Name] || webhookVerbs[p.Name] || notifyHookVerbs[p.Name] || a2aPeerVerbs[p.Name] || leaseVerbs[p.Name] || queueOperatorVerbs[p.Name]) && !verbAllowed(ep.ScopeVerbs, p.Name) {
+					(agentVerbs[p.Name] || eventVerbs[p.Name] || webhookVerbs[p.Name] || notifyHookVerbs[p.Name] || a2aPeerVerbs[p.Name] || leaseVerbs[p.Name] || queueOperatorVerbs[p.Name] || selfVerbs[p.Name]) && !selfVerbs[p.Name] && !verbAllowed(ep.ScopeVerbs, p.Name) {
 					h.log.Warn("mcp verb out of scope", "slug", ep.Slug, "tool", p.Name,
 						"err", fmt.Errorf("tools/call %s: %w", p.Name, errForbidden))
 					res := &sdk.CallToolResult{}

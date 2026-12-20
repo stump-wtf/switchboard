@@ -15,6 +15,24 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **Agents can clock out, clock in and ask about their presence.** Every endpoint session is offered
+  three new verbs, `clock_out`, `clock_in` and `presence`, without a re-vend: they are self verbs,
+  held by every session whatever its grant because they act only on the caller's own endpoint and
+  take nothing that could address another one ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),
+  [SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md)). All three answer with the same shape:
+  whether the endpoint is `in` or `out`, what decided it (`shift`, `agent`, `operator` or `default`),
+  `until` when that changes, its `shift`, the override set on it, and how many todos are waiting for
+  a doorbell. `clock_out` stops the endpoint being rung until it clocks in, or, with a shift, until
+  the shift's next boundary. `clock_in` clears a clock-out inside a shift and, outside one, keeps the
+  endpoint in for `for` (default `1h`, at most `8h`) or until the shift starts, whichever is earlier.
+  The 8-hour cap is fixed, not configurable per endpoint. Repeating either verb writes nothing. A
+  call carrying an argument a self verb does not declare (an `endpoint`, a `queue`, a todo id) is
+  refused with `invalid_argument`. On `presence`, `until` is when effective presence actually
+  changes, and a shift with no `TZ=` prefix is reported as read in UTC. The vend wizard and the OAuth
+  consent screen do not list the self verbs, because they are not grantable. The verbs do not change
+  delivery yet: while an endpoint is out its doorbells are still sent until the held-doorbell story
+  of #462 lands.
+
 - **Agent relays keep score of a peer: relay health and auto-disable.** Every finished relay is
   now recorded against the peer it was sent to — when the last one finished, the status it last
   answered or the classified reason it failed (`timeout`, `tls`, `rejected_ssrf`, `network`, a
