@@ -140,7 +140,7 @@ func (a *apiHandler) SetEndpointPresence(w http.ResponseWriter, r *http.Request)
 	}
 	p, err := a.st.SetEndpointOverrideForHuman(r.Context(), found.ID, human.ID,
 		store.Override{Presence: in.Presence, By: store.PresenceByOperator + ":" + human.ID, Until: until})
-	if !a.writePresenceResult(w, r, "set endpoint presence", found, err) {
+	if !a.writePresenceResult(w, "set endpoint presence", found, err) {
 		return
 	}
 	a.logPresenceChange(found, before, p, human.ID)
@@ -170,7 +170,7 @@ func (a *apiHandler) ClearEndpointPresence(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	p, err := a.st.ClearEndpointOverrideForHuman(r.Context(), found.ID, human.ID)
-	if !a.writePresenceResult(w, r, "clear endpoint presence", found, err) {
+	if !a.writePresenceResult(w, "clear endpoint presence", found, err) {
 		return
 	}
 	a.logPresenceChange(found, before, p, human.ID)
@@ -230,7 +230,7 @@ func (a *apiHandler) SetEndpointShift(w http.ResponseWriter, r *http.Request) {
 			"shift: "+shiftErrorText(err)+". "+tzHint, nil)
 		return
 	}
-	if !a.writePresenceResult(w, r, "set endpoint shift", found, err) {
+	if !a.writePresenceResult(w, "set endpoint shift", found, err) {
 		return
 	}
 	a.log.Info("api endpoint shift set", "human", human.ID, "slug", found.Slug, "endpoint", found.ID,
@@ -321,7 +321,7 @@ func (a *apiHandler) parseUntil(w http.ResponseWriter, raw json.RawMessage) (*ti
 
 // writePresenceResult answers the store's not-found and conflict for a human, and reports whether
 // the caller may go on to write the new state.
-func (a *apiHandler) writePresenceResult(w http.ResponseWriter, r *http.Request, what string, found store.EndpointCard, err error) bool {
+func (a *apiHandler) writePresenceResult(w http.ResponseWriter, what string, found store.EndpointCard, err error) bool {
 	switch {
 	case err == nil:
 		return true
