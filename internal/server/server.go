@@ -28,6 +28,7 @@ import (
 	"github.com/stump-wtf/switchboard/internal/metrics"
 	"github.com/stump-wtf/switchboard/internal/notifyhook"
 	"github.com/stump-wtf/switchboard/internal/oauthsrv"
+	"github.com/stump-wtf/switchboard/internal/presence"
 	"github.com/stump-wtf/switchboard/internal/push"
 	"github.com/stump-wtf/switchboard/internal/relay"
 	"github.com/stump-wtf/switchboard/internal/routing"
@@ -297,10 +298,20 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// endpoint_presence with the endpoint id; this loop refreshes the MCP handler's cached copy for
 	// that endpoint, so an out endpoint on another instance holds its doorbells here within seconds.
 	// The timer is the fallback for a notification this instance never received.
-	go listenEndpointPresence(ctx, cfg.DatabaseURL, log, func(nctx context.Context, endpointID string) {
-		mcph.RefreshPresence(nctx, endpointID)
+	//
+	// The payload is a bare endpoint id after a presence write — refresh, then evaluate that
+	// endpoint now — or a claimed transition's broadcast "<id>:<to>:<changed_at>:<reason>", on
+	// which a return also delivers this instance's clock-in digest (presence_evaluator.go).
+	evaluator := newPresenceEvaluator(st, log, mcph.DeliverDigest)
+	go listenEndpointPresence(ctx, cfg.DatabaseURL, log, func(nctx context.Context, payload string) {
+		onPresenceNotification(nctx, payload, mcph, evaluator)
 	})
 	go presenceRefresher(ctx, log, func(rctx context.Context) { mcph.RefreshPresence(rctx) }, presenceRefreshInterval)
+	// Presence transition evaluator (SPEC-0022 REQ "Clock-In Digest", ADR-0027): claims the
+	// out-to-in and in-to-out changes nobody triggered — a shift start, an override expiry —
+	// once across instances, by a conditional update of presence_seen. The claimant logs it and,
+	// for a return, sends its digest; the broadcast above tells every other instance to.
+	go runPresenceEvaluator(ctx, evaluator, presence.MinEvaluateInterval)
 
 	srv := &http.Server{Addr: cfg.Addr, Handler: r, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
