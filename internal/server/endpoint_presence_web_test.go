@@ -84,6 +84,21 @@ func TestEndpointCardShowsPresenceAndClocksTheAgentOut(t *testing.T) {
 		t.Fatalf("bob changed alice's presence: %+v", p)
 	}
 
+	// A WRONG token is refused like a missing one, on each form, and changes nothing: the token
+	// is checked server-side, not merely present in the form.
+	before, _ := st.EndpointPresence(ctx, ep.ID)
+	for _, path := range []string{"/endpoints/" + ep.ID + "/presence", "/endpoints/" + ep.ID + "/presence/clear", "/endpoints/" + ep.ID + "/shift"} {
+		form := url.Values{"presence": {"out"}, "shift": {"Mon 09:00-13:00"}}
+		form.Set("csrf_token", "not-the-sessions-token")
+		rec := c.do(http.MethodPost, path, form)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("wrong CSRF token on %s: got %d, want 403", path, rec.Code)
+		}
+	}
+	if p, _ := st.EndpointPresence(ctx, ep.ID); p.Override != before.Override || p.OverrideBy != before.OverrideBy || (p.Shift == nil) != (before.Shift == nil) {
+		t.Fatalf("a CSRF-refused post changed the endpoint: %+v (was %+v)", p, before)
+	}
+
 	// Clock in, then clear: both return to the card and the card follows.
 	if code, _, _ := cardPresenceForm(c, csrf, "/endpoints/"+ep.ID+"/presence", url.Values{"presence": {"in"}}); code != http.StatusSeeOther {
 		t.Fatalf("clock in: %d", code)
@@ -143,6 +158,18 @@ func TestEndpointCardShiftEditorSurfacesTheFieldError(t *testing.T) {
 		if code != http.StatusBadRequest || !strings.Contains(body, "data-sb-ep-shift-error") {
 			t.Errorf("shift %q: got %d, want the field error on the card", bad, code)
 		}
+	}
+
+	// What was typed is echoed back ESCAPED: an attribute-breaking expression never yields markup.
+	// It is refused before the store, so the stored shift is the good one still.
+	hostile := `"><script>alert(1)</script><b x="`
+	code, body, _ = cardPresenceForm(c, csrf, "/endpoints/"+ep.ID+"/shift", url.Values{"shift": {hostile}})
+	if code != http.StatusBadRequest || strings.Contains(body, hostile) || strings.Contains(body, "<script>") ||
+		!strings.Contains(body, `value="&#34;&gt;&lt;script&gt;`) {
+		t.Fatalf("hostile shift: %d, want it re-rendered escaped (%.300s)", code, body)
+	}
+	if p, _ := st.EndpointPresence(ctx, ep.ID); p.Shift == nil || *p.Shift != good {
+		t.Fatalf("a refused hostile shift changed the stored shift to %v", p.Shift)
 	}
 
 	// The help says to write TZ=, and that a bare shift is UTC.
