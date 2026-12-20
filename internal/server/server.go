@@ -266,7 +266,11 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// passed is flipped to revoked in the store and its live MCP sessions are torn down through the
 	// SAME CloseEndpointSessions path the web UI's revoke uses — expiry IS revocation, not a
 	// parallel lifecycle. Governing: SPEC-0016 REQ "Credential Lifetime", ADR-0019.
-	go reaper(ctx, st, log, mcph.CloseEndpointSessions, mcph.PublishTodoReady, mcph.AttachedEndpoints, reapInterval)
+	//
+	// The sweep's receiver list is Receivers, not AttachedEndpoints: only endpoints with a session
+	// here AND effectively in, so an out endpoint's todos are neither selected nor charged while
+	// its agent is away (SPEC-0022 REQ-5 "Held Doorbells", ADR-0027).
+	go reaper(ctx, st, log, mcph.CloseEndpointSessions, mcph.PublishTodoReady, mcph.Receivers, reapInterval)
 	// Retention pruner: the periodic task SPEC-0004 mandates so events and terminal todos cannot
 	// grow unbounded. Same lifecycle pattern as the reaper — context-managed, exits on shutdown.
 	go pruner(ctx, st, log, pruneInterval)
@@ -289,6 +293,14 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		webh.PublishQueueNudge(queue)
 		nudgeDoorbells(nctx, st, doorbells, mcph.PublishTodoReady, payload, log)
 	})
+	// Endpoint presence (SPEC-0022 REQ-5 "Held Doorbells", ADR-0027): every presence write notifies
+	// endpoint_presence with the endpoint id; this loop refreshes the MCP handler's cached copy for
+	// that endpoint, so an out endpoint on another instance holds its doorbells here within seconds.
+	// The timer is the fallback for a notification this instance never received.
+	go listenEndpointPresence(ctx, cfg.DatabaseURL, log, func(nctx context.Context, endpointID string) {
+		mcph.RefreshPresence(nctx, endpointID)
+	})
+	go presenceRefresher(ctx, log, func(rctx context.Context) { mcph.RefreshPresence(rctx) }, presenceRefreshInterval)
 
 	srv := &http.Server{Addr: cfg.Addr, Handler: r, ReadHeaderTimeout: 5 * time.Second}
 	go func() {

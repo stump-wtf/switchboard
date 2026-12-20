@@ -24,16 +24,21 @@ func shiftPtr(t *testing.T, expr string) *Shift {
 // TestEffective is the table test of SPEC-0022 REQ "Presence Model": the
 // three-step precedence (a live override, then the shift, then in), the
 // boundary rule that ends an override, and the source each branch reports.
-func TestEffective(t *testing.T) {
+type effectiveCase struct {
+	name         string
+	in           Inputs
+	now          time.Time
+	wantPresence string
+	wantSource   string
+	wantUntil    *time.Time
+}
+
+// effectiveCases is the table TestEffective runs: every row of the presence
+// rule, shared with the tests that must hold the same rows to other questions.
+func effectiveCases(t *testing.T) []effectiveCase {
+	t.Helper()
 	weekday := "TZ=America/Los_Angeles Mon-Fri 09:00-13:00"
-	cases := []struct {
-		name         string
-		in           Inputs
-		now          time.Time
-		wantPresence string
-		wantSource   string
-		wantUntil    *time.Time
-	}{
+	return []effectiveCase{
 		// Step 3: the default.
 		{"no shift, no override is in", Inputs{}, mon10, In, SourceDefault, nil},
 		{"an unknown override value is no override", Inputs{Override: "away"}, mon10, In, SourceDefault, nil},
@@ -70,7 +75,10 @@ func TestEffective(t *testing.T) {
 		{"a whole-week shift has no boundary to end it", Inputs{Shift: shiftPtr(t, "00:00-24:00"), Override: Out, OverrideSetAt: mon10, OverrideBy: "agent"}, mon10.Add(60 * 24 * time.Hour), Out, SourceAgent, nil},
 		{"an unanchored override is not ended by a boundary", Inputs{Shift: shiftPtr(t, weekday), Override: Out, OverrideBy: "agent"}, mon20, Out, SourceAgent, nil},
 	}
-	for _, tc := range cases {
+}
+
+func TestEffective(t *testing.T) {
+	for _, tc := range effectiveCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
 			gotPresence, gotSource, gotUntil := Effective(tc.in, tc.now)
 			if gotPresence != tc.wantPresence || gotSource != tc.wantSource {
@@ -87,6 +95,76 @@ func TestEffective(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIsInAgreesWithEffective: IsIn is the doorbell's hot-path question
+// (SPEC-0022 REQ-5 "Held Doorbells") and skips Effective's next-change scan,
+// so the two must never disagree on any row of the rule's table.
+func TestIsInAgreesWithEffective(t *testing.T) {
+	cases := effectiveCases(t)
+	for _, tc := range cases {
+		tc := tc
+		now := tc.now
+		for _, at := range []time.Time{now, now.Add(-time.Second), now.Add(time.Second), now.Add(90 * time.Second), now.Add(37 * time.Minute)} {
+			p, _, _ := Effective(tc.in, at)
+			if got := IsIn(tc.in, at); got != (p == In) {
+				t.Fatalf("%s at %s: IsIn = %v, Effective says %q", tc.name, at, got, p)
+			}
+		}
+	}
+}
+
+// TestIsInIsCheapOnTheHotPath: with a week-long schedule and no override, Effective
+// searches forward from now for the next boundary; IsIn answers membership alone and
+// must not search. A live override is the exception: the boundary that ends it is part
+// of the liveness answer (see TestIsInAgreesWithEffectiveAcrossTheOverrideBoundary),
+// so there IsIn skips only the second search; its cost is logged, not gated.
+// Governing: SPEC-0022 REQ-5 "Held Doorbells".
+func TestIsInIsCheapOnTheHotPath(t *testing.T) {
+	weekday := "TZ=America/Los_Angeles Mon-Fri 09:00-13:00"
+	// Sunday morning: the next change is Monday 09:00, more than a day out.
+	now := pacific(2026, time.March, 15, 4, 0)
+	shiftOnly := Inputs{Shift: shiftPtr(t, weekday)}
+	overridden := Inputs{Shift: shiftPtr(t, weekday), Override: Out, OverrideSetAt: now, OverrideBy: "agent"}
+	const n = 200
+	timeIt := func(f func()) time.Duration {
+		start := time.Now()
+		for i := 0; i < n; i++ {
+			f()
+		}
+		return time.Since(start)
+	}
+	var sink int
+	isIn := timeIt(func() {
+		if IsIn(shiftOnly, now) {
+			sink++
+		}
+	})
+	full := timeIt(func() {
+		if _, _, _ = Effective(shiftOnly, now); sink < 0 {
+			t.Fatal("unreachable")
+		}
+	})
+	t.Logf("shift only: IsIn %s/call, Effective %s/call", isIn/n, full/n)
+	if isIn > full/4 {
+		t.Fatalf("IsIn (%s/call) did not skip the next-change search (Effective %s/call)", isIn/n, full/n)
+	}
+
+	// With a live override the boundary lookup is part of the answer, so there is no cost to
+	// gate on here — only logged, for the record. Whether that path is RIGHT is
+	// TestIsInAgreesWithEffectiveAcrossTheOverrideBoundary's question, not a timer's: a
+	// cost comparison on a shared runner is noise (it failed CI at 454 vs 257 µs/call).
+	isIn = timeIt(func() {
+		if IsIn(overridden, now) {
+			sink++
+		}
+	})
+	full = timeIt(func() {
+		if _, _, _ = Effective(overridden, now); sink < 0 {
+			t.Fatal("unreachable")
+		}
+	})
+	t.Logf("override live: IsIn %s/call, Effective %s/call", isIn/n, full/n)
 }
 
 // TestEffectiveBoundaryEndsOverride is REQ-1's scenario "A shift boundary ends

@@ -69,7 +69,21 @@ type Result struct {
 // boundary is a shift start or a shift end, even if OverrideUntil is later or
 // nil. It is pure: the same Inputs and the same now always agree.
 func Effective(in Inputs, now time.Time) (presence, source string, until *time.Time) {
-	if live, end := overrideLive(in, now); live {
+	return effective(in, now, true)
+}
+
+// IsIn reports whether in is "in" at now, and nothing else. It is Effective's decision without
+// Effective's "until": the hot paths (a doorbell fan-out, the sweep's receiver list) only need the
+// answer, and finding the next change scans up to a week in 30-second steps. Same Inputs, same
+// now, IsIn and Effective always agree. With no live override that is the whole saving; with one,
+// the boundary that ends the override is still looked up, because it is part of the answer.
+func IsIn(in Inputs, now time.Time) bool {
+	presence, _, _ := effective(in, now, false)
+	return presence == In
+}
+
+func effective(in Inputs, now time.Time, withUntil bool) (presence, source string, until *time.Time) {
+	if live, end := overrideLive(in, now, withUntil); live {
 		switch in.OverrideBy {
 		case "", "agent":
 			source = SourceAgent
@@ -85,9 +99,11 @@ func Effective(in Inputs, now time.Time) (presence, source string, until *time.T
 		return in.Override, source, until
 	}
 	if in.Shift != nil {
-		isIn, next, ok := in.Shift.In(now)
-		if ok {
-			until = &next
+		isIn := in.Shift.member(now)
+		if withUntil {
+			if next, ok := in.Shift.NextChange(now); ok {
+				until = &next
+			}
 		}
 		if isIn {
 			return In, SourceShift, until
@@ -98,8 +114,11 @@ func Effective(in Inputs, now time.Time) (presence, source string, until *time.T
 }
 
 // overrideLive reports whether in's override decides at now, and the instant
-// the next shift boundary ends it (nil when no boundary does).
-func overrideLive(in Inputs, now time.Time) (live bool, boundaryEnd *time.Time) {
+// the shift boundary that will end it arrives (nil when none does). withUntil
+// false skips returning that instant, never finding it: a boundary that has
+// already passed ENDS the override, so the liveness answer needs it either way.
+// What IsIn saves is Effective's scan forward from now, not this one lookup.
+func overrideLive(in Inputs, now time.Time, withUntil bool) (live bool, boundaryEnd *time.Time) {
 	if in.Override != In && in.Override != Out {
 		return false, nil
 	}
@@ -118,5 +137,8 @@ func overrideLive(in Inputs, now time.Time) (live bool, boundaryEnd *time.Time) 
 	if !end.After(now) {
 		return false, nil
 	}
-	return true, &end
+	if withUntil {
+		return true, &end
+	}
+	return true, nil
 }

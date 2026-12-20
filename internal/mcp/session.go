@@ -243,6 +243,11 @@ func (h *Handler) createSession(r *http.Request, ep store.AuthEndpoint) (*mcpSes
 	}
 	s.lastSeen.Store(time.Now().UnixNano())
 
+	// Load this endpoint's presence before the session can be rung (SPEC-0022 REQ-5 "Held
+	// Doorbells"): registered first, a session on an endpoint that is out could take one doorbell
+	// ahead of the filter. One read per endpoint, not per session — later sessions find it cached.
+	h.loadPresence(r.Context(), ep.ID)
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -293,6 +298,7 @@ func (h *Handler) reapOnClose(s *mcpSession) {
 	}
 	if !stillLive {
 		delete(h.doorbellRR, s.endpointID)
+		delete(h.presence, s.endpointID) // the next session loads it fresh
 	}
 	h.mu.Unlock()
 	if live {

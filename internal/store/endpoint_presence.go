@@ -133,6 +133,38 @@ func (s *Store) EndpointPresence(ctx context.Context, endpointID string) (Endpoi
 	return p, nil
 }
 
+// EndpointPresenceInputs reads the presence inputs of several endpoints in ONE query, keyed by
+// endpoint id. It is the batch read the MCP handler's presence cache refreshes through (SPEC-0022
+// REQ-5 "Held Doorbells"): on a notification for one endpoint, and on the periodic re-read of every
+// endpoint with a session on this instance. Shifts come back already parsed, so the hot path never
+// re-parses one per todo. An unknown or revoked id is simply absent from the result.
+func (s *Store) EndpointPresenceInputs(ctx context.Context, endpointIDs []string) (map[string]presence.Inputs, error) {
+	if len(endpointIDs) == 0 {
+		return map[string]presence.Inputs{}, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id, `+endpointPresenceColumns+`
+		FROM endpoints WHERE id = ANY($1::uuid[])`, endpointIDs)
+	if err != nil {
+		return nil, fmt.Errorf("store: read endpoint presence: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]presence.Inputs, len(endpointIDs))
+	for rows.Next() {
+		var id string
+		var p EndpointPresence
+		if err := rows.Scan(&id, &p.Shift, &p.Override, &p.OverrideUntil, &p.OverrideSetAt, &p.OverrideBy,
+			&p.Seen, &p.ChangedAt, &p.ChangedBy); err != nil {
+			return nil, fmt.Errorf("store: scan endpoint presence: %w", err)
+		}
+		in, err := p.Inputs()
+		if err != nil {
+			return nil, err
+		}
+		out[id] = in
+	}
+	return out, rows.Err()
+}
+
 // notifyPresence tells every instance that this endpoint's presence columns moved. Latency only.
 func (s *Store) notifyPresence(ctx context.Context, endpointID string) {
 	_, _ = s.pool.Exec(ctx, `SELECT pg_notify('`+presenceNotifyQueue+`', $1)`, endpointID)

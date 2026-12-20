@@ -443,6 +443,20 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **An endpoint that is clocked out is no longer rung, and its todos keep their re-rings.** Presence
+  now holds the doorbell ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),
+  [SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Held Doorbells"). While an
+  endpoint's effective presence is `out`, a new todo rings none of its sessions and the heartbeat
+  sweep neither selects its todos nor spends their `ring_attempts`. Before, the sweep counted a ring
+  in the same statement that picked the row, so a todo that arrived at the start of a night off had
+  burned all five re-rings before its agent returned and was never rung again. Creation, dedup,
+  routing, work orders, every pull and lease verb, the reaper and retry scheduling are unchanged: an
+  agent that is out can still list, claim and complete. Each instance learns a presence change made
+  elsewhere within 5 seconds, from the `endpoint_presence` notification every presence write sends,
+  and within 30 seconds if that notification is lost. A doorbell dropped because a session's buffer
+  is full still wastes a re-ring; that is the existing lossy contract and is not changed here. An
+  `a2a` endpoint's agent relay is not filtered by presence in this change.
+
 - **Installed apps can finish the OAuth consent flow.** An app that registers an RFC 8252 private-use
   callback such as `wtf.stump.jackfield:/oauth-callback` was accepted at registration, but the consent
   page's CSP had no origin to add for a hostless callback, so `form-action` stayed `'self'` and Safari

@@ -70,6 +70,16 @@ func (h *Handler) PublishTodoReady(t store.Todo) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	// Held doorbell (SPEC-0022 REQ-5): while the owning endpoint is out, none of its sessions is
+	// rung — the todo stays pending and keeps its whole re-ring budget for the agent's return.
+	// Evaluated once per todo, from the cache, under the same mutex the refreshes write under.
+	// This is the tenant check's other half: the todo is this endpoint's, and this endpoint is not
+	// here. An endpoint with no cached entry is not held (presence_cache.go).
+	// Governing: ADR-0027; SPEC-0011 REQ "Scope-Filtered Fan-Out" (presence filter).
+	if h.heldLocked(t.EndpointID, time.Now()) {
+		return
+	}
+
 	var streaming, idle []*mcpSession
 	for _, s := range h.sessions {
 		// Tenant boundary (ADR-0022): a session only ever receives doorbells for todos pinned to
@@ -120,29 +130,17 @@ func (h *Handler) PublishTodoReady(t store.Todo) {
 }
 
 // AttachedEndpoints lists every endpoint that has at least one live session in this process,
-// deduplicated and sorted. The heartbeat sweep asks for it so it charges only the rows a ring can
-// actually land on: a todo rung while nothing is attached was marked as rung anyway, and those spent
-// re-rings are exactly what its consumer needs when it comes back (SPEC-0011 REQ "Doorbell
-// Heartbeat"). "Attached" is the same bar delivery already uses — a session whether or not its
-// notification stream is currently open — because PublishTodoReady falls back to a streamless
-// session, and a narrower list would leave such an endpoint's todos rung by nothing at all.
+// deduplicated and sorted — the session registry's view, presence aside. "Attached" is a session
+// whether or not its notification stream is currently open, because PublishTodoReady falls back to
+// a streamless session.
+//
+// The heartbeat sweep does NOT use this list: it asks Receivers (presence_cache.go), which is this
+// list narrowed to the endpoints that are effectively in. Passing the unfiltered list would charge
+// an out endpoint's todos for rings PublishTodoReady then drops (SPEC-0022 REQ-5 "Held Doorbells").
 func (h *Handler) AttachedEndpoints() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	seen := make(map[string]struct{}, len(h.sessions))
-	out := make([]string, 0, len(h.sessions))
-	for _, s := range h.sessions {
-		if s.endpointID == "" {
-			continue // a session on no endpoint owns no todos and matches no uuid
-		}
-		if _, dup := seen[s.endpointID]; dup {
-			continue
-		}
-		seen[s.endpointID] = struct{}{}
-		out = append(out, s.endpointID)
-	}
-	sort.Strings(out)
-	return out
+	return h.attachedEndpointsLocked()
 }
 
 // attachRingTimeout bounds the catch-up query. The stream is already open; a slow store must not
