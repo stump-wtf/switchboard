@@ -45,6 +45,15 @@ func newPresenceEvaluator(st presence.TransitionStore, log *slog.Logger, onIn fu
 	return &presenceEvaluator{store: st, log: log, onIn: onIn, rushing: map[string]bool{}}
 }
 
+// setOnIn replaces what a claimed return is handed to, under the evaluator's mutex so a change
+// never races an announce in flight. The server sets it once at wiring; a test that starts its
+// process before it has the relay to hand it uses it after.
+func (e *presenceEvaluator) setOnIn(onIn func(presence.Transition)) {
+	e.mu.Lock()
+	e.onIn = onIn
+	e.mu.Unlock()
+}
+
 // sweep is one periodic pass: every candidate endpoint, once.
 func (e *presenceEvaluator) sweep(ctx context.Context) {
 	claimed, err := presence.EvaluateAll(ctx, e.store, time.Now())
@@ -87,8 +96,13 @@ func (e *presenceEvaluator) announce(claimed []presence.Transition) {
 	for _, t := range claimed {
 		e.log.Info("endpoint presence changed", "slug", t.Slug, "endpoint_id", t.EndpointID,
 			"from", t.From, "to", t.To, "source", t.ChangedBy, "reason", t.Reason)
-		if t.To == presence.In && e.onIn != nil {
-			e.onIn(t)
+		if t.To == presence.In {
+			e.mu.Lock()
+			onIn := e.onIn
+			e.mu.Unlock()
+			if onIn != nil {
+				onIn(t)
+			}
 		}
 	}
 }

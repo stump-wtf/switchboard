@@ -6,6 +6,8 @@ package server
 // store, with a recording sender in place of the peer.
 //
 // Skips without SWITCHBOARD_TEST_DATABASE_URL like the digest tests it shares a fixture with.
+// The re-fire rides the fixture process's own evaluator: a second one on the same database raced
+// it for the claim, and when the fixture's won nothing re-fired (one run in eight).
 
 import (
 	"context"
@@ -81,7 +83,12 @@ func TestOnReturnReFiresOneRelayPerTodo(t *testing.T) {
 	t.Cleanup(tr.Stop)
 	st.AddTodoReadyHook(tr.OnTodoReady)
 
-	eval := newPresenceEvaluator(st, testLogger(), onReturn(ctx, inst.h, tr))
+	// The fixture is a whole process: its own evaluator already listens on this database and
+	// claims the clock-in itself whenever the presence write's notification beats the sweep below.
+	// So the re-fire is hung on THAT evaluator, and the test drives that same one: whoever
+	// claims the return re-fires, which is the rule under test, not which evaluator the test built.
+	inst.eval.setOnIn(onReturn(ctx, inst.h, tr))
+	eval := inst.eval
 	out := store.Override{Presence: presence.Out, By: store.PresenceByAgent}
 	if _, err := st.SetEndpointOverride(ctx, f.ep, out); err != nil {
 		t.Fatalf("clock out: %v", err)
