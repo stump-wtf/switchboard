@@ -363,6 +363,19 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			}
 			return nil
 		},
+		"RelayBacklogTodos": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			got, err := s.RelayBacklogTodos(ctx, ep, 50)
+			if err != nil {
+				return fmt.Errorf("RelayBacklogTodos: %v", err)
+			}
+			for _, d := range got {
+				if d.ID == id {
+					return fmt.Errorf("RelayBacklogTodos listed the held todo")
+				}
+			}
+			return nil
+		},
 		"MarkDigestRung": func(t *testing.T) error {
 			id := f.seedHeld(t, "pending")
 			if n, err := s.MarkDigestRung(ctx, ep, []string{id}, time.Now()); err != nil || n != 0 {
