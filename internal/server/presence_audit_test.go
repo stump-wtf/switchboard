@@ -323,7 +323,7 @@ func TestAClearedOverrideIsAuditedAgainstWhoClearedIt(t *testing.T) {
 		t.Fatalf("timed clock out: %v", err)
 	}
 	waitSeen(t, ctx, a.st, f.ep, "out")
-	time.Sleep(until.Sub(time.Now()) + time.Second)
+	time.Sleep(time.Until(until) + time.Second)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		a.eval.sweep(ctx)
