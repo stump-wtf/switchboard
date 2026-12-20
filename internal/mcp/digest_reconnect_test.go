@@ -335,6 +335,42 @@ func TestReconnectDigestNeedsTheEndpointIn(t *testing.T) {
 	digestMeta(t, r.waitFrames(1)[0], presence.ReasonReconnect, "3")
 }
 
+// The whole of onStreamOpen against #669's presence gate on the catch-up ring: an attaching
+// session of an out endpoint gets neither a digest nor a ring — the store is not asked for the
+// backlog or for attach rows at all and no gate is taken — while an in endpoint with waiting work
+// gets one digest and its attach ring is asked once, after the digest marked.
+func TestOnStreamOpenWithAnOutEndpointRingsNothing(t *testing.T) {
+	f := newDigestFakeStore()
+	f.setPresence(harnessEndpointID, clockOut())
+	f.setBacklog(harnessEndpointID, backlog(3, nightOff)...)
+	r := newReconnectHarness(t, f, nightOff)
+	s := r.attach("s1", harnessEndpointID)
+	r.h.RefreshPresence(context.Background(), harnessEndpointID)
+	r.h.onStreamOpen(s)
+	assertNoFrameSoon(t, r, 0, "an out endpoint's attach")
+	if n, rings, marks := f.reconnectReads(), len(f.attachCalls), f.markCount(); n != 0 || rings != 0 || marks != 0 {
+		t.Fatalf("out endpoint: %d backlog read(s), %d attach ring(s), %d mark(s)", n, rings, marks)
+	}
+
+	r.drop(s)                                           // stream closed; the next attach is the first again
+	f.setPresence(harnessEndpointID, presence.Inputs{}) // in, by default
+	f.setBacklog(harnessEndpointID, backlog(2, nightOff)...)
+	s = r.attach("s2", harnessEndpointID)
+	r.h.RefreshPresence(context.Background(), harnessEndpointID)
+	f.mu.Lock()
+	f.onAttach = func() {
+		if f.markCount() != 1 {
+			t.Errorf("the catch-up ring ran before the digest marked its todos (%d marks)", f.markCount())
+		}
+	}
+	f.mu.Unlock()
+	r.h.onStreamOpen(s)
+	digestMeta(t, r.waitFrames(1)[0], presence.ReasonReconnect, "2")
+	if rings := len(f.attachCalls); rings != 1 {
+		t.Fatalf("in endpoint: %d attach ring(s), want the one after the digest", rings)
+	}
+}
+
 // The gate is per instance, as the transition rule is: two instances each hosting a reconnecting
 // session of one endpoint may each send one, and neither instance's gate reaches the other. What
 // keeps two instances from telling the SAME todos twice is not the gate but the durable mark:
