@@ -57,17 +57,17 @@ func (h *Handler) reconnectDigest(s *mcpSession) {
 	defer cancel()
 	summary, err := ds.PendingReconnectTodosSummary(ctx, s.endpointID, now.Add(-reconnectDigestTTL))
 	if err != nil {
-		h.log.Warn("mcp reconnect digest backlog read failed", "endpoint_id", s.endpointID, "err", err)
+		h.log.Warn("mcp reconnect digest dropped: backlog read failed", "slug", s.slug, "endpoint_id", s.endpointID, "err", err)
 		return
 	}
 	if len(summary) == 0 {
-		h.log.Debug("mcp reconnect digest: nothing unsummarized", "endpoint_id", s.endpointID)
+		h.log.Debug("mcp reconnect digest: nothing unsummarized", "slug", s.slug, "endpoint_id", s.endpointID)
 		return
 	}
 	at := h.clock()
 	msg, err := digestNotification(presence.ReasonReconnect, summary, at)
 	if err != nil {
-		h.log.Error("mcp reconnect digest encode", "endpoint_id", s.endpointID, "err", err)
+		h.log.Error("mcp reconnect digest dropped: encode failed", "slug", s.slug, "endpoint_id", s.endpointID, "err", err)
 		return
 	}
 	// Re-checked under the lock the registry changes under: a sibling's stream may have opened
@@ -78,18 +78,18 @@ func (h *Handler) reconnectDigest(s *mcpSession) {
 	if !allowed {
 		return
 	}
-	h.sendDigest("reconnect", s.endpointID, presence.ReasonReconnect, summary, msg, at)
+	h.sendDigest("reconnect", s.slug, s.endpointID, presence.ReasonReconnect, summary, msg, at)
 }
 
 // firstOpenStreamLocked reports whether s is the endpoint's only session with an open stream
-// here. Callers hold h.mu. It reuses mcpSession.inflight, which an open notification stream (the
-// hanging GET) keeps above zero, rather than a second counter that could disagree with it.
+// here. Callers hold h.mu. "Open stream" is mcpSession.streaming, the same test the todo doorbell
+// and the clock-in digest apply, so the three cannot disagree about what streaming means.
 func (h *Handler) firstOpenStreamLocked(s *mcpSession) bool {
-	if s.inflight.Load() <= 0 {
+	if !s.streaming() {
 		return false
 	}
 	for _, o := range h.sessions {
-		if o != s && o.endpointID == s.endpointID && o.inflight.Load() > 0 {
+		if o != s && o.endpointID == s.endpointID && o.streaming() {
 			return false
 		}
 	}

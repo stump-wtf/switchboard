@@ -39,6 +39,10 @@ type digestFakeStore struct {
 	surfaced    map[string]time.Time
 	reconnectN  int // reads of the reconnect summary
 	surfacedErr error
+
+	// clock is the fake's database clock, which the real mark stamps with (store.MarkDigestRung).
+	// A harness on an injected time sets it, so `surfaced` reads on the same clock as the window.
+	clock func() time.Time
 }
 
 // PendingReconnectTodosSummary is the store's rule: the backlog less every todo surfaced since
@@ -80,7 +84,11 @@ func (f *digestFakeStore) PendingDoorbellTodosSummary(_ context.Context, endpoin
 	return append([]store.DigestTodo(nil), f.summary[endpointID]...), nil
 }
 
-func (f *digestFakeStore) MarkDigestRung(_ context.Context, _ string, ids []string, at time.Time) (int64, error) {
+func (f *digestFakeStore) MarkDigestRung(_ context.Context, _ string, ids []string) (int64, error) {
+	at := time.Now() // the database clock the real mark stamps with
+	if f.clock != nil {
+		at = f.clock()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.markErr != nil {
@@ -156,14 +164,14 @@ func (h *Handler) digestsClosedFor(s *mcpSession) bool {
 }
 
 // waitForStream blocks until the session's hanging GET is being served, which is what makes it a
-// session with an open stream (inflight > 0) and so a digest's target.
+// streaming session (mcpSession.streaming) and so a digest's target.
 func waitForStream(t *testing.T, h *Handler, sessionID string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		h.mu.Lock()
 		s := h.sessions[sessionID]
-		open := s != nil && s.inflight.Load() > 0
+		open := s != nil && s.streaming()
 		h.mu.Unlock()
 		if open {
 			return
@@ -337,7 +345,7 @@ func TestClockInDigestWriteFailureMarksNothing(t *testing.T) {
 				doorbells: make(chan store.Todo, doorbellBuffer), digests: make(chan digestDelivery, digestBuffer),
 				conn: failingConn{},
 			}
-			s.inflight.Add(1) // an open stream, as far as the digest's selection can see
+			s.streams.Add(1) // an open stream, as far as the digest's selection can see
 			h.mu.Lock()
 			h.sessions[s.id] = s
 			h.mu.Unlock()
@@ -378,6 +386,53 @@ func TestClockInDigestWriteFailureMarksNothing(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Issue #470, from the #667 review: the digest's streaming test is the doorbell's own
+// (mcpSession.streaming), not inflight > 0. A session with an in-flight POST and no open stream is
+// attached but not streaming, so it attracts neither a digest nor a todo doorbell: the digest is
+// dropped up front and logged as "no session with an open stream", not written to a session that
+// cannot take it.
+func TestADigestIsNotQueuedOnASessionWithOnlyAnInflightPost(t *testing.T) {
+	var buf syncBuffer
+	f := newDigestFakeStore()
+	f.setBacklog("ep-1", backlog(2, time.Now())...)
+	h := New(f, slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(h.Close)
+	s := &mcpSession{id: "sess-post", endpointID: "ep-1", slug: "post-agent-1234",
+		queues:    map[string]bool{"reviews": true},
+		doorbells: make(chan store.Todo, doorbellBuffer), digests: make(chan digestDelivery, digestBuffer),
+		conn: &recordingConn{}}
+	s.inflight.Add(1) // a tools/call POST is being served
+	h.mu.Lock()
+	h.sessions[s.id] = s
+	h.mu.Unlock()
+
+	if s.streaming() {
+		t.Fatal("a session with an in-flight POST and no stream reads as streaming")
+	}
+	h.DeliverDigest(aReturn("ep-1", presence.ReasonClockIn, time.Now()))
+	out := waitForLog(t, &buf, "digest dropped: no session with an open stream")
+	if !strings.Contains(out, "endpoint_id=ep-1") || !strings.Contains(out, "reason=clock_in") {
+		t.Fatalf("the drop does not name the endpoint and the reason:\n%s", out)
+	}
+	if f.markCount() != 0 || len(s.doorbells) != 0 || len(s.digests) != 0 {
+		t.Fatalf("nothing may be marked or queued: marks = %d doorbells = %d digests = %d", f.markCount(), len(s.doorbells), len(s.digests))
+	}
+
+	// The same session with its stream open is the digest's target.
+	s.streams.Add(1)
+	h.wg.Add(1)
+	go h.pump(s)
+	h.DeliverDigest(aReturn("ep-1", presence.ReasonClockIn, time.Now().Add(time.Second))) // another transition
+	_ = waitForLog(t, &buf, "digest delivered")
+	if f.markCount() != 1 {
+		t.Fatalf("a streaming session's digest marked %d times; want 1", f.markCount())
+	}
+	h.mu.Lock()
+	delete(h.sessions, s.id)
+	h.mu.Unlock()
+	close(s.doorbells)
 }
 
 // A failing count or a failing mark each leave a line and never a frame or a retry loop.

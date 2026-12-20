@@ -63,6 +63,43 @@ func restartedStore(t *testing.T) *Store {
 	return New(pool)
 }
 
+// dbNow is the database's own clock, which MarkDigestRung stamps with.
+// A presence write's payload names its writer, and nothing else parses as one: the bare id an
+// older instance sends, and a transition's four parts, are not writes with an actor.
+func TestPresenceWritePayloadNamesItsWriter(t *testing.T) {
+	p := PresenceWritePayload("ep-1", "operator:human-1")
+	if id, actor, ok := PresenceWriteActor(p); !ok || id != "ep-1" || actor != "operator:human-1" {
+		t.Fatalf("write payload %q read back as %q / %q (%v)", p, id, actor, ok)
+	}
+	for _, notAWrite := range []string{"ep-1", "", "ep-1|write|", "ep-1|wrote|agent", "|write|agent",
+		PresenceTransitionPayload(presence.Transition{EndpointID: "ep-1", To: presence.In, ChangedAt: tuesday, Reason: presence.ReasonClockIn})} {
+		if _, _, ok := PresenceWriteActor(notAWrite); ok {
+			t.Fatalf("%q read as a write with an actor", notAWrite)
+		}
+	}
+	if _, tr, ok := ParsePresenceTransitionPayload(p); ok || tr != nil {
+		t.Fatal("a write's payload parsed as a transition")
+	}
+}
+
+func dbNow(t *testing.T, s *Store, ctx context.Context) time.Time {
+	t.Helper()
+	var now time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT now()`).Scan(&now); err != nil {
+		t.Fatalf("database clock: %v", err)
+	}
+	return now
+}
+
+// dbClockAround runs fn between two reads of the database clock and returns them, so a test can
+// assert a stamp written by fn is the database's instant and not the application's.
+func dbClockAround(t *testing.T, s *Store, ctx context.Context, fn func()) (before, after time.Time) {
+	t.Helper()
+	before = dbNow(t, s, ctx)
+	fn()
+	return before, dbNow(t, s, ctx)
+}
+
 // seenAndBy reads presence_seen and presence_changed_by straight off the row.
 func seenAndBy(t *testing.T, s *Store, ctx context.Context, ep string) (string, string, *time.Time) {
 	t.Helper()
@@ -222,15 +259,17 @@ func TestEvaluatorClaimsShiftStartAndMarkWaitsBackoff(t *testing.T) {
 	if err != nil || len(summary) != 7 {
 		t.Fatalf("summary = %d rows, %v; want 7", len(summary), err)
 	}
-	// The digest time is "now" for the sweep's clock, which reads the database clock.
-	at := time.Now().Truncate(time.Microsecond)
-	marked, err := s.MarkDigestRung(ctx, ep, ids, at)
-	if err != nil || marked != 7 {
-		t.Fatalf("marked %d rows, %v; want 7", marked, err)
-	}
+	// The mark is stamped with the DATABASE clock, which is the one the sweep reads (issue #470):
+	// it falls between the database's own instants either side of the statement.
+	before, after := dbClockAround(t, s, ctx, func() {
+		if marked, err := s.MarkDigestRung(ctx, ep, ids); err != nil || marked != 7 {
+			t.Fatalf("marked %d rows, %v; want 7", marked, err)
+		}
+	})
 	for _, id := range ids {
-		if attempts, rung := ringRow(t, s, ctx, id); attempts != 0 || rung == nil || !rung.Equal(at) {
-			t.Fatalf("%s after the digest: attempts = %d rung = %v, want 0 and the digest time %v", id, attempts, rung, at)
+		attempts, rung := ringRow(t, s, ctx, id)
+		if attempts != 0 || rung == nil || rung.Before(before) || rung.After(after) {
+			t.Fatalf("%s after the digest: attempts = %d rung = %v, want 0 and a stamp in [%v, %v]", id, attempts, rung, before, after)
 		}
 	}
 	// The sweep's backoff predicate is false until the first step from the digest has elapsed…
@@ -359,6 +398,39 @@ func TestClaimedTransitionIsNeverRedelivered(t *testing.T) {
 // arriving during the digest is not swept into the mark"; "Only a digest actually written marks
 // its todos"). A todo created after the count keeps its schedule; one claimed in between is not
 // marked; another endpoint's todo with the same queue is untouched.
+// Issue #470, from the #667 review: the mark is the database's now(), the clock RingUnclaimed's
+// backoff predicate reads. The signature takes no application instant, so an instance whose clock
+// runs ahead of or behind the database cannot stamp a summarized todo into the sweep's past and
+// have it re-rung before its backoff from the digest elapses.
+func TestMarkDigestRungStampsWithTheDatabaseClock(t *testing.T) {
+	s, ctx := testStore(t)
+	ep := seedEndpoint(t, s, ctx, "presence-dbclock", digestQueue)
+	todo := seedDigestTodo(t, s, ctx, ep, "summarized", true)
+
+	var stamped time.Time
+	before, after := dbClockAround(t, s, ctx, func() {
+		if n, err := s.MarkDigestRung(ctx, ep, []string{todo.ID}); err != nil || n != 1 {
+			t.Fatalf("marked %d rows, %v; want 1", n, err)
+		}
+		if _, rung := ringRow(t, s, ctx, todo.ID); rung == nil {
+			t.Fatal("the summarized todo was not marked")
+		} else {
+			stamped = *rung
+		}
+	})
+	if stamped.Before(before) || stamped.After(after) {
+		t.Fatalf("last_ringed_at = %v, want an instant of the database clock in [%v, %v]", stamped, before, after)
+	}
+	// On the database's own clock the mark is fresh, so no backoff from it has elapsed yet.
+	var elapsed float64
+	if err := s.pool.QueryRow(ctx, `SELECT EXTRACT(EPOCH FROM now() - last_ringed_at) FROM todos WHERE id = $1`, todo.ID).Scan(&elapsed); err != nil {
+		t.Fatalf("age of the mark: %v", err)
+	}
+	if elapsed < 0 || elapsed > time.Minute.Seconds() {
+		t.Fatalf("the mark is %.0fs old on the database clock; want a fresh one", elapsed)
+	}
+}
+
 func TestMarkDigestRungMarksOnlyTheCountedPendingRows(t *testing.T) {
 	s, ctx := testStore(t)
 	ep := seedEndpoint(t, s, ctx, "presence-mark", digestQueue)
@@ -377,13 +449,12 @@ func TestMarkDigestRungMarksOnlyTheCountedPendingRows(t *testing.T) {
 	}
 	foreign := seedDigestTodo(t, s, ctx, other, "elsewhere", true)
 
-	at := time.Now().Truncate(time.Microsecond)
-	marked, err := s.MarkDigestRung(ctx, ep, []string{counted.ID, claimedLater.ID, foreign.ID}, at)
+	marked, err := s.MarkDigestRung(ctx, ep, []string{counted.ID, claimedLater.ID, foreign.ID})
 	if err != nil || marked != 1 {
 		t.Fatalf("marked %d rows, %v; want 1", marked, err)
 	}
-	if attempts, rung := ringRow(t, s, ctx, counted.ID); attempts != 0 || rung == nil || !rung.Equal(at) {
-		t.Fatalf("counted: attempts = %d rung = %v, want 0 and %v", attempts, rung, at)
+	if attempts, rung := ringRow(t, s, ctx, counted.ID); attempts != 0 || rung == nil || rung.Before(dbNow(t, s, ctx).Add(-time.Minute)) {
+		t.Fatalf("counted: attempts = %d rung = %v, want 0 and a stamp at about the database's now", attempts, rung)
 	}
 	for _, id := range []string{arrived.ID, foreign.ID} {
 		if attempts, rung := ringRow(t, s, ctx, id); attempts != 0 || rung != nil {
@@ -395,10 +466,10 @@ func TestMarkDigestRungMarksOnlyTheCountedPendingRows(t *testing.T) {
 		t.Fatalf("a claimed todo was marked: attempts = %d rung = %v", attempts, rung)
 	}
 	// Nothing with no ids; an unknown endpoint marks nothing.
-	if n, err := s.MarkDigestRung(ctx, ep, nil, at); err != nil || n != 0 {
+	if n, err := s.MarkDigestRung(ctx, ep, nil); err != nil || n != 0 {
 		t.Fatalf("no ids: marked %d, %v", n, err)
 	}
-	if n, err := s.MarkDigestRung(ctx, "00000000-0000-0000-0000-000000000000", []string{counted.ID}, at); err != nil || n != 0 {
+	if n, err := s.MarkDigestRung(ctx, "00000000-0000-0000-0000-000000000000", []string{counted.ID}); err != nil || n != 0 {
 		t.Fatalf("unknown endpoint: marked %d, %v", n, err)
 	}
 	// The summary is the ring predicate: it leaves out an unverified delivery and a spent row.
@@ -440,8 +511,8 @@ func TestPendingReconnectTodosSummaryCountsOnlyTheUnsurfaced(t *testing.T) {
 	}
 
 	// The clock-in digest summarized two of them a minute ago; the third was rung two hours ago.
-	clockIn := time.Now().Truncate(time.Microsecond)
-	if n, err := s.MarkDigestRung(ctx, ep, ids[:2], clockIn); err != nil || n != 2 {
+	clockIn := dbNow(t, s, ctx)
+	if n, err := s.MarkDigestRung(ctx, ep, ids[:2]); err != nil || n != 2 {
 		t.Fatalf("clock-in mark: %d rows, %v", n, err)
 	}
 	if _, err := s.pool.Exec(ctx, `UPDATE todos SET ring_attempts = 1, last_ringed_at = now() - interval '2 hours' WHERE id = $1`, ids[2]); err != nil {
@@ -465,8 +536,8 @@ func TestPendingReconnectTodosSummaryCountsOnlyTheUnsurfaced(t *testing.T) {
 	}
 
 	// The reconnect digest goes out and marks what it counted, at the digest time.
-	at := time.Now().Truncate(time.Microsecond)
-	if n, err := s.MarkDigestRung(ctx, ep, []string{ids[2]}, at); err != nil || n != 1 {
+	at := dbNow(t, s, ctx)
+	if n, err := s.MarkDigestRung(ctx, ep, []string{ids[2]}); err != nil || n != 1 {
 		t.Fatalf("reconnect mark: %d rows, %v", n, err)
 	}
 	if rung, err := s.RingOnAttach(ctx, ep, []string{digestQueue}); err != nil || len(rung) != 0 {

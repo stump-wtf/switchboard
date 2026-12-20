@@ -31,6 +31,23 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   ([SPEC-0040](docs/openspec/specs/agent-relay/spec.md) REQ "Presence",
   [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md)).
 
+- **Every presence change leaves one audit line, and a cleared one names who cleared it.** Each
+  change of an endpoint's effective presence — by the agent's verbs, by an operator, or by a shift
+  boundary or an override ending — records who made it and when on the endpoint row, and the
+  instance that recorded it logs `endpoint presence changed` with the endpoint slug, the old and
+  new effective presence, `source` (`agent`, `operator:<human_id>` or `shift`), `until` and, for a
+  return, the digest reason. A cleared override used to be recorded against `default`, because
+  nothing on the row says who cleared it; the write's notification now names its writer, so the
+  agent's `clock_in` and the operator's clear are attributed to them. During a mixed-version
+  rollout an instance on an older build ignores that notification's writer and its 30-second
+  check records the change as `default`. A clock-out that reaches its own end is likewise
+  recorded against the agent or operator who set it, where it used to read `shift` or `default`. Every digest outcome is one line naming its endpoint and
+  reason. A guard test fails if any presence log line carries any part of an endpoint's credential
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Presence Error Handling and
+  Audit"). With it: an operator's guide to presence — shifts, clocking an agent in or out, what
+  held means on the board, the two digests, the audit trail
+  ([docs](docs/guides/19-endpoint-presence.md)) — and the agent's side in the connect guide (the
+  two doorbell shapes, the three self verbs and the 8-hour cap). SPEC-0022 is marked implemented.
 - **An agent that reconnects gets one digest, not a ring storm.** An endpoint that was in the whole
   time but had no session on an instance — off for the night, or simply disconnected — gets the
   same digest, with `meta.reason = "reconnect"`, when the first notification stream for it opens
@@ -526,6 +543,19 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **A digest that died at the socket no longer marks its todos as told.** The transport reports a
+  pushed frame as written when its write returns, but the flush that puts it on the socket is
+  best-effort and its error was discarded, so a digest written to a dead stream was logged as
+  delivered and its todos were marked — which kept the heartbeat sweep off them for a backoff. The
+  stream's writer now records flush errors and the digest fails on them: it is logged, dropped
+  unmarked, and the sweep rings those todos
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) scenario "Digest write fails").
+- **A digest is no longer queued on a session that only has a request in flight.** Digest
+  selection took any session with a request being served as one with an open notification stream,
+  so a session handling a `tools/call` could attract a digest that then failed to write. The todo
+  doorbell and both digests now share one streaming test. And a digest's mark is stamped with the
+  database's clock, the one the heartbeat sweep compares against, so an instance whose clock runs
+  ahead of or behind the database cannot have a summarized todo re-rung before its backoff elapses.
 - **Main builds again.** Two merged changes each declared a `presenceStore` interface in the MCP
   package, which stopped `go build ./...`; the presence cache's interface is renamed
   `presenceInputSource`. No behaviour changes.

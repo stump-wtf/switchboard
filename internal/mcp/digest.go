@@ -13,7 +13,7 @@ package mcp
 //
 // COUNT, THEN MARK. The backlog is counted, the digest is written, and only a successful write
 // marks exactly the rows that were counted (store.MarkDigestRung): last_ringed_at moves to the
-// digest time, ring_attempts does not. A failed write marks nothing, so those todos keep their
+// digest time on the DATABASE clock, the one the sweep compares against, ring_attempts does not. A failed write marks nothing, so those todos keep their
 // schedule and the heartbeat sweep reaches them. The mark is never recomputed from a second read,
 // so a todo that arrived in between was never summarized and is not swept into it.
 //
@@ -93,7 +93,7 @@ type digestDelivery struct {
 // seams: a store without it sends no digest, which is the behavior before this story.
 type digestStore interface {
 	PendingDoorbellTodosSummary(ctx context.Context, endpointID string) ([]store.DigestTodo, error)
-	MarkDigestRung(ctx context.Context, endpointID string, ids []string, at time.Time) (int64, error)
+	MarkDigestRung(ctx context.Context, endpointID string, ids []string) (int64, error)
 	PendingReconnectTodosSummary(ctx context.Context, endpointID string, since time.Time) ([]store.DigestTodo, error)
 }
 
@@ -115,44 +115,49 @@ func (h *Handler) DeliverDigest(t presence.Transition) {
 		return
 	}
 	if !h.markDigestSeen(t) {
-		h.log.Debug("mcp clock-in digest already delivered here", "endpoint_id", t.EndpointID)
+		h.log.Debug("mcp clock-in digest already delivered here", "slug", t.Slug, "endpoint_id", t.EndpointID, "reason", t.Reason)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), digestStoreTimeout)
 	defer cancel()
 	summary, err := ds.PendingDoorbellTodosSummary(ctx, t.EndpointID)
 	if err != nil {
-		h.log.Warn("mcp clock-in digest backlog read failed", "endpoint_id", t.EndpointID, "reason", t.Reason, "err", err)
+		h.log.Warn("mcp clock-in digest dropped: backlog read failed", "slug", t.Slug, "endpoint_id", t.EndpointID,
+			"reason", t.Reason, "err", err)
 		return
 	}
 	if len(summary) == 0 {
-		h.log.Info("mcp clock-in digest: nothing waiting", "endpoint_id", t.EndpointID, "reason", t.Reason)
+		h.log.Info("mcp clock-in digest: nothing waiting", "slug", t.Slug, "endpoint_id", t.EndpointID, "reason", t.Reason)
 		return
 	}
 	at := h.clock()
 	msg, err := digestNotification(t.Reason, summary, at)
 	if err != nil {
-		h.log.Error("mcp clock-in digest encode", "endpoint_id", t.EndpointID, "err", err)
+		h.log.Error("mcp clock-in digest dropped: encode failed", "slug", t.Slug, "endpoint_id", t.EndpointID, "reason", t.Reason, "err", err)
 		return
 	}
-	h.sendDigest("clock-in", t.EndpointID, t.Reason, summary, msg, at)
+	h.sendDigest("clock-in", t.Slug, t.EndpointID, t.Reason, summary, msg, at)
 }
 
 // sendDigest is the half both digests share: write ONE frame to one streaming session of the
 // endpoint on this instance, and only a successful write marks exactly the counted rows
 // (store.MarkDigestRung). It reports whether the digest was written, so a caller that gates on
 // delivery can tell a sent digest from a dropped one. label names the digest in the log
-// ("clock-in" or "reconnect"); summary is what was counted and msg the frame built from it, at
-// the time `at`.
-func (h *Handler) sendDigest(label, endpointID, reason string, summary []store.DigestTodo, msg *jsonrpc.Request, at time.Time) bool {
+// ("clock-in" or "reconnect"); slug and endpointID name the endpoint on every line, so the
+// outcome of each digest is one structured record with the endpoint and the reason (SPEC-0022
+// REQ "Presence Error Handling and Audit"); summary is what was counted and msg the frame built
+// from it, at the time `at`. Nothing logged here is derived from a credential.
+func (h *Handler) sendDigest(label, slug, endpointID, reason string, summary []store.DigestTodo, msg *jsonrpc.Request, at time.Time) bool {
 	s, reply, queued := h.queueDigest(endpointID, msg)
 	if !queued {
 		h.log.Info("mcp "+label+" digest dropped: no session with an open stream on this instance",
-			"endpoint_id", endpointID, "reason", reason, "pending", len(summary))
+			"slug", slug, "endpoint_id", endpointID, "reason", reason, "pending", len(summary))
 		return false
 	}
 	// Only a digest actually written to a session marks its todos. The pump answers with the
-	// transport's result, or not at all if the session ended underneath the write.
+	// transport's result, or not at all if the session ended underneath the write. A digest dropped
+	// here is final for this instance (at-most-once) and is logged below; its todos stay unmarked,
+	// so the heartbeat sweep reaches them on their own backoff — that is the retry.
 	var err error
 	select {
 	case err = <-reply:
@@ -161,7 +166,7 @@ func (h *Handler) sendDigest(label, endpointID, reason string, summary []store.D
 	}
 	if err != nil {
 		h.log.Warn("mcp "+label+" digest write failed; dropped, nothing marked",
-			"slug", s.slug, "session", s.id, "endpoint_id", endpointID, "reason", reason, "err", err)
+			"slug", s.slug, "session", s.id, "endpoint_id", endpointID, "reason", reason, "pending", len(summary), "err", err)
 		return false
 	}
 	ids := make([]string, 0, len(summary))
@@ -170,11 +175,12 @@ func (h *Handler) sendDigest(label, endpointID, reason string, summary []store.D
 	}
 	mctx, mcancel := context.WithTimeout(context.Background(), digestStoreTimeout)
 	defer mcancel()
-	marked, err := h.store.(digestStore).MarkDigestRung(mctx, endpointID, ids, at)
+	marked, err := h.store.(digestStore).MarkDigestRung(mctx, endpointID, ids)
 	if err != nil {
 		// Delivered but unmarked: the sweep reaches those todos on their own backoff, so this
 		// costs an early re-ring, never a lost one. It is not retried — the digest went out.
-		h.log.Warn("mcp "+label+" digest mark failed", "endpoint_id", endpointID, "reason", reason, "err", err)
+		h.log.Warn("mcp "+label+" digest delivered but mark failed; the sweep re-rings those todos",
+			"slug", s.slug, "session", s.id, "endpoint_id", endpointID, "reason", reason, "pending", len(summary), "err", err)
 		return true
 	}
 	h.log.Info("mcp "+label+" digest delivered", "slug", s.slug, "session", s.id,
@@ -199,7 +205,9 @@ func (h *Handler) markDigestSeen(t presence.Transition) bool {
 
 // queueDigest puts one digest on a streaming session of the endpoint, chosen by session id so
 // which session of the endpoint is woken is stable, and returns that session and the reply the
-// pump answers on; queued is false when no session here has an open stream or its queue is full. The send is under h.mu against the live registry: a session is looked up and
+// pump answers on; queued is false when no session here has an open stream or its queue is full.
+// "Open stream" is mcpSession.streaming, the doorbell's own test — not inflight > 0, which an
+// in-flight POST also satisfies while giving the digest's write no stream to land on. The send is under h.mu against the live registry: a session is looked up and
 // queued in one critical section, so the frame lands on a session that is registered, and a full
 // queue drops rather than blocks. Like every push here, only one session is woken: several
 // sessions on one endpoint are the same agent as competing consumers (ADR-0008).
@@ -208,7 +216,7 @@ func (h *Handler) queueDigest(endpointID string, msg *jsonrpc.Request) (s *mcpSe
 	defer h.mu.Unlock()
 	var chosen *mcpSession
 	for _, s := range h.sessions {
-		if s.endpointID != endpointID || s.inflight.Load() <= 0 || s.digests == nil || s.digestsClosed {
+		if s.endpointID != endpointID || !s.streaming() || s.digests == nil || s.digestsClosed {
 			continue
 		}
 		if chosen == nil || s.id < chosen.id {

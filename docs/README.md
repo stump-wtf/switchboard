@@ -116,7 +116,7 @@ rationale). Grouped by layer, in dependency order.
 | [SPEC-0019](openspec/specs/a2a-push-notifications/spec.md) | A2A push notification webhooks | ADR-0021 | A2A `PushNotificationConfig` delivery (draft). |
 | [SPEC-0020](openspec/specs/event-routing/spec.md) | Event routing | ADR-0024, 0025 | jq rules, routes, work orders, dry-runs, the routing trace. |
 | [SPEC-0021](openspec/specs/github-login/spec.md) | GitHub login | ADR-0026 | GitHub OAuth for the web UI, session provenance, passkey-issuer gate on consent. |
-| [SPEC-0022](openspec/specs/endpoint-presence/spec.md) | Endpoint presence | ADR-0027 | Presence, shifts, clock-in/out verbs, held doorbells, the clock-in digest (draft). |
+| [SPEC-0022](openspec/specs/endpoint-presence/spec.md) | Endpoint presence | ADR-0027 | Presence, shifts, clock-in/out verbs, held doorbells, the clock-in and reconnect digests, the audit trail. |
 | [SPEC-0023](openspec/specs/metrics/spec.md) | Prometheus metrics | ADR-0028 | `/metrics` auth, queue liveness gauges, ingest and routing counters. |
 
 ### Operation Stumply specifications (approved 2026-09-22)

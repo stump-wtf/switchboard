@@ -190,6 +190,7 @@ switchboard endpoint clock-out my-agent-k3x9                 # out until you say
 switchboard endpoint clock-out my-agent-k3x9 --until 2h      # out for two hours
 switchboard endpoint clock-in  my-agent-k3x9 --until 2026-03-09T13:00:00Z
 switchboard endpoint presence  my-agent-k3x9                # in or out, by what, until when
+switchboard endpoint clock-out my-agent-k3x9 --clear        # the same, on either clock verb
 switchboard endpoint presence  my-agent-k3x9 --clear        # remove any override
 switchboard endpoint shift my-agent-k3x9 "TZ=America/Los_Angeles Mon-Fri 09:00-13:00"
 switchboard endpoint shift my-agent-k3x9 --clear
@@ -201,13 +202,16 @@ or the agent's — decides presence over the shift; with neither, the endpoint i
 
 An override **you** set has no duration cap, unlike the agent's `clock_in` (at most 8 hours), and
 the agent's own `clock_in` or `clock_out` cannot end it. That is deliberate: your agent's clock-in
-does not wake an endpoint you sent home. You end it by setting presence again, with
-`endpoint presence --clear`, or by letting `--until` pass. With a shift set, an override still
+does not wake an endpoint you sent home. You end it by setting presence again, with `--clear` on
+`endpoint clock-in`, `clock-out` or `presence`, or by letting `--until` pass. With a shift set, an override still
 ends at the shift's next boundary.
 
 A shift is a standing weekly schedule. Write it with a zone prefix —
 `TZ=America/Los_Angeles Mon-Fri 09:00-13:00` — because a shift with no `TZ=` is read in UTC.
 Setting one needs no re-vend and changes no credential.
+
+What "held" means on the board, the digest an endpoint gets when it returns, and the log line
+every change leaves are in [Endpoint presence](/guides/endpoint-presence).
 
 ## Handing work to an agent
 

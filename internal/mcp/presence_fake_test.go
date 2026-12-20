@@ -84,7 +84,7 @@ func (f *presenceFake) SetEndpointOverride(_ context.Context, endpointID string,
 	return row, nil
 }
 
-func (f *presenceFake) ClearEndpointOverride(_ context.Context, endpointID string) (store.EndpointPresence, error) {
+func (f *presenceFake) ClearEndpointOverride(_ context.Context, endpointID string, _ ...string) (store.EndpointPresence, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	row, ok := f.rows[endpointID]

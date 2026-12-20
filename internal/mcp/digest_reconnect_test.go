@@ -88,6 +88,7 @@ func newReconnectHarness(t *testing.T, f *digestFakeStore, at time.Time) *reconn
 	r.now.Store(at.UnixNano())
 	r.h = New(f, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	r.h.now = func() time.Time { return time.Unix(0, r.now.Load()) }
+	f.clock = r.h.now
 	t.Cleanup(func() {
 		r.mu.Lock()
 		for s := range r.live {
@@ -101,14 +102,14 @@ func newReconnectHarness(t *testing.T, f *digestFakeStore, at time.Time) *reconn
 	return r
 }
 
-// attach opens a stream on a new session of the endpoint: registered, inflight > 0, pump running.
+// attach opens a stream on a new session of the endpoint: registered, streaming, pump running.
 func (r *reconnectHarness) attach(id, endpointID string) *mcpSession {
 	r.t.Helper()
 	s := &mcpSession{id: id, endpointID: endpointID, slug: "agent-a-11111111",
 		queues:    map[string]bool{"reviews": true},
 		doorbells: make(chan store.Todo, doorbellBuffer), digests: make(chan digestDelivery, digestBuffer),
 		conn: r.conn}
-	s.inflight.Add(1)
+	s.streams.Add(1)
 	r.h.mu.Lock()
 	r.h.sessions[id] = s
 	r.h.wg.Add(1)
@@ -127,7 +128,7 @@ func (r *reconnectHarness) drop(s *mcpSession) {
 	r.h.mu.Lock()
 	delete(r.h.sessions, s.id)
 	r.h.mu.Unlock()
-	s.inflight.Store(0)
+	s.streams.Store(0)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.live[s] {
@@ -199,6 +200,7 @@ func TestReconnectDigestAfterANightOff(t *testing.T) {
 	h := New(f, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	t.Cleanup(h.Close)
 	h.now = func() time.Time { return nightOff }
+	f.clock = h.now
 	token := vend(t, f.fakeStore, "agent-a-11111111", []string{"reviews", "lane-m"}, []string{"list_todos", "claim"})
 	r := chi.NewRouter()
 	r.Mount("/mcp", h.Routes())
@@ -254,7 +256,7 @@ func TestReconnectDigestFiresOnlyOnTheFirstOpenStream(t *testing.T) {
 		t.Fatalf("a session beside an open stream read the backlog %d time(s)", n)
 	}
 	idle := r.attach("idle", harnessEndpointID)
-	idle.inflight.Store(0)
+	idle.streams.Store(0)
 	r.h.reconnectDigest(idle)
 	if n := f.reconnectReads(); n != 0 {
 		t.Fatalf("a session with no stream read the backlog %d time(s)", n)
@@ -452,7 +454,7 @@ func TestReconnectDigestWriteFailureKeepsTheGate(t *testing.T) {
 		queues:    map[string]bool{"reviews": true},
 		doorbells: make(chan store.Todo, doorbellBuffer), digests: make(chan digestDelivery, digestBuffer),
 		conn: failingConn{}}
-	dead.inflight.Add(1)
+	dead.streams.Add(1)
 	r.h.mu.Lock()
 	r.h.sessions[dead.id] = dead
 	r.h.wg.Add(1)
