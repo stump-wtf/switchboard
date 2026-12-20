@@ -62,8 +62,10 @@ type mcpSession struct {
 	// digests carries the clock-in digest to the same pump (digest.go): one frame per transition,
 	// with the reply that says whether the stream took it. Separate from doorbells because a digest
 	// is not a todo — there is no todo to put on that buffer — and nil on a session built without
-	// one, which then simply cannot take a digest.
-	digests chan digestDelivery
+	// one, which then simply cannot take a digest. digestsClosed is set by the pump on its way
+	// out, under h.mu, after which no digest is queued on the session. Callers hold h.mu.
+	digests       chan digestDelivery
+	digestsClosed bool
 
 	// inflight counts HTTP requests currently being served for this session. An open notification
 	// stream (hanging GET) keeps inflight > 0, so it also keeps the session from idling out.

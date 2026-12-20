@@ -178,7 +178,7 @@ func (h *Handler) queueDigest(endpointID string, msg *jsonrpc.Request) (s *mcpSe
 	defer h.mu.Unlock()
 	var chosen *mcpSession
 	for _, s := range h.sessions {
-		if s.endpointID != endpointID || s.inflight.Load() <= 0 || s.digests == nil {
+		if s.endpointID != endpointID || s.inflight.Load() <= 0 || s.digests == nil || s.digestsClosed {
 			continue
 		}
 		if chosen == nil || s.id < chosen.id {

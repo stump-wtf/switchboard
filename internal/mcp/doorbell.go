@@ -224,8 +224,14 @@ func (h *Handler) pump(s *mcpSession) {
 }
 
 // failQueuedDigests answers every digest still queued behind a session that has ended, so no
-// caller waits out its timeout for a write that will never happen. Nothing is marked.
+// caller waits out its timeout for a write that will never happen, and marks the session closed
+// so none is queued on it afterwards. Both under h.mu, the lock queueDigest enqueues under, so
+// a digest is either drained here or refused there — never left on a dead session's queue.
+// Nothing is marked.
 func (h *Handler) failQueuedDigests(s *mcpSession) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s.digestsClosed = true
 	for {
 		select {
 		case d := <-s.digests:
