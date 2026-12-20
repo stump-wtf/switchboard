@@ -350,6 +350,14 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			}
 			return nil
 		},
+		"HeldTodosByQueue": func(t *testing.T) error {
+			f.seedHeld(t, "pending")
+			got, err := s.HeldTodosByQueue(ctx, ep)
+			if err != nil || len(got) != 0 {
+				return fmt.Errorf("HeldTodosByQueue = %v (%v), counted the held todo", got, err)
+			}
+			return nil
+		},
 		"PendingDoorbellTodosByQueue": func(t *testing.T) error {
 			id := f.seedHeld(t, "pending")
 			got, err := s.PendingDoorbellTodosByQueue(ctx, QueueQuarantine, 200)
