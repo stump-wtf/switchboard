@@ -18,12 +18,15 @@ import (
 )
 
 // Digest reasons, the closed vocabulary of the clock-in digest's `meta.reason` (SPEC-0011 REQ
-// "Push Notification Shape"). Reconnect is a session event (#467), never a transition's reason.
+// "Push Notification Shape"). Reconnect is a session event, never a transition's reason: it is
+// the digest a stream's first open sends on an endpoint that is already in (digest.go), not one
+// the evaluator may claim.
 const (
 	ReasonClockIn     = "clock_in"
 	ReasonOperator    = "operator"
 	ReasonShiftStart  = "shift_start"
 	ReasonOverrideEnd = "override_end"
+	ReasonReconnect   = "reconnect"
 )
 
 // Candidate is one endpoint the evaluator may have to decide: its id, the stored inputs

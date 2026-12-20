@@ -22,6 +22,18 @@ package mcp
 // is deliberate (SPEC-0022 REQ "Clock-In Digest") — the backlog stays on the board, and the next
 // doorbell or the reconnect digest (#467) surfaces it — so this code refuses to retry.
 //
+// THE RECONNECT DIGEST (#467). The other way an agent learns its backlog: it was in the whole
+// time but had no session here. When an endpoint that is in gains its FIRST open notification
+// stream on this instance (onStreamOpen), this instance sends the same digest with reason
+// "reconnect", through the same count-then-mark path. It is gated to one per endpoint per
+// instance per reconnectDigestTTL (Handler.reconnectRung), so a client that crashes and
+// reconnects every 30 seconds is not rung repeatedly; the gate is process state, so a restart
+// may send one more. A reconnect digest never repeats a clock-in digest: it counts only the todos
+// nobody has surfaced in the window (store.PendingReconnectTodosSummary), which the clock-in
+// digest's mark excludes. This settles #431's "ring or digest on reconnect" for the digest's own
+// todos: they are summarized, and the attach catch-up that follows finds them marked and inside
+// its cooldown, so it rings only what the digest did not.
+//
 // Governing: ADR-0027; SPEC-0022 REQ "Clock-In Digest", REQ "Presence Error Handling and Audit",
 // Security Requirements (digest content); SPEC-0011 REQ "Push Notification Shape".
 
@@ -57,6 +69,11 @@ const (
 
 	// digestStoreTimeout bounds each of the two store calls a digest makes.
 	digestStoreTimeout = 5 * time.Second
+
+	// reconnectDigestTTL is how long one endpoint goes between reconnect digests on one instance.
+	// A reconnect inside it gets nothing from this path: the backlog is still on the board and the
+	// sweep reaches it.
+	reconnectDigestTTL = 10 * time.Minute
 )
 
 // errDigestSessionClosed answers a digest queued on a session whose pump has already exited.
@@ -77,6 +94,7 @@ type digestDelivery struct {
 type digestStore interface {
 	PendingDoorbellTodosSummary(ctx context.Context, endpointID string) ([]store.DigestTodo, error)
 	MarkDigestRung(ctx context.Context, endpointID string, ids []string, at time.Time) (int64, error)
+	PendingReconnectTodosSummary(ctx context.Context, endpointID string, since time.Time) ([]store.DigestTodo, error)
 }
 
 // DeliverDigest sends the clock-in digest for a transition to one streaming session of the
@@ -117,23 +135,34 @@ func (h *Handler) DeliverDigest(t presence.Transition) {
 		h.log.Error("mcp clock-in digest encode", "endpoint_id", t.EndpointID, "err", err)
 		return
 	}
-	s, reply, queued := h.queueDigest(t.EndpointID, msg)
+	h.sendDigest("clock-in", t.EndpointID, t.Reason, summary, msg, at)
+}
+
+// sendDigest is the half both digests share: write ONE frame to one streaming session of the
+// endpoint on this instance, and only a successful write marks exactly the counted rows
+// (store.MarkDigestRung). It reports whether the digest was written, so a caller that gates on
+// delivery can tell a sent digest from a dropped one. label names the digest in the log
+// ("clock-in" or "reconnect"); summary is what was counted and msg the frame built from it, at
+// the time `at`.
+func (h *Handler) sendDigest(label, endpointID, reason string, summary []store.DigestTodo, msg *jsonrpc.Request, at time.Time) bool {
+	s, reply, queued := h.queueDigest(endpointID, msg)
 	if !queued {
-		h.log.Info("mcp clock-in digest dropped: no session with an open stream on this instance",
-			"endpoint_id", t.EndpointID, "reason", t.Reason, "pending", len(summary))
-		return
+		h.log.Info("mcp "+label+" digest dropped: no session with an open stream on this instance",
+			"endpoint_id", endpointID, "reason", reason, "pending", len(summary))
+		return false
 	}
 	// Only a digest actually written to a session marks its todos. The pump answers with the
 	// transport's result, or not at all if the session ended underneath the write.
+	var err error
 	select {
 	case err = <-reply:
 	case <-time.After(digestWriteTimeout):
 		err = errDigestTimeout
 	}
 	if err != nil {
-		h.log.Warn("mcp clock-in digest write failed; dropped, nothing marked",
-			"slug", s.slug, "session", s.id, "endpoint_id", t.EndpointID, "reason", t.Reason, "err", err)
-		return
+		h.log.Warn("mcp "+label+" digest write failed; dropped, nothing marked",
+			"slug", s.slug, "session", s.id, "endpoint_id", endpointID, "reason", reason, "err", err)
+		return false
 	}
 	ids := make([]string, 0, len(summary))
 	for _, d := range summary {
@@ -141,15 +170,16 @@ func (h *Handler) DeliverDigest(t presence.Transition) {
 	}
 	mctx, mcancel := context.WithTimeout(context.Background(), digestStoreTimeout)
 	defer mcancel()
-	marked, err := ds.MarkDigestRung(mctx, t.EndpointID, ids, at)
+	marked, err := h.store.(digestStore).MarkDigestRung(mctx, endpointID, ids, at)
 	if err != nil {
 		// Delivered but unmarked: the sweep reaches those todos on their own backoff, so this
 		// costs an early re-ring, never a lost one. It is not retried — the digest went out.
-		h.log.Warn("mcp clock-in digest mark failed", "endpoint_id", t.EndpointID, "err", err)
-		return
+		h.log.Warn("mcp "+label+" digest mark failed", "endpoint_id", endpointID, "reason", reason, "err", err)
+		return true
 	}
-	h.log.Info("mcp clock-in digest delivered", "slug", s.slug, "session", s.id,
-		"endpoint_id", t.EndpointID, "reason", t.Reason, "pending", len(summary), "marked", marked)
+	h.log.Info("mcp "+label+" digest delivered", "slug", s.slug, "session", s.id,
+		"endpoint_id", endpointID, "reason", reason, "pending", len(summary), "marked", marked)
+	return true
 }
 
 // markDigestSeen records that this instance has taken this transition, and reports whether it is
@@ -256,7 +286,8 @@ func waited(d time.Duration) string {
 
 // digestNotification builds the digest's JSON-RPC notification: the same method as a todo
 // doorbell, on the same stream, with `meta` = kind=digest, pending, queues (comma-joined, sorted)
-// and reason, all snake_case, and no todo_id. content is one line (digestPrompt).
+// and reason, all snake_case, and no todo_id. content is one line (digestPrompt, or
+// reconnectDigestPrompt for the reconnect digest).
 //
 // Queue names are operator-supplied, but they still go through the neutralize the todo doorbell
 // applies to meta.todo_id (SPEC-0022 Security): a name with a newline or a `</channel>` sequence
@@ -272,7 +303,11 @@ func digestNotification(reason string, summary []store.DigestTodo, now time.Time
 		"queues":  joinNeutralized(queueNames(digestQueues(summary))),
 		"reason":  neutralize(reason),
 	}
-	params, err := json.Marshal(map[string]any{"content": digestPrompt(reason, summary, now), "meta": meta})
+	content := digestPrompt(reason, summary, now)
+	if reason == presence.ReasonReconnect {
+		content = reconnectDigestPrompt(summary, now) // the endpoint never left
+	}
+	params, err := json.Marshal(map[string]any{"content": content, "meta": meta})
 	if err != nil {
 		return nil, fmt.Errorf("mcp: marshal digest notification: %w", err)
 	}

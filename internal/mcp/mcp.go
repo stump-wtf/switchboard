@@ -82,7 +82,8 @@ func instructionsFor(def *int) string {
 		`(notifications/claude/channel) on this session's notification stream. The durable todo ` +
 		`queue is the record: a doorbell is only a hint, and a missed push is never a lost todo.` + "\n" +
 		`A doorbell with meta.kind "digest" and no meta.todo_id is a summary of the work that waited ` +
-		`while this endpoint was out: how many todos, on which queues. It names no todo. Answer it ` +
+		`while this endpoint was out or had no session: how many todos, on which queues. It names ` +
+		`no todo. Answer it ` +
 		`with claim_next, once per turn, until there is none left.` + "\n" +
 		`Every other doorbell names one todo in meta.todo_id: claim that id, then do the work.` + "\n" +
 		`Take work with claim_next, or with claim for a specific todo id. list_todos, where this ` +
@@ -300,6 +301,14 @@ type Handler struct {
 	// is what keeps that to one digest. Entries leave with the endpoint's last session.
 	digestSeen map[string]string
 
+	// reconnectRung is, per endpoint, when this instance last sent a reconnect digest (digest.go,
+	// onStreamOpen). It is the reconnect digest's rate limit — one per endpoint per instance per
+	// reconnectDigestTTL, so a crashing and reconnecting agent is not rung repeatedly — and it is
+	// process state on purpose: each instance gates only itself, and a restart may send one more.
+	// Pruned of expired entries on use, so it never grows past the live endpoints.
+	// Governing: ADR-0027; SPEC-0022 REQ "Clock-In Digest" scenario "Reconnect loop".
+	reconnectRung map[string]time.Time
+
 	wg        sync.WaitGroup
 	done      chan struct{}
 	closeOnce sync.Once
@@ -320,14 +329,15 @@ func New(st ToolStore, log *slog.Logger) *Handler {
 		rl:    newRateLimiter(20, 40),
 		// Replay is bounded well under the read budget (5 rps / 20 burst vs. 20 / 40): enough for
 		// interactive local-consumer testing, far too little for amplification or SSRF sweeps.
-		replayRL:    newRateLimiter(5, 20),
-		replayGuard: newReplayGuard(nil),
-		idleTimeout: sessionIdleTimeout,
-		sessions:    map[string]*mcpSession{},
-		doorbellRR:  map[string]uint64{},
-		presence:    map[string]presence.Inputs{},
-		digestSeen:  map[string]string{},
-		done:        make(chan struct{}),
+		replayRL:      newRateLimiter(5, 20),
+		replayGuard:   newReplayGuard(nil),
+		idleTimeout:   sessionIdleTimeout,
+		sessions:      map[string]*mcpSession{},
+		doorbellRR:    map[string]uint64{},
+		presence:      map[string]presence.Inputs{},
+		digestSeen:    map[string]string{},
+		reconnectRung: map[string]time.Time{},
+		done:          make(chan struct{}),
 	}
 	if sb, err := routing.NewSandbox(""); err == nil {
 		h.SetRouter(sb)

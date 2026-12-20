@@ -384,6 +384,19 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			}
 			return nil
 		},
+		"PendingReconnectTodosSummary": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			got, err := s.PendingReconnectTodosSummary(ctx, ep, time.Now().Add(-time.Minute))
+			if err != nil {
+				return fmt.Errorf("PendingReconnectTodosSummary: %v", err)
+			}
+			for _, d := range got {
+				if d.ID == id {
+					return fmt.Errorf("PendingReconnectTodosSummary counted the held todo")
+				}
+			}
+			return nil
+		},
 		"MarkDigestRung": func(t *testing.T) error {
 			id := f.seedHeld(t, "pending")
 			if n, err := s.MarkDigestRung(ctx, ep, []string{id}, time.Now()); err != nil || n != 0 {
