@@ -114,32 +114,57 @@ func TestIsInAgreesWithEffective(t *testing.T) {
 	}
 }
 
-// TestIsInIsCheapOnTheHotPath: with a week-long schedule and no change for
-// days, Effective searches for the next boundary; IsIn must not.
+// TestIsInIsCheapOnTheHotPath: with a week-long schedule and no override, Effective
+// searches forward from now for the next boundary; IsIn answers membership alone and
+// must not search. A live override is the exception: the boundary that ends it is part
+// of the liveness answer (see TestIsInAgreesWithEffectiveAcrossTheOverrideBoundary),
+// so there IsIn only skips the second search and must cost no more than Effective.
+// Governing: SPEC-0022 REQ-5 "Held Doorbells".
 func TestIsInIsCheapOnTheHotPath(t *testing.T) {
 	weekday := "TZ=America/Los_Angeles Mon-Fri 09:00-13:00"
 	// Sunday morning: the next change is Monday 09:00, more than a day out.
 	now := pacific(2026, time.March, 15, 4, 0)
-	in := Inputs{Shift: shiftPtr(t, weekday), Override: Out, OverrideSetAt: now, OverrideBy: "agent"}
+	shiftOnly := Inputs{Shift: shiftPtr(t, weekday)}
+	overridden := Inputs{Shift: shiftPtr(t, weekday), Override: Out, OverrideSetAt: now, OverrideBy: "agent"}
 	const n = 200
+	timeIt := func(f func()) time.Duration {
+		start := time.Now()
+		for i := 0; i < n; i++ {
+			f()
+		}
+		return time.Since(start)
+	}
 	var sink int
-	start := time.Now()
-	for i := 0; i < n; i++ {
-		if IsIn(in, now) {
+	isIn := timeIt(func() {
+		if IsIn(shiftOnly, now) {
 			sink++
 		}
-	}
-	isIn := time.Since(start)
-	start = time.Now()
-	for i := 0; i < n; i++ {
-		if _, _, _ = Effective(in, now); sink < 0 {
+	})
+	full := timeIt(func() {
+		if _, _, _ = Effective(shiftOnly, now); sink < 0 {
 			t.Fatal("unreachable")
 		}
-	}
-	full := time.Since(start)
-	t.Logf("IsIn %s/call, Effective %s/call", isIn/n, full/n)
+	})
+	t.Logf("shift only: IsIn %s/call, Effective %s/call", isIn/n, full/n)
 	if isIn > full/4 {
 		t.Fatalf("IsIn (%s/call) did not skip the next-change search (Effective %s/call)", isIn/n, full/n)
+	}
+
+	isIn = timeIt(func() {
+		if IsIn(overridden, now) {
+			sink++
+		}
+	})
+	full = timeIt(func() {
+		if _, _, _ = Effective(overridden, now); sink < 0 {
+			t.Fatal("unreachable")
+		}
+	})
+	t.Logf("override live: IsIn %s/call, Effective %s/call", isIn/n, full/n)
+	// Slack for timer noise under -race: this guards against a regression that makes the
+	// override path search twice again, not against a nanosecond.
+	if isIn > full+full/2 {
+		t.Fatalf("IsIn (%s/call) costs more than Effective (%s/call)", isIn/n, full/n)
 	}
 }
 
