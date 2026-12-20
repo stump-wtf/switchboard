@@ -15,6 +15,24 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **The agent relay holds a clocked-out peer's todos and sends one backlog at clock-in.** A relay
+  no longer fires for an `a2a` peer endpoint whose effective presence is `out`: the todos stay
+  `pending` and unclaimed. When the endpoint comes back `in`, the instance that claims the
+  transition — the same conditional `presence_seen` update that decides the clock-in digest, so it
+  happens once across instances and restarts — sends the peer ONE backlog `message/send`: a text
+  part that leads with the count, and a data part with `pending`, `queues`, `reason`,
+  `changed_at` and `todos`, each entry carrying only `todo_id`, `queue`, `title`, `attempt` and its
+  own `callback_url` and `callback_token`. Every todo it names is claimed on the peer's behalf
+  first, so the peer's frames close it as for any relay; a `failed` frame fails that one todo and
+  leaves the rest alone. A backlog of several todos carries no single top-level
+  `pushNotificationConfig`, because one URL cannot stand for many todos; a backlog of one carries
+  it. At most the 50 oldest todos are named. An endpoint whose owner sets `ignore_presence` (a new
+  `endpoints` column, default `false`, writable through the store for the owning human; no verb or
+  route exposes it yet) is relayed to regardless of presence and never receives a backlog. A
+  claimant that dies between the claim and the send loses that backlog; its todos remain claimable
+  by pull ([SPEC-0040](docs/openspec/specs/agent-relay/spec.md) REQ "Presence",
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md)).
+
 - **A returning agent gets one digest of what waited.** When an endpoint's effective presence goes
   from `out` to `in` — a `clock_in`, an operator change, a shift start or an override ending — its
   session receives one `notifications/claude/channel` digest instead of a doorbell per todo:
