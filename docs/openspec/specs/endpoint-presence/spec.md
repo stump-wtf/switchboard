@@ -322,8 +322,8 @@ for that todo until the backoff elapses again.
 
 #### Scenario: Reconnect digest replaces individual rings
 
-This scenario amends [SPEC-0011](../channels/spec.md) scenario "Reconnecting session is rung for
-waiting work", which describes the behaviour until this spec is implemented.
+This scenario is the first step of the reconnect sequence in
+[SPEC-0011](../channels/spec.md) REQ "Best-Effort Lossy Delivery and Degradation to Pull" (#431).
 
 - **WHEN** a session opens its notification stream while push-eligible todos in its scope are
   `pending`
