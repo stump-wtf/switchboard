@@ -169,20 +169,37 @@ func (s *Store) PendingDoorbellTodosSummary(ctx context.Context, endpointID stri
 	if endpointScope(endpointID) != nil {
 		return nil, nil
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT t.id, t.queue, t.created_at FROM todos t
-		JOIN endpoints ep ON ep.id = t.endpoint_id AND ep.state = 'active'
-		WHERE t.endpoint_id = $1
-		  AND t.state = 'pending' AND t.queue <> 'quarantine'
-		  AND t.ring_attempts < $2
-		  -- Sender gate (SPEC-0011): the predicate RingUnclaimed applies, unchanged.
-		  AND t.event_id IS NOT NULL
-		  AND EXISTS (SELECT 1 FROM events ev WHERE ev.id = t.event_id AND (ev.verified OR ev.trust_mode = 'token'))
-		  AND NOT EXISTS (SELECT 1 FROM queue_pause qp WHERE qp.queue = t.queue) -- ADR-0048
-		ORDER BY t.created_at, t.id`, endpointID, ringMaxAttempts)
+	rows, err := s.pool.Query(ctx, pendingDoorbellTodosSQL+digestOrder, endpointID, ringMaxAttempts)
 	if err != nil {
 		return nil, fmt.Errorf("store: pending doorbell todos summary: %w", err)
 	}
+	return scanDigestTodos(rows)
+}
+
+// PendingReconnectTodosSummary is the reconnect digest's count (#467): what
+// PendingDoorbellTodosSummary counts, less every todo already surfaced since `since` — rung by a
+// doorbell, or marked by an earlier digest's MarkDigestRung. A returning endpoint that got its
+// clock-in digest must not be told the same backlog twice, so the reconnect digest counts only
+// what that digest did not summarize; a todo surfaces again here once `since` has passed it, which
+// is the reconnect gate's own window. Never-rung todos (last_ringed_at IS NULL) always count: the
+// night's backlog, held or unfetchable, is exactly what the reconnect digest exists for.
+//
+// Governing: SPEC-0022 REQ "Clock-In Digest", scenarios "Reconnect after a night off", "Reconnect
+// loop" (one digest per window, and never the same todos twice in it).
+func (s *Store) PendingReconnectTodosSummary(ctx context.Context, endpointID string, since time.Time) ([]DigestTodo, error) {
+	if endpointScope(endpointID) != nil {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, pendingDoorbellTodosSQL+`
+		  AND (t.last_ringed_at IS NULL OR t.last_ringed_at < $3)`+digestOrder, endpointID, ringMaxAttempts, since)
+	if err != nil {
+		return nil, fmt.Errorf("store: pending reconnect todos summary: %w", err)
+	}
+	return scanDigestTodos(rows)
+}
+
+// scanDigestTodos reads a digest count's rows, oldest first.
+func scanDigestTodos(rows pgx.Rows) ([]DigestTodo, error) {
 	defer rows.Close()
 	var out []DigestTodo
 	for rows.Next() {
@@ -194,6 +211,26 @@ func (s *Store) PendingDoorbellTodosSummary(ctx context.Context, endpointID stri
 	}
 	return out, rows.Err()
 }
+
+// pendingDoorbellTodosSQL is the digest count both summaries share: the rows a doorbell would ring
+// for, read without charging any of them. Its WHERE clause ends on the queue-pause predicate, so a
+// summary may append to it; each ends with digestOrder.
+const (
+	pendingDoorbellTodosSQL = `
+		SELECT t.id, t.queue, t.created_at FROM todos t
+		JOIN endpoints ep ON ep.id = t.endpoint_id AND ep.state = 'active'
+		WHERE t.endpoint_id = $1
+		  AND t.state = 'pending' AND t.queue <> 'quarantine'
+		  AND t.ring_attempts < $2
+		  -- Sender gate (SPEC-0011): the predicate RingUnclaimed applies, unchanged.
+		  AND t.event_id IS NOT NULL
+		  AND EXISTS (SELECT 1 FROM events ev WHERE ev.id = t.event_id AND (ev.verified OR ev.trust_mode = 'token'))
+		  AND NOT EXISTS (SELECT 1 FROM queue_pause qp WHERE qp.queue = t.queue) -- ADR-0048
+`
+	// digestOrder is the tail both digest counts end with: oldest first, so summary[0] is the wait.
+	digestOrder = `
+		ORDER BY t.created_at, t.id`
+)
 
 // MarkDigestRung sets last_ringed_at to `at` on exactly the counted rows — the ids handed in,
 // never a queue or endpoint predicate, and never a second read of the backlog — without touching
