@@ -16,7 +16,12 @@ package mcp
 // ToolStore predates presence and fakes need not carry it. A store without it answers the stable
 // internal error rather than a fabricated presence.
 //
-// Governing: ADR-0027, SPEC-0022 REQ "Presence Verbs", REQ "Self Verbs Are Unscoped".
+// An operator's override outlives them: while one is live, clock_in and clock_out neither replace
+// nor clear it. A verb that would overturn it refuses with the conflict code and a reason; one that
+// agrees with it is a no-op (issue #468, the precedence the operator route states in its response).
+//
+// Governing: ADR-0027, SPEC-0022 REQ "Presence Verbs", REQ "Self Verbs Are Unscoped", REQ-7
+// "Operator Presence Controls".
 
 import (
 	"context"
@@ -109,14 +114,16 @@ func (h *Handler) registerPresenceTools(srv *sdk.Server, ep store.AuthEndpoint) 
 	sdk.AddTool(srv, &sdk.Tool{
 		Name: "clock_out",
 		Description: "Clock this endpoint out before you stop. With a shift you are out until its next " +
-			"boundary; without one you stay out until you clock in. Takes no argument and acts only on " +
-			"this endpoint.",
+			"boundary; without one you stay out until you clock in. If your operator has clocked this " +
+			"endpoint in, this refuses and they must clear it. Takes no argument and acts only on this " +
+			"endpoint.",
 	}, h.clockOutTool(ep))
 	sdk.AddTool(srv, &sdk.Tool{
 		Name: "clock_in",
 		Description: "Clock this endpoint back in. Outside a shift you are in for `for` (default 1h, at " +
 			"most 8h) or until the shift starts, whichever is earlier; inside a shift this only clears an " +
-			"earlier clock-out. Acts only on this endpoint.",
+			"earlier clock-out. If your operator has clocked this endpoint out, this refuses and they " +
+			"must clear it. Acts only on this endpoint.",
 	}, h.clockInTool(ep))
 	sdk.AddTool(srv, &sdk.Tool{
 		Name: "presence",
@@ -171,6 +178,49 @@ func parseClockInFor(forStr string) (time.Duration, error) {
 
 type presenceStep func(ctx context.Context, ps presenceStore, endpointID string, row store.EndpointPresence, now time.Time) (store.EndpointPresence, error)
 
+// An operator's override outlives the agent's self verbs (SPEC-0022 REQ-7: with no shift and no
+// `until` it "lasts until the operator clears it or sets presence again"). While one is live, a
+// verb that would replace it with the opposite answers codeConflict and writes nothing, and one
+// that agrees with it is a no-op. Decided in #468: presence.Effective keeps the single precedence
+// rule of REQ-1 unchanged, and the refusal lives here, at the verb.
+func operatorHolds(row store.EndpointPresence, in presence.Inputs, now time.Time) (string, bool) {
+	p, source, _ := presence.Effective(in, now)
+	return p, source == presence.SourceOperator
+}
+
+// operatorHoldUntil is when the live operator override ends: its fixed end, or the shift boundary
+// that ends it. Nil when it has none.
+func operatorHoldUntil(row store.EndpointPresence, in presence.Inputs, now time.Time) *time.Time {
+	if row.OverrideUntil != nil {
+		return row.OverrideUntil
+	}
+	if in.Shift != nil {
+		if end, ok := in.Shift.NextChange(now); ok {
+			return &end
+		}
+	}
+	return nil
+}
+
+// operatorHoldsMessage is the refusal's reason. It is the same wording the operator route's note
+// and the board use, so an agent repeating it to its human is understood.
+func operatorHoldsMessage(row store.EndpointPresence, in presence.Inputs, now time.Time, verb string) string {
+	// verb is the call that cannot end the operator's decision.
+	msg := verb + " cannot end it: your operator set this endpoint's presence; ask them to clear it"
+	if until := operatorHoldUntil(row, in, now); until != nil {
+		return fmt.Sprintf("your operator has clocked this endpoint %s until %s; %s", presenceWord(row.Override), until.UTC().Format(time.RFC3339), msg)
+	}
+	return fmt.Sprintf("your operator has clocked this endpoint %s with no end; %s", presenceWord(row.Override), msg)
+}
+
+// presenceWord is "in" or "out" for the operator's stored override.
+func presenceWord(override string) string {
+	if override == presence.In {
+		return "in"
+	}
+	return "out"
+}
+
 // clockOut sets an `out` override by the agent. With a shift it ends at the shift's next boundary
 // after now, whether that is a start or an end; without one it has no end. An endpoint that is
 // already out by exactly this override is left alone, so a repeated call writes nothing: there is
@@ -179,6 +229,13 @@ func (h *Handler) clockOut(ctx context.Context, ps presenceStore, endpointID str
 	in, err := row.Inputs()
 	if err != nil {
 		return row, err
+	}
+	if p, holds := operatorHolds(row, in, now); holds {
+		// The operator has decided: out already, so nothing to do; in, so this verb cannot act.
+		if p == presence.Out {
+			return row, nil
+		}
+		return row, &toolError{codeConflict, operatorHoldsMessage(row, in, now, "clock_out")}
 	}
 	p, source, _ := presence.Effective(in, now)
 	if p == presence.Out && source == presence.SourceAgent && row.Override == presence.Out && row.OverrideBy == store.PresenceByAgent {
@@ -201,6 +258,13 @@ func (h *Handler) clockIn(ctx context.Context, ps presenceStore, endpointID stri
 	in, err := row.Inputs()
 	if err != nil {
 		return row, err
+	}
+	if p, holds := operatorHolds(row, in, now); holds {
+		// The operator has decided: in already, so nothing to do; out, so this verb cannot act.
+		if p == presence.In {
+			return row, nil
+		}
+		return row, &toolError{codeConflict, operatorHoldsMessage(row, in, now, "clock_in")}
 	}
 	var until *time.Time
 	if in.Shift != nil {

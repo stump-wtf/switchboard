@@ -52,6 +52,23 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   delivery yet: while an endpoint is out its doorbells are still sent until the held-doorbell story
   of #462 lands.
 
+- **Operators can clock an endpoint in or out and set its shift.** Four owner-only routes join the
+  operator API — `GET`, `PUT` and `DELETE /api/v1/endpoints/{ref}/presence` and
+  `PUT /api/v1/endpoints/{ref}/shift` — with the CLI commands that wrap them: `switchboard endpoint
+  clock-in REF [--until T]`, `switchboard endpoint clock-out REF [--until T]`,
+  `switchboard endpoint presence REF [--clear]` and `switchboard endpoint shift REF [EXPR|--clear]`
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ-7, REQ-2). An override an operator
+  sets has no duration cap, unlike the agent's `clock_in`, and still ends at the first shift boundary
+  after it was set; with no shift and no `--until` it has no end. **An operator's override outlives
+  the agent's self verbs**: while one is live, the agent's `clock_in` or `clock_out` cannot clear or
+  replace it. The verb that would overturn it refuses with the `conflict` code and a reason naming
+  the operator and the override's end; a verb that agrees with it changes nothing. A shift is set
+  without a re-vend, is not part of the endpoint's scope, and an invalid expression is refused with
+  `invalid_argument` naming `shift`, leaving the stored value unchanged. A shift written without a
+  `TZ=` prefix is read in UTC, and the route's refusal, the response and the CLI's help all say so.
+  Another human's endpoint answers `404`, the same as one that does not exist, on the read and on
+  every write; a revoked endpoint answers `409`.
+
 - **Agent relays keep score of a peer: relay health and auto-disable.** Every finished relay is
   now recorded against the peer it was sent to — when the last one finished, the status it last
   answered or the classified reason it failed (`timeout`, `tls`, `rejected_ssrf`, `network`, a

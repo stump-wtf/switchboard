@@ -153,6 +153,9 @@ func (a *apiHandler) Routes() chi.Router {
 		r.Get("/endpoints", a.ListEndpoints)
 		r.Post("/endpoints/{ref}/revoke", a.RevokeEndpoint)
 		r.Get("/endpoints/{ref}/scope/widenings", a.ListEndpointScopeWidenings)
+		// An endpoint's presence and shift are owner-only reads: ownedEndpoint answers 404 for
+		// another human's endpoint. Governing: SPEC-0022 REQ-7 "Operator Presence Controls".
+		r.Get("/endpoints/{ref}/presence", a.GetEndpointPresence)
 		r.Post("/endpoints/{ref}/todos", a.PushTodo)
 		r.Get("/agents", a.ListAgents)
 		r.Get("/queues", a.ListQueues) // ADR-0048
@@ -164,6 +167,12 @@ func (a *apiHandler) Routes() chi.Router {
 	r.Group(func(r chi.Router) {
 		r.Use(maxBytes(64<<10), a.perHuman(a.writeRL))
 		r.Patch("/endpoints/{ref}", a.EditEndpoint)
+		// Clocking an endpoint in or out and setting its shift are operator writes on an endpoint
+		// the caller owns: the edit route's bucket, the same ownership check and 409 on a revoked
+		// endpoint. Governing: SPEC-0022 REQ-7, REQ-2 "Shift Schedule".
+		r.Put("/endpoints/{ref}/presence", a.SetEndpointPresence)
+		r.Delete("/endpoints/{ref}/presence", a.ClearEndpointPresence)
+		r.Put("/endpoints/{ref}/shift", a.SetEndpointShift)
 		// A widen changes an endpoint's grant, so it shares the edit route's write bucket.
 		// Governing: ADR-0049 (proposed).
 		r.Post("/endpoints/{ref}/scope/widen", a.WidenEndpointScope)

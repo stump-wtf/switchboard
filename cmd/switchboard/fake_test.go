@@ -33,40 +33,45 @@ type fakeDeployment struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu           sync.Mutex
-	deny         bool              // authorize answers access_denied
-	registered   []map[string]any  // registration bodies seen
-	authorizes   []url.Values      // authorize queries seen
-	codes        map[string]string // code → PKCE challenge
-	tokenCalls   []url.Values      // token-endpoint forms seen
-	access       string            // the currently valid access token
-	refresh      string            // the currently valid refresh token
-	expiresIn    int64             // expires_in advertised on issuance
-	generation   int               // bumps on every issuance
-	revoked      map[string]bool   // access tokens the API rejects with 401
-	apiCalls     []string          // "METHOD path" for every /api/v1 request seen
-	vends        []map[string]any  // POST /api/v1/endpoints bodies seen
-	edits        []map[string]any  // PATCH /api/v1/endpoints/{ref} bodies seen, "ref" added
-	editStatus   int               // when non-zero, the status (and APIError body) the edit route answers with
-	pushes       []map[string]any  // POST /api/v1/endpoints/{ref}/todos bodies seen, "ref" added
-	pushExists   bool              // the push answers created:false, as a matched key does
-	revokes      []string          // endpoint refs seen on POST /api/v1/endpoints/{ref}/revoke
-	revokeStatus int               // when non-zero, the status the revoke route answers with
-	widens       []map[string]any  // POST /api/v1/endpoints/{ref}/scope/widen bodies seen, "ref" added
-	widenStatus  int               // when non-zero, the status the widen route answers with
-	widenQueues  []string          // the webhook queues the fake endpoint currently grants
-	widenHistory []map[string]any  // the audit trail the widenings route answers with
-	endpointRows []map[string]any  // GET /api/v1/endpoints answer
-	agentRows    []map[string]any  // GET /api/v1/agents answer
-	webhookRows  []map[string]any  // GET /api/v1/webhooks answer
-	rulesDocs    map[string]any    // GET /api/v1/webhooks/{id}/rules answers, by webhook id
-	ruleSets     []map[string]any  // PUT /api/v1/webhooks/{id}/rules bodies seen, "webhook" added
-	ruleTests    []map[string]any  // POST /api/v1/webhooks/{id}/rules/test bodies seen, "webhook" added
-	testAnswer   map[string]any    // the rules/test answer
-	routeOwners  map[string]string // webhook id → owner endpoint id; a webhook absent here is not_found
-	routeRows    map[string][]map[string]any
-	routeCalls   []string        // "PUT|DELETE webhook target" for every route write seen
-	unroutable   map[string]bool // targets the route add answers 403 forbidden for
+	mu            sync.Mutex
+	deny          bool              // authorize answers access_denied
+	registered    []map[string]any  // registration bodies seen
+	authorizes    []url.Values      // authorize queries seen
+	codes         map[string]string // code → PKCE challenge
+	tokenCalls    []url.Values      // token-endpoint forms seen
+	access        string            // the currently valid access token
+	refresh       string            // the currently valid refresh token
+	expiresIn     int64             // expires_in advertised on issuance
+	generation    int               // bumps on every issuance
+	revoked       map[string]bool   // access tokens the API rejects with 401
+	apiCalls      []string          // "METHOD path" for every /api/v1 request seen
+	vends         []map[string]any  // POST /api/v1/endpoints bodies seen
+	edits         []map[string]any  // PATCH /api/v1/endpoints/{ref} bodies seen, "ref" added
+	editStatus    int               // when non-zero, the status (and APIError body) the edit route answers with
+	pushes        []map[string]any  // POST /api/v1/endpoints/{ref}/todos bodies seen, "ref" added
+	pushExists    bool              // the push answers created:false, as a matched key does
+	revokes       []string          // endpoint refs seen on POST /api/v1/endpoints/{ref}/revoke
+	revokeStatus  int               // when non-zero, the status the revoke route answers with
+	widens        []map[string]any  // POST /api/v1/endpoints/{ref}/scope/widen bodies seen, "ref" added
+	widenStatus   int               // when non-zero, the status the widen route answers with
+	widenQueues   []string          // the webhook queues the fake endpoint currently grants
+	widenHistory  []map[string]any  // the audit trail the widenings route answers with
+	presenceCalls []string          // "METHOD ref tail" for every presence or shift route request seen
+	presenceBody  map[string]any    // the last body a presence or shift PUT carried
+	presenceState map[string]any    // the presence shape the presence routes answer with
+	presenceNote  string            // the note the presence routes add to that answer
+	presenceFail  int               // when non-zero, the status the presence and shift routes answer with
+	endpointRows  []map[string]any  // GET /api/v1/endpoints answer
+	agentRows     []map[string]any  // GET /api/v1/agents answer
+	webhookRows   []map[string]any  // GET /api/v1/webhooks answer
+	rulesDocs     map[string]any    // GET /api/v1/webhooks/{id}/rules answers, by webhook id
+	ruleSets      []map[string]any  // PUT /api/v1/webhooks/{id}/rules bodies seen, "webhook" added
+	ruleTests     []map[string]any  // POST /api/v1/webhooks/{id}/rules/test bodies seen, "webhook" added
+	testAnswer    map[string]any    // the rules/test answer
+	routeOwners   map[string]string // webhook id → owner endpoint id; a webhook absent here is not_found
+	routeRows     map[string][]map[string]any
+	routeCalls    []string        // "PUT|DELETE webhook target" for every route write seen
+	unroutable    map[string]bool // targets the route add answers 403 forbidden for
 }
 
 func newFakeDeployment(t *testing.T) *fakeDeployment {
@@ -166,6 +171,9 @@ func (f *fakeDeployment) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if f.serveWebhooks(w, r) {
+			return
+		}
+		if f.servePresence(w, r) {
 			return
 		}
 		switch r.Method + " " + r.URL.Path {

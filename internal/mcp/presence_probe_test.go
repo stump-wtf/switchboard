@@ -57,10 +57,12 @@ func TestSelfVerbRefusesOddArgumentShapes(t *testing.T) {
 	}
 }
 
-// What the verbs do to an override the operator set. REQ "Presence Verbs" says clock_in "clears
-// any `out` override" when nothing would put the endpoint out, and with no shift nothing does, so
-// an operator's clock-out — even a time-boxed one — is cleared and the endpoint is in by default,
-// with no end. That is the spec's answer, recorded here so a change to it is a deliberate one.
+// What the verbs do to an override the operator set. REQ "Presence Verbs" read on its own said
+// clock_in "clears any `out` override", and this test once recorded that an operator's time-boxed
+// clock-out was cleared, leaving the endpoint in with no end. Issue #468 changed that deliberately:
+// REQ-7 says an operator override "lasts until the operator clears it or sets presence again", so
+// the verbs refuse while one is live. The full cases are in presence_verbs_test.go
+// (TestClockInCannotEndAnOperatorClockOut); this keeps the boundary check beside the rest.
 func TestSelfVerbsAgainstAnOperatorOverride(t *testing.T) {
 	far := at(23, 0)
 	hp := newPresenceHarness(t, at(10, 0), "")
@@ -72,19 +74,16 @@ func TestSelfVerbsAgainstAnOperatorOverride(t *testing.T) {
 		t.Fatalf("a refused clock_in changed the operator's override: %+v", row)
 	}
 
-	// With no shift a clock_in clears rather than sets: no override, in by default.
-	got := hp.call("clock_in", map[string]any{"for": "8h"})
-	if got["presence"] != "in" || got["source"] != "default" || got["until"] != nil || got["override"] != nil {
-		t.Fatalf("clock_in over an operator clock-out = %v, want the override cleared", got)
-	}
-	if row := hp.f.row(hp.epID); row.Override != "" || hp.f.writeCount() != 1 {
-		t.Fatalf("clock_in left %+v after %d writes", row, hp.f.writeCount())
+	// A sound call is refused too, with the reason, and the operator's clock-out stands.
+	callErr(t, hp.ctx, hp.cs, "clock_in", map[string]any{"for": "8h"}, codeConflict)
+	if row := hp.f.row(hp.epID); row.Override != "out" || row.OverrideBy != "operator:human-1" || hp.f.writeCount() != 0 {
+		t.Fatalf("clock_in ended the operator's clock-out: %+v after %d writes", row, hp.f.writeCount())
 	}
 
 	hp = newPresenceHarness(t, at(10, 0), "")
 	hp.f.seed(hp.epID, "", "in", nil, "operator:human-1")
-	hp.call("clock_out", map[string]any{})
-	if row := hp.f.row(hp.epID); row.Override != "out" || row.OverrideBy != "agent" || row.OverrideUntil != nil {
-		t.Fatalf("clock_out over an operator clock-in = %+v", row)
+	callErr(t, hp.ctx, hp.cs, "clock_out", map[string]any{}, codeConflict)
+	if row := hp.f.row(hp.epID); row.Override != "in" || row.OverrideBy != "operator:human-1" {
+		t.Fatalf("clock_out replaced an operator clock-in: %+v", row)
 	}
 }
