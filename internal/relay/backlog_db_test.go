@@ -462,3 +462,44 @@ func TestE2EBacklogSkippedWhenOutAgain(t *testing.T) {
 		t.Fatalf("todo is %s/%q, want pending and unclaimed", td.State, td.Owner)
 	}
 }
+
+// A backlog that is not delivered gives back every claim it took: the peer answered 404 to the
+// one attempt REQ-4 retries nothing for, and each todo is `pending` and claimable again, as a
+// single relay's todo is.
+func TestE2EBacklogUndeliveredReleasesEveryClaim(t *testing.T) {
+	pool, ctx := e2ePool(t)
+	st := store.New(pool)
+	_, _, peer := e2eEndpoint(t, ctx, st, "gone-peer", true)
+	if _, err := st.SetEndpointOverride(ctx, peer, store.Override{Presence: presence.Out, By: store.PresenceByAgent}); err != nil {
+		t.Fatalf("override out: %v", err)
+	}
+	clock := &steppedClock{t: saturday}
+	e := e2eStartClock(t, st, func(context.Context, Relay, int) (int, error) { return 404, nil }, clock.now)
+	clockedOut(t, ctx, st, peer, saturday)
+	var ids []string
+	for _, key := range []string{"gone-1", "gone-2"} {
+		ids = append(ids, create(t, ctx, st, peer, key, true).ID)
+	}
+	clock.waitReads(t, 2)
+	if _, err := st.ClearEndpointOverride(ctx, peer); err != nil {
+		t.Fatalf("clock in: %v", err)
+	}
+	e.tr.RelayBacklog(ctx, mustClockIn(t, ctx, st, peer, monday))
+	mustBacklog(t, e.waitRelay(t))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pending := 0
+		for _, id := range ids {
+			if td := todoState(t, ctx, st, peer, id); td.State == "pending" && td.Owner == "" {
+				pending++
+			}
+		}
+		if pending == len(ids) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after an undelivered backlog %d of %d todos are back to pending", pending, len(ids))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
