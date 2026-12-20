@@ -387,3 +387,76 @@ func TestConcurrentPublishAgainstPresenceFlip(t *testing.T) {
 	<-drained
 	closeSessionsOf(h)
 }
+
+// TestAnOutEndpointIsNotRungOrCalledDeaf is the whole point of #469: an endpoint that is clocked
+// out, with todos waiting and a session attached, is OFF SHIFT, not deaf. Work that arrives while
+// it is out is never pushed, and the catch-up ring on attach is skipped — so the session's write
+// never fails, the failure counter never reaches the threshold, and the deaf-consumer warning is
+// never emitted. The same endpoint clocked in is rung on attach as before. Were someone to
+// reintroduce a push or an attach ring for a held endpoint, a planned night off would read as a
+// fault again.
+//
+// Governing: ADR-0027 (failure mode 4), SPEC-0022 REQ-5 "Held Doorbells", REQ-7 "Operator Presence
+// Controls" (an endpoint that is out is not shown as deaf).
+func TestAnOutEndpointIsNotRungOrCalledDeaf(t *testing.T) {
+	f := newPresenceFakeStore()
+	f.setPresence(harnessEndpointID, clockOut())
+	token := vend(t, f.fakeStore, "agent-a-11111111", []string{"reviews"}, []string{"list_todos", "claim"})
+	// newPresenceServer's handler logs to Discard; this one keeps its log, because the warning's
+	// ABSENCE is the assertion.
+	var buf syncBuffer
+	h := New(f, slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	r := chi.NewRouter()
+	r.Mount("/mcp", h.Routes())
+	ts := httptest.NewServer(r)
+	t.Cleanup(ts.Close)
+	t.Cleanup(h.Close)
+
+	// Pending work is waiting, far past the deaf threshold in number.
+	f.mu.Lock()
+	for i := 0; i < doorbellDeafThreshold+2; i++ {
+		f.attachRings = append(f.attachRings, store.Todo{EndpointID: harnessEndpointID, ID: "td_held", Queue: "reviews", Title: "waited all night"})
+	}
+	f.mu.Unlock()
+
+	// A streamless session — the one shape whose writes fail, and the shape the pump's warning
+	// counts. Publish well past the threshold; every one is held.
+	sess := rawInitialize(t, ts.URL+"/mcp/agent-a-11111111", token)
+	for i := 0; i < doorbellDeafThreshold+5; i++ {
+		h.PublishTodoReady(store.Todo{EndpointID: harnessEndpointID, ID: "td_night", Queue: "reviews", Title: "landed at 02:00"})
+	}
+	// Let any wrongly delivered doorbell drain through the pump.
+	time.Sleep(300 * time.Millisecond)
+	if out := buf.String(); strings.Contains(out, "doorbell undeliverable") {
+		t.Fatalf("an endpoint that is clocked out was called deaf:\n%s", out)
+	}
+
+	// Attach: the catch-up ring is skipped too, and the store is never charged a ring.
+	events, _ := sess.openStream()
+	time.Sleep(300 * time.Millisecond)
+	f.mu.Lock()
+	calls := len(f.attachCalls)
+	f.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("RingOnAttach was called %d time(s) for an endpoint that is out; its ring budget must stay whole", calls)
+	}
+	select {
+	case n := <-events:
+		t.Fatalf("an out endpoint's stream received a catch-up doorbell: %+v", n)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Clock in: the waiting work is rung on attach exactly as before.
+	f.setPresence(harnessEndpointID, presence.Inputs{})
+	h.RefreshPresence(context.Background(), harnessEndpointID)
+	sess = rawInitialize(t, ts.URL+"/mcp/agent-a-11111111", token)
+	events, _ = sess.openStream()
+	select {
+	case n := <-events:
+		if n.Params.Meta["todo_id"] != "td_held" {
+			t.Fatalf("unexpected catch-up doorbell: %+v", n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("clocking in did not release the attach ring")
+	}
+}

@@ -412,6 +412,8 @@ func tenancyCovered() map[string]bool {
 		"POST /endpoints/{id}/revoke", "POST /endpoints/{id}/delete",
 		// Default claim lease form (ADR-0043) — deep in endpoint_lease_web_test.go.
 		"POST /endpoints/{id}/lease",
+		// Presence card controls (SPEC-0022 REQ-7) — deep in endpoint_presence_web_test.go.
+		"POST /endpoints/{id}/presence", "POST /endpoints/{id}/presence/clear", "POST /endpoints/{id}/shift",
 		// Notify-hook card controls — deep (owner-scoped through the endpoint's agent).
 		"POST /endpoints/{id}/hooks/{hookID}/disable", "POST /endpoints/{id}/hooks/{hookID}/enable",
 		"GET /endpoints/{id}/hooks/{hookID}/delete", "POST /endpoints/{id}/hooks/{hookID}/delete",
