@@ -1870,12 +1870,19 @@ func (s *Store) RingUnclaimed(ctx context.Context, receivers []string) ([]Todo, 
 			    -- Never rung by this mechanism: wait out the first backoff from creation, so a
 			    -- todo whose original doorbell is still in flight is not immediately doubled.
 			    (t.last_ringed_at IS NULL AND t.created_at < now() - $2::interval)
+			    -- A todo marked by a digest (store.MarkDigestRung) has last_ringed_at set while
+			    -- ring_attempts is still 0, so it would fall into the schedule's last step and
+			    -- wait hours for its first ring. Its next ring is the first one: it waits the
+			    -- first step from the digest, as from creation (SPEC-0011 REQ "Doorbell
+			    -- Heartbeat"; SPEC-0022 scenario "Digest does not starve or double-ring a todo").
 			    OR t.last_ringed_at < now() - (
-			      CASE t.ring_attempts
-			        WHEN 1 THEN $3::interval
-			        WHEN 2 THEN $4::interval
-			        WHEN 3 THEN $5::interval
-			        ELSE $6::interval
+			      CASE WHEN t.ring_attempts = 0 THEN $3::interval ELSE (
+			        CASE t.ring_attempts
+			          WHEN 1 THEN $3::interval
+			          WHEN 2 THEN $4::interval
+			          WHEN 3 THEN $5::interval
+			          ELSE $6::interval
+			        END )
 			      END
 			    )
 			  )
