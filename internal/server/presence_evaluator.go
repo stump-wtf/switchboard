@@ -118,9 +118,10 @@ func runPresenceEvaluator(ctx context.Context, e *presenceEvaluator, interval ti
 // A bare endpoint id is a presence write, on this or any instance: refresh the cached inputs
 // (the doorbell hold, SPEC-0022 REQ-5), then evaluate that endpoint now.
 //
-// "<id>:<to>:<changed_at>:<reason>" is a claimed transition's broadcast, sent by the claimant
-// alone: refresh, and on a return deliver this instance's digest for it. The claimant hears its
-// own broadcast too, after delivering on claiming; the handler keeps that to one digest.
+// "<id>|<to>|<changed_at>|<reason>" (store.PresenceTransitionPayload) is a claimed
+// transition's broadcast, sent by the claimant alone: refresh, and on a return deliver this
+// instance's digest for it. The claimant hears its own broadcast too, after delivering on
+// claiming; the handler keeps that to one digest.
 func onPresenceNotification(ctx context.Context, payload string, mcph presenceHandler, e *presenceEvaluator) {
 	endpointID, transition, ok := store.ParsePresenceTransitionPayload(payload)
 	if !ok {
