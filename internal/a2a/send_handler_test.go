@@ -40,6 +40,7 @@ type sendFake struct {
 	calls  []store.CreateForFriendParams
 	pushes []storedPush
 	byKey  map[string]store.Todo
+	byID   map[string]store.Todo // every todo minted, keyed by id — the GetTodo ledger
 	seq    int
 }
 
@@ -55,6 +56,7 @@ func newSendFake() *sendFake {
 		byHash:      map[string]store.AuthEndpoint{},
 		byOAuthHash: map[string]store.AuthEndpoint{},
 		byKey:       map[string]store.Todo{},
+		byID:        map[string]store.Todo{},
 	}
 }
 
@@ -108,6 +110,7 @@ func (f *sendFake) CreateForFriend(_ context.Context, p store.CreateForFriendPar
 	if p.IdempotencyKey != "" {
 		f.byKey[p.IdempotencyKey] = t
 	}
+	f.byID[t.ID] = t
 	return t, true, nil
 }
 
@@ -119,6 +122,45 @@ func (f *sendFake) CreatePushConfig(_ context.Context, taskID, url, token string
 		ID: fmt.Sprintf("pc-%d", len(f.pushes)), TaskID: taskID, URL: url,
 		CreatedAt: time.Now().UTC(),
 	}, nil
+}
+
+// GetTodo mirrors the store's endpoint-scoped read (ADR-0022): a todo resolves only within the
+// endpoint that owns it, and a missing id is store.ErrNotFound — the exact sentinel the
+// tasks/resubscribe handler maps to the A2A task-not-found error.
+func (f *sendFake) GetTodo(_ context.Context, endpointID, id string) (store.Todo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.byID[id]
+	if !ok || t.EndpointID != endpointID {
+		return store.Todo{}, store.ErrNotFound
+	}
+	return t, nil
+}
+
+// Transition moves a todo to a new state (and optionally a result), mirroring the payload the
+// store's committed-transition hook delivers. It updates the GetTodo ledger so a later
+// tasks/resubscribe reads the advanced state, and returns the updated todo for the test to hand to
+// the StreamHub. Timestamps follow the store's convention so statusTimestamp projects deterministically.
+func (f *sendFake) Transition(id, state string, result []byte) store.Todo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.byID[id]
+	if !ok {
+		return store.Todo{}
+	}
+	t.State = state
+	if result != nil {
+		t.Result = result
+	}
+	now := time.Now().UTC()
+	switch state {
+	case "claimed":
+		t.ClaimedAt = &now
+	case "done":
+		t.CompletedAt = &now
+	}
+	f.byID[id] = t
+	return t
 }
 
 // vendSend mints a static sbk_ credential bound to a slug/scope, mirroring the foundation test's

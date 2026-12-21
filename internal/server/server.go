@@ -115,7 +115,20 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// the SPEC-0013 typed event stream. Best-effort by design: the hub drops on full buffers
 	// and PostgreSQL stays authoritative. Governing: SPEC-0012 REQ "Live Updates via SSE",
 	// SPEC-0013 REQ "Live Updates and Toasts".
-	st.SetTodoTransitionHook(webh.PublishTodoTransition)
+	//
+	// The store's TodoTransitionHook is a SINGLE slot, and the web layer's Board fan-out owns it.
+	// The A2A streaming surface (ADR-0021, SPEC-0018) is a SECOND consumer of the very same
+	// committed-transition seam that feeds the Channels doorbell, so it is chained in HERE rather
+	// than given a second transition-detection path: the Board publisher keeps the slot and runs
+	// first, then the A2A hub observes the same transition. One source of truth for "a todo just
+	// changed state" — exactly the design decision SPEC-0018 makes ("Streaming reuses the existing
+	// doorbell commit hook"). Governing: SPEC-0018 REQ "Streaming via SendStreamingMessage and
+	// SubscribeToTask".
+	a2aStreams := a2a.NewStreamHub(log)
+	st.SetTodoTransitionHook(func(verb string, t store.Todo) {
+		webh.PublishTodoTransition(verb, t)
+		a2aStreams.Observe(verb, t)
+	})
 	st.SetEventHook(webh.PublishEventReceived)
 	st.SetEndpointSeenHook(webh.PublishEndpointSeen)
 
@@ -254,8 +267,9 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		// The A2A task surface (ADR-0021, SPEC-0018) authenticates against the SAME vended-endpoint
 		// credential the MCP surface uses — *store.Store satisfies both EndpointStore interfaces, so an
 		// A2A call and an MCP call resolve a credential identically. Its method handlers are registered
-		// here, at wiring time, over the foundation's stubs.
-		a2a:     newA2ASurface(st, log, cfg, hookValidator),
+		// here, at wiring time, over the foundation's stubs. a2aStreams is the committed-transition
+		// fan-out the streaming methods ride (chained into the store hook above).
+		a2a:     newA2ASurface(st, log, cfg, hookValidator, a2aStreams),
 		oauth:   oauthsrv.New(st, cfg.BaseURL, log),
 		friends: newFriendIntake(st, authr, log),
 		metrics: mtr,
@@ -1106,12 +1120,17 @@ func newPeerGuard(cfg config.Config, log *slog.Logger) *push.Validator {
 // handlers over the foundation's stubs. The SendMessage handler rides the store's create_for
 // backend with the notify-hook SSRF guard validating any push config the request carries, under the
 // per-endpoint task-creation limiter sized by SWITCHBOARD_A2A_SEND_RPS / SWITCHBOARD_A2A_SEND_BURST.
-// Governing: SPEC-0018 REQ "SendMessage Requires a Vended Endpoint", REQ "Task-Creation Volume Rate
-// Limiting".
-func newA2ASurface(st *store.Store, log *slog.Logger, cfg config.Config, pushGuard *push.Validator) *a2a.Handler {
+// The two streaming handlers (message/stream, tasks/resubscribe) share that limiter and ride the
+// committed-transition fan-out hub (streams), which the server chains into the store's
+// TodoTransitionHook beside the web layer's Board publisher. Governing: SPEC-0018 REQ "SendMessage
+// Requires a Vended Endpoint", REQ "Task-Creation Volume Rate Limiting", REQ "Streaming via
+// SendStreamingMessage and SubscribeToTask".
+func newA2ASurface(st *store.Store, log *slog.Logger, cfg config.Config, pushGuard *push.Validator, streams *a2a.StreamHub) *a2a.Handler {
 	h := a2a.New(st, log)
-	h.Register(a2a.MethodSendMessage,
-		a2a.NewSendMessageHandler(st, log, pushGuard, a2a.NewSendLimiter(cfg.A2ASendLimiterBounds())))
+	limiter := a2a.NewSendLimiter(cfg.A2ASendLimiterBounds())
+	h.Register(a2a.MethodSendMessage, a2a.NewSendMessageHandler(st, log, pushGuard, limiter))
+	h.Register(a2a.MethodSendStreamingMessage, a2a.NewSendStreamingHandler(st, log, pushGuard, limiter, streams))
+	h.Register(a2a.MethodSubscribeToTask, a2a.NewSubscribeToTaskHandler(st, log, streams))
 	return h
 }
 

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -131,8 +132,9 @@ func (l *SendLimiter) allow(key string) bool {
 // returned without waiting for completion. `acceptedOutputModes` is not projected: the todo payload
 // is opaque JSON, so every mode is equally acceptable.
 func NewSendMessageHandler(st SendStore, log *slog.Logger, guard *push.Validator, limiter *SendLimiter) methodHandler {
-	return func(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error) {
-		p, err := decodeSendParams(params)
+	return func(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, req rpcRequest) (any, error) {
+		ctx := r.Context()
+		p, err := decodeSendParams(req.Params)
 		if err != nil {
 			return nil, err
 		}
