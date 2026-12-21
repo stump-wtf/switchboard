@@ -43,11 +43,13 @@ func deriveSkills(verbSubset []string) []agentSkill {
 	return out
 }
 
-// agentCardCapabilities is the A2A `capabilities` object. Switchboard advertises ONLY discovery: no
-// streaming, no push notifications, no state-transition history, and — by omission of any JSON-RPC
-// interface — no direct task delegation. Work never flows through the card URL; it arrives as todos
-// (ADR-0010). Governing: SPEC-0009 REQ "Agent Card Mapping" (scenario "Card does not advertise
-// delegation intake").
+// agentCardCapabilities is the A2A `capabilities` object. Streaming is real and advertised: the A2A
+// task surface serves the SSE streaming methods (message/stream, tasks/resubscribe), so a persona's
+// card says streaming is callable by any endpoint holder that advertisement implies. Push
+// notifications stay governed by SPEC-0019 — the flag flips only once the push delivery worker is
+// operational for the persona. State-transition history is not yet advertised. Work never flows
+// through the card URL; it arrives as todos (ADR-0010). Governing: SPEC-0009 REQ "Agent Card
+// Mapping", SPEC-0018 REQ "Agent Card Advertises Streaming"; ADR-0021.
 type agentCardCapabilities struct {
 	Streaming              bool `json:"streaming"`
 	PushNotifications      bool `json:"pushNotifications"`
@@ -131,7 +133,7 @@ func personaCard(baseURL string, p store.DiscoverablePersona) agentCard {
 		URL:               base + "/a/" + p.ID + "/",
 		Provider:          agentCardProvider{Organization: org, URL: base},
 		Version:           cardVersion,
-		Capabilities:      agentCardCapabilities{}, // discovery-only: all false
+		Capabilities:      agentCardCapabilities{Streaming: true},
 		DefaultInputModes: []string{"application/json"},
 		DefaultOutputMode: []string{"application/json"},
 		Skills:            deriveSkills(p.VerbSubset),

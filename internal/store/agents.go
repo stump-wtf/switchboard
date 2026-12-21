@@ -81,6 +81,11 @@ type AuthEndpoint struct {
 	// (EndpointDefaultLease), so an edit applies to the next claim, not the next session.
 	// Governing: ADR-0043.
 	DefaultLeaseTTLSeconds *int
+	// PersonaID is the persona the endpoint is scoped to ("" = an agent-level endpoint). A
+	// persona-scoped endpoint was vended on the persona's own backing agent, so the binding is
+	// authoritative: a handler can resolve the persona card the endpoint serves without
+	// re-deriving it. Governing: ADR-0009, SPEC-0013 REQ "Endpoints View and Vend Modal".
+	PersonaID string
 }
 
 // CreateAgent registers an agent owned by a human.
@@ -821,13 +826,14 @@ func (s *Store) EndpointByCredHash(ctx context.Context, credHash string) (AuthEn
 	var a AuthEndpoint
 	err := s.pool.QueryRow(ctx, `
 		SELECT e.id::text, e.agent_id::text, ag.name, ag.owner_human_id::text, e.slug, e.scope_queues, e.scope_verbs,
-		       e.webhook_max, e.webhook_source_types, e.webhook_queues, e.default_lease_ttl_seconds
+		       e.webhook_max, e.webhook_source_types, e.webhook_queues, e.default_lease_ttl_seconds,
+		       COALESCE(e.persona_id::text, '')
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
 		WHERE e.credential_hash = $1 AND e.state = 'active'
 		  AND (e.expires_at IS NULL OR e.expires_at > now())`,
 		credHash,
 	).Scan(&a.ID, &a.AgentID, &a.AgentName, &a.OwnerHumanID, &a.Slug, &a.ScopeQueues, &a.ScopeVerbs,
-		&a.WebhookMax, &a.WebhookSourceTypes, &a.WebhookQueues, &a.DefaultLeaseTTLSeconds)
+		&a.WebhookMax, &a.WebhookSourceTypes, &a.WebhookQueues, &a.DefaultLeaseTTLSeconds, &a.PersonaID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AuthEndpoint{}, ErrNotFound
 	}

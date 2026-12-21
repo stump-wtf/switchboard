@@ -1131,6 +1131,7 @@ func newA2ASurface(st *store.Store, log *slog.Logger, cfg config.Config, pushGua
 	h.Register(a2a.MethodSendMessage, a2a.NewSendMessageHandler(st, log, pushGuard, limiter))
 	h.Register(a2a.MethodSendStreamingMessage, a2a.NewSendStreamingHandler(st, log, pushGuard, limiter, streams))
 	h.Register(a2a.MethodSubscribeToTask, a2a.NewSubscribeToTaskHandler(st, log, streams))
+	h.Register(a2a.MethodGetExtendedCard, a2a.NewGetExtendedCardHandler(st, cfg.BaseURL))
 	return h
 }
 

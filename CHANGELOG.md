@@ -15,6 +15,19 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **`agent/getExtendedCard` answers with the authenticated, richer Agent Card.** A credential
+  holder can now read the enriched variant of the persona's Agent Card over the A2A surface: the
+  public card's projection (name, description, discovery URL, provider, derived skills) plus the
+  endpoint-specific facts a holder needs to work the surface — the A2A JSON-RPC URL, the queues and
+  verbs the grant carries, the webhook ceiling, and the default lease. A persona-scoped endpoint
+  resolves its persona through the owning human; an agent-level endpoint (or a persona deleted
+  after the vend) falls back to the endpoint's own vended verbs. Unauthenticated callers never
+  reach the handler — bearer auth rejects them with 401 — so the extended fields are
+  credential-gated by construction. The well-known card now advertises
+  `capabilities.streaming: true`, backed by the real SSE surface.
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "GetExtendedAgentCard", REQ "Agent Card
+  Advertises Streaming", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
 - **A2A tasks stream their lifecycle over SSE.** `message/stream` (SendStreamingMessage) and
   `tasks/resubscribe` (SubscribeToTask) now answer with a Server-Sent Events stream on the A2A
   task surface. `message/stream` creates the todo exactly like `message/send` and then streams it;
