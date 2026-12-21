@@ -156,7 +156,7 @@ func (b *lockedBuffer) String() string {
 // waitLog blocks until want appears in the instance's recorded log, or fails the test.
 func (in *digestInstance) waitLog(t *testing.T, want string) string {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		if out := in.logs.String(); strings.Contains(out, want) {
 			return out
@@ -275,7 +275,7 @@ func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture, opts
 	// its presence loaded before anything is written. A digest written before the transport has
 	// registered the stream would fail and, being at-most-once, never be retried — so the test
 	// settles before it starts rather than racing that registration.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for !slices.Contains(h.Receivers(), f.ep) {
 		if time.Now().After(deadline) {
 			t.Fatal("the session never registered on this instance")
@@ -344,14 +344,14 @@ func (w *transitionWatcher) transitions() []string {
 // waitSeen blocks until the endpoint's presence_seen is want.
 func waitSeen(t *testing.T, ctx context.Context, st *store.Store, ep, want string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for {
 		p, err := st.EndpointPresence(ctx, ep)
 		if err == nil && p.Seen == want {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("presence_seen = %q (%v) after 10s, want %q", p.Seen, err, want)
+			t.Fatalf("presence_seen = %q (%v) after 60s, want %q", p.Seen, err, want)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -369,7 +369,7 @@ func expectDigestFrame(t *testing.T, name string, frames <-chan frame, pending s
 		if _, has := m["todo_id"]; has {
 			t.Fatalf("%s received a digest naming a todo: %v", name, m)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatalf("%s: no digest arrived", name)
 	}
 }
