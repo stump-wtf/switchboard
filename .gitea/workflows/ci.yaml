@@ -163,6 +163,12 @@ jobs:
         # the docker socket into the job — so locate this job's service container via the socket
         # and rewrite the DSN host to its bridge IP. The alias is tried first so this degrades to
         # a plain readiness wait wherever service-name DNS does exist.
+        #
+        # On a packed runner the service container can die before this step runs (OOM is the usual
+        # suspect): `docker ps` (running only) then finds nothing and the job fails on an
+        # infrastructure detail. Look in `docker ps -a` too — an exited container is startable, and
+        # its data directory persists, so postgres comes back on the already-initialized database —
+        # and run a replacement only when the container is gone entirely.
         run: |
           host=postgres
           if ! (exec 3<>/dev/tcp/$host/5432) 2>/dev/null; then
@@ -171,8 +177,17 @@ jobs:
               GITEA-ACTIONS-TASK-[0-9]*) ;;
               *) echo "cannot derive this job's task prefix from container name \"$task\"" >&2; exit 1 ;;
             esac
-            cid=$(docker ps -q --filter "name=^${task}" --filter ancestor=postgres:18-alpine | head -1)
-            [ -n "$cid" ] || { echo "no postgres service container found for $task" >&2; exit 1; }
+            cid=$(docker ps -aq --filter "name=^${task}" --filter ancestor=postgres:18-alpine | head -1)
+            if [ -z "$cid" ]; then
+              echo "no postgres service container found for $task; starting a replacement"
+              cid=$(docker run -d -e POSTGRES_DB=switchboard -e POSTGRES_USER=switchboard -e POSTGRES_PASSWORD=switchboard postgres:18-alpine)
+            else
+              state=$(docker inspect --format '{{.State.Status}}' "$cid")
+              if [ "$state" != "running" ]; then
+                echo "postgres service $cid is $state; starting it back up"
+                docker start "$cid" >/dev/null
+              fi
+            fi
             host=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cid")
             [ -n "$host" ] || { echo "postgres service $cid has no bridge IP" >&2; exit 1; }
             echo "service alias unreachable; postgres service $cid is at $host:5432"
