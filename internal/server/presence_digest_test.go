@@ -127,6 +127,12 @@ type digestInstance struct {
 type digestInstanceOpt struct {
 	configure func(*http.Server)
 	record    bool
+	// keepAlive overrides the stream's keep-alive comment gap (default 15s). A test that games the
+	// socket's write deadline needs the two to cooperate: a tick that fires after the deadline has
+	// passed fails, and the failed tick is what takes the connection — and with it the session —
+	// down, so the gap has to be wide enough that no tick lands between the deadline passing and
+	// the write the test is about.
+	keepAlive time.Duration
 }
 
 // lockedBuffer is a goroutine-safe bytes.Buffer for a recording slog handler.
@@ -186,6 +192,9 @@ func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture, opts
 	for _, o := range opts {
 		if o.configure != nil {
 			o.configure(ts.Config)
+		}
+		if o.keepAlive > 0 {
+			h.SetStreamKeepAlive(o.keepAlive)
 		}
 	}
 	ts.Start()
