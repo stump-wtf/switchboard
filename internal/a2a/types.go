@@ -103,6 +103,21 @@ type TaskStatus struct {
 	Timestamp string    `json:"timestamp,omitempty"`
 }
 
+// TaskStatusUpdateEvent is A2A's task status update event
+// (https://a2a-protocol.org/latest/specification/#taskstatusupdateevent): the status half of
+// A2A's StreamResponse union, for a task whose whole projection is not re-sent. switchboard
+// projects it from every committed transition that is neither a creation nor a completion; the
+// creation and completion transitions carry the full Task instead (a completion carries its
+// result as the Task's artifact). Final marks a terminal state, the event's only lifecycle
+// signal. Governing: SPEC-0019 REQ "Authenticated, Retried Delivery" (StreamResponse shape).
+type TaskStatusUpdateEvent struct {
+	Kind      string     `json:"kind"`
+	TaskID    string     `json:"taskId"`
+	ContextID string     `json:"contextId,omitempty"`
+	Status    TaskStatus `json:"status"`
+	Final     bool       `json:"final,omitempty"`
+}
+
 // Task is A2A's task object (https://a2a-protocol.org/latest/specification/#task): the wire
 // projection of a single store.Todo row. ID is the todo id verbatim (SPEC-0018 REQ "Authorized
 // SendMessage creates a todo": "a Task object whose id is the todo's id"); ContextID projects the
