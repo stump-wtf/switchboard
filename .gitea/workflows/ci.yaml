@@ -191,16 +191,32 @@ jobs:
             host=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cid")
             [ -n "$host" ] || { echo "postgres service $cid has no bridge IP" >&2; exit 1; }
             echo "service alias unreachable; postgres service $cid is at $host:5432"
-            printf 'SWITCHBOARD_TEST_DATABASE_URL=postgres://switchboard:switchboard@%s:5432/switchboard?sslmode=disable\n' "$host" >> "$GITHUB_ENV"
           else
             echo "postgres reachable by service alias"
           fi
-          for i in $(seq 1 30); do
+          # First-start initdb on an I/O-contended host can run for minutes, so the readiness
+          # window is five minutes. The loop re-checks the container and re-resolves its IP as it
+          # goes — a restart can hand the container a new bridge address — and the DSN is written
+          # only once the port actually answers, so it always carries the final address.
+          laststate=""
+          for i in $(seq 1 150); do
             if (exec 3<>/dev/tcp/$host/5432) 2>/dev/null; then
+              printf 'SWITCHBOARD_TEST_DATABASE_URL=postgres://switchboard:switchboard@%s:5432/switchboard?sslmode=disable\n' "$host" >> "$GITHUB_ENV"
               echo "postgres at $host:5432 is accepting connections"
               exit 0
             fi
             sleep 2
+            [ -n "$cid" ] || continue
+            state=$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null || true)
+            if [ "$state" != "$laststate" ]; then
+              echo "postgres service $cid state: ${state:-unknown}"
+              laststate=$state
+            fi
+            case "$state" in
+              exited|created) docker start "$cid" >/dev/null 2>&1 || true ;;
+            esac
+            newhost=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cid" 2>/dev/null || true)
+            [ -n "$newhost" ] && host=$newhost
           done
           echo "postgres at $host:5432 never became ready" >&2
           exit 1
