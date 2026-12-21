@@ -237,6 +237,74 @@ func (s *Store) interruptLeaseTTL(ctx context.Context) (time.Duration, error) {
 	return time.Duration(secs) * time.Second, nil
 }
 
+// TodoCursor is a keyset pagination cursor over the todo listing: the (created_at, id) pair of the
+// last row of a page. It is the store-side half of ListTasks' cursor pagination — the A2A handler
+// encodes it into an opaque page token and decodes the caller's token back into one. Keying on
+// (created_at, id) rather than an offset makes pagination stable under concurrent inserts: a row
+// inserted after a page was read either sorts ahead of the cursor (and is simply not re-served on
+// the current walk) or, when it shares created_at, is disambiguated by the id tiebreak, so following
+// the cursor never skips or repeats a row. Governing: SPEC-0018 REQ "GetTask and ListTasks".
+type TodoCursor struct {
+	CreatedAt time.Time
+	ID        string
+}
+
+// ListTodosA2A is the read backend for ListTasks: one endpoint's todos across its granted queues,
+// optionally narrowed to a single internal state, paginated by a (created_at, id) keyset cursor and
+// ordered newest-first (created_at DESC, id DESC — the same order ListTodos uses). It returns the
+// page plus the total number of todos matching the endpoint/queue/state filters BEFORE the cursor
+// and limit, which is the ListTasks totalSize member. Read-only: it mutates nothing.
+//
+// The cursor is inclusive-exclusive in the keyset sense: passing a cursor returns rows strictly
+// after it in the (created_at DESC, id DESC) order, so the row the previous page ended on is never
+// re-served. A nil cursor starts at the newest row. limit <= 0 or > 200 resolves to 50, matching
+// ListTodos. An absent or malformed endpoint scope owns nothing (endpointScope), which is an empty
+// page rather than an error. Governing: SPEC-0018 REQ "GetTask and ListTasks".
+func (s *Store) ListTodosA2A(ctx context.Context, endpointID string, queues []string, state string, after *TodoCursor, limit int) ([]Todo, int, error) {
+	if err := endpointScope(endpointID); err != nil {
+		return nil, 0, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var total int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM todos
+		WHERE endpoint_id = $1 AND queue = ANY($2) AND queue <> 'quarantine'
+		  AND ($3 = '' OR state = $3)`, endpointID, queues, state).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	// The keyset predicate short-circuits when there is no cursor ($4 IS NULL), so the first page
+	// starts at the newest row; otherwise it selects rows strictly after the cursor in the
+	// (created_at DESC, id DESC) order. The id tiebreak is what makes equal-created_at rows stable.
+	var afterTS any
+	var afterID string
+	if after != nil {
+		afterTS = after.CreatedAt
+		afterID = after.ID
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+todoCols+` FROM todos
+		WHERE endpoint_id = $1 AND queue = ANY($2) AND queue <> 'quarantine'
+		  AND ($3 = '' OR state = $3)
+		  AND ($4::timestamptz IS NULL OR (created_at, id) < ($4::timestamptz, $5))
+		ORDER BY created_at DESC, id DESC
+		LIMIT $6`, endpointID, queues, state, afterTS, afterID, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []Todo
+	for rows.Next() {
+		t, err := scanTodo(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, t)
+	}
+	return out, total, rows.Err()
+}
+
 // ReapInterrupted returns to the queue (or dead-letters, at the attempt cap) every todo still sitting in
 // an interrupt state past the interrupt TTL — the crash-safety counterpart of ReapExpired for a row whose
 // lease was retained on purpose. Same shape as that sweep, on purpose: the open attempt closes reaped

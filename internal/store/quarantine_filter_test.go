@@ -65,8 +65,10 @@ func (f heldFixture) seedHeld(t *testing.T, state string) string {
 	evID, out, _, err := f.s.CreateIntakeEventTodos(f.ctx, EventInput{
 		Source: "github", Family: "webhook", EventType: "issues", ExternalID: key, TrustMode: "signed",
 		Verified: true, Payload: []byte(`{}`), Disposition: DispositionQuarantined,
-	}, []string{f.ep}, CreateTodoParams{Source: "github", Kind: "webhook", Title: "held", IdempotencyKey: key,
-		QuarantineReason: "untrusted_actor", QuarantineDetail: []byte(`{}`)})
+	}, []string{f.ep}, CreateTodoParams{
+		Source: "github", Kind: "webhook", Title: "held", IdempotencyKey: key,
+		QuarantineReason: "untrusted_actor", QuarantineDetail: []byte(`{}`),
+	})
 	if err != nil || len(out) != 1 || evID == 0 {
 		t.Fatalf("seed held: %v (%d todos)", err, len(out))
 	}
@@ -304,6 +306,18 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			got, err := s.ListTodos(ctx, ep, append(q, "q"), "", 200)
 			if err != nil || containsTodo(got, id) {
 				return fmt.Errorf("ListTodos = %v (%v), listed the held todo", len(got), err)
+			}
+			return nil
+		},
+		"ListTodosA2A": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			got, total, err := s.ListTodosA2A(ctx, ep, append(q, "q"), "", nil, 200)
+			if err != nil || containsTodo(got, id) {
+				return fmt.Errorf("ListTodosA2A = %v (total %d, %v), listed the held todo", len(got), total, err)
+			}
+			// The totalSize count rides the same read: it must exclude the held row too.
+			if total != 0 {
+				return fmt.Errorf("ListTodosA2A total = %d, want 0: the count counted the held todo", total)
 			}
 			return nil
 		},
@@ -547,8 +561,10 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 
 	// Reflective coverage: every exported method that returns todos, or names one, is exercised or
 	// allowlisted. The two sweeps return counts, so they are listed explicitly.
-	todoTypes := []reflect.Type{reflect.TypeOf(Todo{}), reflect.TypeOf([]Todo{}), reflect.TypeOf(TodoItem{}),
-		reflect.TypeOf([]TodoItem{}), reflect.TypeOf([]CreatedTodo{}), reflect.TypeOf(TodoCounts{})}
+	todoTypes := []reflect.Type{
+		reflect.TypeOf(Todo{}), reflect.TypeOf([]Todo{}), reflect.TypeOf(TodoItem{}),
+		reflect.TypeOf([]TodoItem{}), reflect.TypeOf([]CreatedTodo{}), reflect.TypeOf(TodoCounts{}),
+	}
 	st := reflect.TypeOf(s)
 	for i := 0; i < st.NumMethod(); i++ {
 		m := st.Method(i)
