@@ -15,6 +15,28 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **A2A push-notification configs are manageable over the task surface.** The four
+  `tasks/pushNotificationConfig` methods — `set`, `get`, `list`, and `delete` — now run over the
+  per-endpoint A2A JSON-RPC surface. `set` registers the webhook switchboard POSTs task updates to
+  for a task: the URL passes the same SSRF guard the notify hooks and the agent relay ride before it
+  is persisted, an optional correlation `token` and an optional JSON `authentication` descriptor ride
+  along, and the config id is assigned server-side. `get` reads one config back by id — or the task's
+  current one when no id is given — `list` returns every config a task carries newest-first, and
+  `delete` is idempotent: the second call for the same config id succeeds. Every operation resolves
+  the referenced task through the endpoint-scoped todo lookup and enforces the endpoint's queue scope
+  the way `message/send` does, so a task the endpoint does not own is indistinguishable from one that
+  does not exist, and each write commits with its audit row naming the acting endpoint and the
+  webhook target exactly as written. `set` is rate-limited per endpoint under the same
+  `SWITCHBOARD_A2A_SEND_RPS` / `SWITCHBOARD_A2A_SEND_BURST` knobs that size the task-creation
+  bucket, and every params member is decoded under the stricter 8 KiB body bound these methods carry.
+  The capability gate reads exactly what the persona's Agent Card advertises: a persona whose card
+  does not advertise `capabilities.pushNotifications` is answered with
+  `PushNotificationNotSupportedError` (-32003) on all four methods until the delivery worker is
+  wired, at which point the shared derivation flips the flag and the gate opens
+  ([SPEC-0019](docs/openspec/specs/a2a-push-notifications/spec.md) REQ "PushNotificationConfig
+  CRUD", REQ "Capability Gate", REQ "Database Operation Standards",
+  [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
 - **`message/send` creates todos on the A2A task surface.** An A2A client holding a vended endpoint
   credential can now create work over switchboard's native A2A binding. `message/send` resolves the
   target queue — the message's `contextId`, or the endpoint's sole scoped queue when it has exactly

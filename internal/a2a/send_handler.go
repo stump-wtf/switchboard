@@ -30,10 +30,10 @@ import (
 // friendship behind the presented endpoint, enforces the negotiated verb/queue grant, and mints
 // the todo — so SendMessage and MCP's create_for converge on one creation path. CreatePushConfig
 // persists the SPEC-0019 push-notification config a request's configuration member carries; the
-// delivery worker that consumes those rows is a follow-up story.
+// endpointID rides along so the store's audit row names the acting vended endpoint.
 type SendStore interface {
 	CreateForFriend(ctx context.Context, p store.CreateForFriendParams) (store.Todo, bool, error)
-	CreatePushConfig(ctx context.Context, taskID, url, token string, auth []byte) (store.PushConfig, error)
+	CreatePushConfig(ctx context.Context, endpointID, taskID, url, token string, auth []byte) (store.PushConfig, error)
 }
 
 // SendLimiter is the per-vended-endpoint token bucket bounding SendMessage volume (SPEC-0018 REQ
@@ -205,7 +205,7 @@ func NewSendMessageHandler(st SendStore, log *slog.Logger, guard *push.Validator
 		}
 
 		if pushCfg != nil {
-			if _, err := st.CreatePushConfig(ctx, todo.ID, pushCfg.URL, pushCfg.Token, pushCfg.Authentication); err != nil {
+			if _, err := st.CreatePushConfig(ctx, ep.ID, todo.ID, pushCfg.URL, pushCfg.Token, pushCfg.Authentication); err != nil {
 				return nil, fmt.Errorf("message/send: store push config: %w", err)
 			}
 		}
