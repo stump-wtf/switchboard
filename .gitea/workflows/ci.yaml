@@ -206,10 +206,12 @@ jobs:
         # else failed only the GitHub mirror, which runs -race ./... — cmd/switchboard's login
         # test was red there for 30+ runs and the v0.4.0 tag while this gate stayed green. Every
         # package, so the PRIMARY gate and the mirror agree. internal/routing's sandbox dominates
-        # (~130s under -race). -race needs cgo, hence a C compiler on the runner.
+        # (~130s under -race). -race needs cgo, hence a C compiler on the runner. The 25m budget
+        # matches `make test`: under parallel load the DB-heavy suites run past go test's 10m
+        # default while queued behind one Postgres.
         env:
           CGO_ENABLED: "1"
-        run: go test -race ./...
+        run: go test -race -timeout 25m ./...
 
   # Gitea Actions: build + scan + push the switchboard container image to
   # gitea.stump.rocks/stump.wtf/switchboard — the image lives under the stump.wtf org, alongside the
