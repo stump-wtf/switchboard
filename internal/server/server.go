@@ -1131,9 +1131,12 @@ func newPeerGuard(cfg config.Config, log *slog.Logger) *push.Validator {
 // TodoTransitionHook beside the web layer's Board publisher. The four PushNotificationConfig CRUD
 // handlers (SPEC-0019) ride the same store slice and the same guard, each under its own dedicated
 // per-endpoint limiter so a flood of webhook registrations is throttled independently of task
-// creation. Governing: SPEC-0018 REQ "SendMessage Requires a Vended Endpoint", REQ "Task-Creation
-// Volume Rate Limiting", REQ "Streaming via SendStreamingMessage and SubscribeToTask"; SPEC-0019
-// REQ "PushNotificationConfig CRUD", REQ "Capability Gate".
+// creation. The read-and-cancel handlers ride the store's todo primitives directly — the same
+// GetTodo/ListTodosA2A/CancelTodo the MCP surface reads and cancels with — so an A2A task and an
+// MCP todo are one row under one state machine. Governing: SPEC-0018 REQ "SendMessage Requires a
+// Vended Endpoint", REQ "Task-Creation Volume Rate Limiting", REQ "GetTask and ListTasks", REQ
+// "CancelTask Is Idempotent", REQ "Streaming via SendStreamingMessage and SubscribeToTask";
+// SPEC-0019 REQ "PushNotificationConfig CRUD", REQ "Capability Gate".
 func newA2ASurface(st *store.Store, log *slog.Logger, cfg config.Config, pushGuard *push.Validator, streams *a2a.StreamHub) *a2a.Handler {
 	h := a2a.New(st, log)
 	limiter := a2a.NewSendLimiter(cfg.A2ASendLimiterBounds())
@@ -1145,6 +1148,9 @@ func newA2ASurface(st *store.Store, log *slog.Logger, cfg config.Config, pushGua
 	h.Register(a2a.MethodTaskPushConfigGet, push.Get)
 	h.Register(a2a.MethodTaskPushConfigList, push.List)
 	h.Register(a2a.MethodTaskPushConfigDelete, push.Delete)
+	h.Register(a2a.MethodGetTask, a2a.NewGetTaskHandler(st))
+	h.Register(a2a.MethodListTasks, a2a.NewListTasksHandler(st))
+	h.Register(a2a.MethodCancelTask, a2a.NewCancelTaskHandler(st))
 	return h
 }
 

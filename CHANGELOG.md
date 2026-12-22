@@ -36,6 +36,22 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   ([SPEC-0019](docs/openspec/specs/a2a-push-notifications/spec.md) REQ "PushNotificationConfig
   CRUD", REQ "Capability Gate", REQ "Database Operation Standards",
   [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+- **`tasks/get`, `tasks/list`, and idempotent `tasks/cancel` join the A2A task surface.** An A2A
+  client holding a vended endpoint credential can now read and cancel its tasks over switchboard's
+  native binding. `tasks/get` answers with the current projected state of one todo — id verbatim,
+  queue as `contextId`, state through the TaskState mapping — with `historyLength` bounding the
+  projected history (unset = no limit, 0 = none, N = the N most recent). `tasks/list` pages the
+  endpoint's todos across its granted queues, newest first, filtered by status and by `contextId`
+  (the queue), using an opaque `(created_at, id)` keyset cursor that never skips or repeats a row
+  under concurrent inserts, and reports `totalSize` as the count matching the filters before the
+  cursor; both reads are read-only. `tasks/cancel` moves a live todo — pending, claimed, or an
+  interrupt state — to the terminal `canceled` state in one committed UPDATE and clears its claim,
+  so a claimed worker is signaled through the same committed-transition hook every other lifecycle
+  move uses; calling cancel again succeeds and leaves the terminal state unchanged. A todo on a
+  queue outside the endpoint's scope answers the same task-not-found a missing id gets, so nothing
+  leaks across scopes
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "GetTask and ListTasks", REQ "CancelTask
+  Is Idempotent", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
 
 - **A2A tasks stream their lifecycle over SSE.** `message/stream` (SendStreamingMessage) and
   `tasks/resubscribe` (SubscribeToTask) now answer with a Server-Sent Events stream on the A2A
@@ -853,7 +869,6 @@ reversed.
   the CLI's `User-Agent` changes the same way. Release container images report the tag
   too, and images built from `main` report a `git describe` version instead of a bare
   commit hash.
-
 
 ### Security
 

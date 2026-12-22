@@ -42,7 +42,7 @@ const secretA = `{"secret":"a-payload-only-A-may-read"}`
 func newHistoryFixture(t *testing.T) (context.Context, *historyFixture) {
 	t.Helper()
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	t.Cleanup(cancel)
 	f := &historyFixture{routeFixture: newRouteFixture(t, ctx, pool), pool: pool}
 

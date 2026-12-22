@@ -29,9 +29,10 @@ const (
 	// MethodSendStreamingMessage is A2A 1.0's intake: one message in, and back a stream of Task,
 	// Message, TaskStatusUpdateEvent and TaskArtifactUpdateEvent frames as server-sent events.
 	MethodSendStreamingMessage = "SendStreamingMessage"
-	// MethodListTasks is A2A 1.0's task listing. The relay does not call it; the dialect names it
+	// MethodListTasksV10 is A2A 1.0's task listing. The relay does not call it; the dialect names it
 	// because a 1.0 peer's own docs do, and the name is the one a future read path reaches for.
-	MethodListTasks = "ListTasks"
+	// (The task surface's own listing key is tasks_handler.go's MethodListTasks = "tasks/list".)
+	MethodListTasksV10 = "ListTasks"
 	// HeaderA2AVersion carries the protocol version on every A2A 1.0 request.
 	HeaderA2AVersion = "A2A-Version"
 	// ProtocolVersionV10 is the version a 1.0 peer is spoken to with.

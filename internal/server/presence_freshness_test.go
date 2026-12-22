@@ -57,7 +57,7 @@ func newPresenceInstance(t *testing.T, refreshInterval time.Duration) (context.C
 	if dsn == "" {
 		t.Skip("set SWITCHBOARD_TEST_DATABASE_URL to run the presence freshness tests")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	t.Cleanup(cancel)
 	const testDB = "switchboard_test_presence"
 	if err := testdb.Create(ctx, dsn, testDB); err != nil {

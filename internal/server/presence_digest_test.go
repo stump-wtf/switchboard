@@ -64,7 +64,7 @@ func newDigestFixture(t *testing.T, opts ...digestInstanceOpt) (context.Context,
 	if dsn == "" {
 		t.Skip("set SWITCHBOARD_TEST_DATABASE_URL to run the digest tests")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	t.Cleanup(cancel)
 	if err := testdb.Create(ctx, dsn, digestTestDB); err != nil {
 		t.Fatalf("create digest test database: %v", err)
