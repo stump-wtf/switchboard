@@ -64,4 +64,11 @@ func TestConsentNamesPeerVerbs(t *testing.T) {
 	if none := strings.Join(scopeBullets([]string{"inbox"}, []string{"list_todos", "create_notify_hook"}), "\n"); strings.Contains(none, "A2A peers") {
 		t.Fatalf("consent advertises a peer grant the scope does not hold: %q", none)
 	}
+	// The SPEC-0018 streaming token earns its own bullet when it is in scope, and only then.
+	if stream := strings.Join(scopeBullets([]string{"inbox"}, []string{"create_for", "streaming"}), "\n"); !strings.Contains(stream, "stream A2A task transitions over SSE") {
+		t.Fatalf("consent bullets do not name the streaming grant: %q", stream)
+	}
+	if none := strings.Join(scopeBullets([]string{"inbox"}, []string{"create_for"}), "\n"); strings.Contains(none, "stream A2A task transitions") {
+		t.Fatalf("consent advertises a streaming grant the scope does not hold: %q", none)
+	}
 }

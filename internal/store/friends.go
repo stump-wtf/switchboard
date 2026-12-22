@@ -28,16 +28,26 @@ var ErrInvalidTransition = errors.New("store: invalid friend-edge transition")
 // names a verb no friend edge may carry (F3, friendGrantableVerbs).
 var ErrScopeExceedsRequest = errors.New("store: granted scope exceeds requested scope")
 
-// friendGrantableVerbs is everything a friend edge may ever grant: the SPEC-0007 work-handoff verb
-// and the SPEC-0006 drain verbs (mirrors mcp.DrainVerbs, pinned by a test there). get_todo is one
-// of those drain verbs, and list_todos already implies it (SPEC-0034 REQ-8), so granting it reaches
-// nothing a list_todos grant does not. A friend endpoint is vended on the APPROVER's agent, so any
-// webhook, rule, route or event verb on it would act with the approver's authority: rewrite their
-// rules, read their payloads through test_webhook_rules or the history tools. Those verbs are
-// therefore never grantable to a friend, whatever was requested and whatever the approver ticks.
+// friendGrantableVerbs is everything a friend edge may ever grant: the SPEC-0007 work-handoff verb,
+// the SPEC-0018 A2A streaming capability token, and the SPEC-0006 drain verbs (mirrors
+// mcp.DrainVerbs, pinned by a test there). get_todo is one of those drain verbs, and list_todos
+// already implies it (SPEC-0034 REQ-8), so granting it reaches nothing a list_todos grant does not.
+// A friend endpoint is vended on the APPROVER's agent, so any webhook, rule, route or event verb on
+// it would act with the approver's authority: rewrite their rules, read their payloads through
+// test_webhook_rules or the history tools. Those verbs are therefore never grantable to a friend,
+// whatever was requested and whatever the approver ticks. The streaming token rides the grant
+// because an A2A caller's endpoint IS a friend endpoint (CreateForFriend requires an approved
+// edge), so without it here no production path could put "streaming" in ScopeVerbs and the A2A
+// streaming gate would be unreachable.
 // Governing: ADR-0038, SPEC-0033 REQ "Closing the Audited Surfaces" (F3), scenario "Friend grant
-// cannot carry webhook verbs".
-var friendGrantableVerbs = []string{"create_for", "list_todos", "get_todo", "claim", "claim_next", "complete", "fail", "release", "heartbeat"}
+// cannot carry webhook verbs"; SPEC-0018 REQ "Streaming via SendStreamingMessage and
+// SubscribeToTask".
+//
+// @joestump-agent 12/21/2026 - Added the reserved "streaming" capability token after create_for:
+// the A2A streaming gate reads ScopeVerbs, and a friend endpoint is the only credential an A2A
+// caller holds, so the token had to become friend-grantable or both streaming methods answered
+// -32004 for every real caller (#681 review).
+var friendGrantableVerbs = []string{"create_for", "streaming", "list_todos", "get_todo", "claim", "claim_next", "complete", "fail", "release", "heartbeat"}
 
 // FriendGrantableVerbs returns a copy of the verbs a friend edge may grant, in display order.
 func FriendGrantableVerbs() []string { return append([]string(nil), friendGrantableVerbs...) }

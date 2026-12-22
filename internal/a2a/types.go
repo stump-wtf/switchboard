@@ -138,6 +138,33 @@ type Artifact struct {
 	Parts      []Part `json:"parts"`
 }
 
+// TaskStatusUpdateEvent is A2A's status-update stream event
+// (https://a2a-protocol.org/latest/specification/#taskstatusupdateevent): the task's status at a
+// point in its lifecycle, projected from the todo's current State and its most recent lifecycle
+// timestamp. Final marks the last event for the task — the stream closes after delivering it
+// (SPEC-0018 scenario "Stream closes on terminal state").
+type TaskStatusUpdateEvent struct {
+	Kind      string     `json:"kind"` // always "status-update"
+	TaskID    string     `json:"taskId"`
+	ContextID string     `json:"contextId,omitempty"`
+	Status    TaskStatus `json:"status"`
+	Final     bool       `json:"final"`
+}
+
+// TaskArtifactUpdateEvent is A2A's artifact-update stream event
+// (https://a2a-protocol.org/latest/specification/#taskartifactupdateevent): one artifact the task
+// produced, delivered when the transition carrying it commits. Append and LastChunk follow the
+// A2A artifact-chunking fields; switchboard projects each result as one complete artifact, so
+// Append is false and LastChunk is true.
+type TaskArtifactUpdateEvent struct {
+	Kind      string   `json:"kind"` // always "artifact-update"
+	TaskID    string   `json:"taskId"`
+	ContextID string   `json:"contextId,omitempty"`
+	Artifact  Artifact `json:"artifact"`
+	Append    bool     `json:"append"`
+	LastChunk bool     `json:"lastChunk"`
+}
+
 // TaskFromTodo projects a store.Todo onto its A2A Task wire representation. It is a pure translation:
 // no store access, no mutation — the single source of truth for "what a todo looks like as an A2A
 // Task". The projection is deliberately total: every Task field is derived from a Todo field, so a
