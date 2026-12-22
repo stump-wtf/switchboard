@@ -13,6 +13,9 @@
 // to every later outbound call to the peer. The descriptor carries a secret, so nothing here logs,
 // and no returned error text carries the card URL, a response body, or the secret: the errors a
 // caller may log name only the failure's class.
+//
+// @joestump 12/21/2026 - Added the oidc auth descriptor (#679): a client-credentials exchange for
+//   a short-lived access token, cached per client until just before it expires.
 
 package a2a
 
@@ -26,8 +29,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/stump-wtf/switchboard/internal/cred"
 	"github.com/stump-wtf/switchboard/internal/push"
 )
 
@@ -67,9 +72,19 @@ const (
 	PeerAuthBearer = "bearer"
 	// PeerAuthAPIKey sends the secret in the named header (Header, defaulting to DefaultPeerAPIKeyHeader).
 	PeerAuthAPIKey = "api_key"
+	// PeerAuthOIDC authenticates with a short-lived token minted from client credentials (#679):
+	// the descriptor carries the client_id and the token endpoint, and every use exchanges them
+	// for a fresh access token, cached until just before it expires. kagent names no scheme on its
+	// card; its setup signs in through Pocket ID and sends the token as `Authorization: Bearer` on
+	// every request, so the exchange is what both the card fetch and the relay need.
+	PeerAuthOIDC = "oidc"
 
 	// DefaultPeerAPIKeyHeader is the header an api_key descriptor uses when none is named.
 	DefaultPeerAPIKeyHeader = "X-API-Key"
+	// DefaultOIDCScopes is the scope set an oidc descriptor's client-credentials exchange asks
+	// for: the identity claims a sign-in proxy in front of a peer reads (who the client is, and
+	// the group it belongs to), which is what kagent's proxy forwards upstream.
+	DefaultOIDCScopes = "openid profile email groups"
 )
 
 // ErrInvalidPeerAuth is a descriptor that cannot be stored or applied: an unknown scheme, a bearer
@@ -85,14 +100,25 @@ type PeerAuth struct {
 	Scheme string
 	Header string
 	Secret string
+	// ClientID and TokenURL are the oidc scheme's two ends (#679): the client id of the
+	// client-credentials grant and the token endpoint the grant is exchanged at. Empty for the
+	// other schemes.
+	ClientID string
+	TokenURL string
 }
 
-// NewPeerAuth validates a descriptor. scheme is one of PeerAuthNone (or empty), PeerAuthBearer or
-// PeerAuthAPIKey; header is the api_key header name (ignored otherwise); secret is the token.
-// A none descriptor carries no secret, and a bearer or api_key descriptor requires one.
-func NewPeerAuth(scheme, header, secret string) (PeerAuth, error) {
+// NewPeerAuth validates a descriptor. scheme is one of PeerAuthNone (or empty), PeerAuthBearer,
+// PeerAuthAPIKey or PeerAuthOIDC; header is the api_key header name (ignored otherwise); secret is
+// the token, or for oidc the client secret; clientID and tokenURL are the oidc scheme's client id
+// and token endpoint (ignored otherwise). A none descriptor carries no secret, and a bearer,
+// api_key or oidc descriptor requires one.
+func NewPeerAuth(scheme, header, secret, clientID, tokenURL string) (PeerAuth, error) {
 	scheme = strings.ToLower(strings.TrimSpace(scheme))
-	a := PeerAuth{Scheme: scheme}
+	a := PeerAuth{
+		Scheme:   scheme,
+		ClientID: strings.TrimSpace(clientID),
+		TokenURL: strings.TrimSpace(tokenURL),
+	}
 	switch scheme {
 	case "", PeerAuthNone:
 		if strings.TrimSpace(secret) != "" {
@@ -109,8 +135,18 @@ func NewPeerAuth(scheme, header, secret string) (PeerAuth, error) {
 			return PeerAuth{}, fmt.Errorf("%w: header name is not a valid http header name", ErrInvalidPeerAuth)
 		}
 		a.Header = header
+	case PeerAuthOIDC:
+		if a.ClientID == "" {
+			return PeerAuth{}, fmt.Errorf("%w: an oidc descriptor requires a client id", ErrInvalidPeerAuth)
+		}
+		if a.TokenURL == "" {
+			return PeerAuth{}, fmt.Errorf("%w: an oidc descriptor requires a token url", ErrInvalidPeerAuth)
+		}
+		if u, err := url.Parse(a.TokenURL); err != nil || u.Scheme == "" || u.Host == "" {
+			return PeerAuth{}, fmt.Errorf("%w: the oidc token url is not an absolute URL", ErrInvalidPeerAuth)
+		}
 	default:
-		return PeerAuth{}, fmt.Errorf("%w: scheme must be none, bearer or api_key", ErrInvalidPeerAuth)
+		return PeerAuth{}, fmt.Errorf("%w: scheme must be none, bearer, api_key or oidc", ErrInvalidPeerAuth)
 	}
 	if secret == "" || strings.ContainsAny(secret, "\r\n") {
 		// A CR or LF in a header value is a request-splitting primitive, refused here rather than
@@ -134,8 +170,10 @@ func (a PeerAuth) SchemeName() string {
 
 // ApplyPeerAuth sets the descriptor's header(s) on an outbound request to the peer: the one
 // place the secret reaches the wire, shared by card fetches and the relay. A none descriptor sets
-// nothing.
-func ApplyPeerAuth(h http.Header, a PeerAuth) error {
+// nothing. An oidc descriptor exchanges its client credentials for a fresh access token first —
+// the exchange is a POST to the descriptor's token endpoint, cached per client until just before
+// the token expires, so a busy relay mints one token an hour rather than one per attempt.
+func ApplyPeerAuth(ctx context.Context, h http.Header, a PeerAuth) error {
 	if a.IsNone() {
 		return nil
 	}
@@ -144,10 +182,83 @@ func ApplyPeerAuth(h http.Header, a PeerAuth) error {
 		h.Set("Authorization", "Bearer "+a.Secret)
 	case PeerAuthAPIKey:
 		h.Set(a.Header, a.Secret)
+	case PeerAuthOIDC:
+		tok, err := oidcAccessToken(ctx, a.TokenURL, a.ClientID, a.Secret)
+		if err != nil {
+			return err
+		}
+		h.Set("Authorization", "Bearer "+tok)
 	default:
 		return fmt.Errorf("%w: unknown scheme %q", ErrInvalidPeerAuth, a.Scheme)
 	}
 	return nil
+}
+
+// oidcToken is one cached client-credentials access token and the instant it expires.
+type oidcToken struct {
+	accessToken string
+	expiresAt   time.Time
+}
+
+// oidcTokenSkew is how far before expiry a cached token is still used: a token that expired
+// mid-request would fail the use, so the cache mints the next one a minute early.
+const oidcTokenSkew = time.Minute
+
+// oidcTokens caches client-credentials tokens across uses: card fetches, card refreshes and relay
+// attempts all dial with the same descriptor, and the exchange is a round trip to the identity
+// provider every time. Keyed by the token endpoint, the client id and a hash of the secret, so the
+// secret itself never keys a map. Process-local by design: a restart mints one more token, and
+// nothing is shared across instances.
+var oidcTokens sync.Map // string key → *oidcToken
+
+// oidcAccessToken exchanges an oidc descriptor's client credentials for an access token, serving
+// the cached one while it lives. The exchange is the standard client-credentials grant: a
+// form-encoded POST of grant_type, client_id, client_secret and the scope set, answered with the
+// token and its lifetime.
+func oidcAccessToken(ctx context.Context, tokenURL, clientID, clientSecret string) (string, error) {
+	key := tokenURL + "\x00" + clientID + "\x00" + cred.Hash(clientSecret)
+	if v, ok := oidcTokens.Load(key); ok {
+		if t, ok := v.(*oidcToken); ok && time.Now().Before(t.expiresAt.Add(-oidcTokenSkew)) {
+			return t.accessToken, nil
+		}
+	}
+	form := url.Values{}
+	form.Set("grant_type", "client_credentials")
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
+	form.Set("scope", DefaultOIDCScopes)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		// The error's text can quote the token URL; the class only is kept.
+		return "", fmt.Errorf("%w: build the token request", ErrInvalidPeerAuth)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	client := &http.Client{Timeout: DefaultCardFetchTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("%w: the token endpoint could not be reached", ErrPeerCardUnreachable)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%w: the token endpoint answered status %d", ErrPeerAuthRejected, resp.StatusCode)
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &tok); err != nil || tok.AccessToken == "" {
+		return "", fmt.Errorf("%w: the token endpoint answered without an access token", ErrPeerAuthRejected)
+	}
+	lifetime := time.Duration(tok.ExpiresIn) * time.Second
+	if lifetime <= 0 {
+		// A provider that names no lifetime gets a short one: the cache refreshes on the next use
+		// rather than serving a token that may have died with the response.
+		lifetime = 5 * time.Minute
+	}
+	oidcTokens.Store(key, &oidcToken{accessToken: tok.AccessToken, expiresAt: time.Now().UTC().Add(lifetime)})
+	return tok.AccessToken, nil
 }
 
 // headerNameRunes are the characters a header name may carry (RFC 9110 token): letters, digits
@@ -263,7 +374,7 @@ func (f *CardFetcher) Fetch(ctx context.Context, cardURL string, auth PeerAuth) 
 		return FetchedCard{}, &cardFetchError{ErrPeerCardRefused, "card url could not be turned into a request"}
 	}
 	req.Header.Set("Accept", "application/json")
-	if err := ApplyPeerAuth(req.Header, auth); err != nil {
+	if err := ApplyPeerAuth(ctx, req.Header, auth); err != nil {
 		return FetchedCard{}, err
 	}
 

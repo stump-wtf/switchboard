@@ -18,6 +18,13 @@ package mcp
 // Governing: ADR-0059, SPEC-0039 REQ "Peer Registration", REQ "Peer Auth Descriptor", REQ "Peer
 // Health and Visibility", REQ "Card Cache and Refresh"; SPEC-0014 REQ "Agent Tool Surface over MCP",
 // REQ "Structured Output and Stable Error Shape".
+//
+// @joestump 12/21/2026 - The peer verbs carry the oidc descriptor's two ends (#679) through the
+//   registration, listing and refresh shapes.
+//
+// @joestump-agent 12/22/2026 - peerOutFrom now copies the oidc client id and token endpoint onto
+//   the listing and refresh shapes, so list_a2a_peers and refresh_a2a_peer surface the descriptor's
+//   two ends the register result already revealed (#679 review).
 
 import (
 	"context"
@@ -45,9 +52,13 @@ type PeerRegistration struct {
 	Name    string
 	Queues  []string
 	Verbs   []string
-	Scheme  string // none | bearer | api_key
+	Scheme  string // none | bearer | api_key | oidc
 	Header  string
 	Secret  string
+	// ClientID and TokenURL are the oidc scheme's two ends (#679): the client id of the
+	// client-credentials grant and the token endpoint it is exchanged at.
+	ClientID string
+	TokenURL string
 }
 
 // PeerRegistered is a committed registration. Token and AuthSecret are the two one-time reveals.
@@ -62,6 +73,9 @@ type PeerRegistered struct {
 	CardURL    string // the card's work `url`
 	AuthScheme string
 	AuthSecret string
+	// ClientID and TokenURL are the oidc scheme's two ends (#679), empty for the other schemes.
+	ClientID string
+	TokenURL string
 }
 
 // PeerRefreshOutcome is how a refresh went; Outcome is "ok" or "failed" and Error is the
@@ -86,8 +100,11 @@ type Peer struct {
 	// Relay is the peer's relay health (SPEC-0040 REQ-5); the zero value on a peer never relayed to.
 	Relay      PeerRelayHealth
 	AuthScheme string
-	Queues     []string
-	Verbs      []string
+	// ClientID and TokenURL are the oidc scheme's two ends (#679), empty for the other schemes.
+	ClientID string
+	TokenURL string
+	Queues   []string
+	Verbs    []string
 }
 
 // PeerRelayHealth is a peer's relay health as the read surfaces carry it. LastStatus is nil when
@@ -151,9 +168,13 @@ type registerA2APeerIn struct {
 }
 
 type peerAuthIn struct {
-	Scheme string `json:"scheme" jsonschema:"none | bearer | api_key"`
+	Scheme string `json:"scheme" jsonschema:"none | bearer | api_key | oidc"`
 	Header string `json:"header,omitempty" jsonschema:"the api_key header name; defaults to X-API-Key"`
 	Secret string `json:"secret,omitempty" jsonschema:"the secret, sent to the peer on every call; shown once in the result and never again"`
+	// ClientID and TokenURL are the oidc scheme's two ends (#679): required for oidc, ignored by
+	// the other schemes.
+	ClientID string `json:"client_id,omitempty" jsonschema:"the oidc scheme's client id of the client-credentials grant"`
+	TokenURL string `json:"token_url,omitempty" jsonschema:"the oidc scheme's token endpoint the client credentials are exchanged at"`
 }
 
 type peerCardOut struct {
@@ -169,8 +190,11 @@ type registerA2APeerOut struct {
 	Queues     []string    `json:"queues" jsonschema:"queues the peer may work"`
 	Verbs      []string    `json:"verbs" jsonschema:"verbs the peer's credential grants"`
 	Card       peerCardOut `json:"card" jsonschema:"the fetched card's projection"`
-	AuthScheme string      `json:"auth_scheme" jsonschema:"the descriptor's scheme: none, bearer or api_key"`
+	AuthScheme string      `json:"auth_scheme" jsonschema:"the descriptor's scheme: none, bearer, api_key or oidc"`
 	AuthSecret string      `json:"auth_secret,omitempty" jsonschema:"the descriptor's secret, revealed once and never again"`
+	// ClientID and TokenURL are the oidc scheme's two ends (#679): absent for the other schemes.
+	ClientID string `json:"client_id,omitempty" jsonschema:"the oidc scheme's client id, when the peer was registered with oidc"`
+	TokenURL string `json:"token_url,omitempty" jsonschema:"the oidc scheme's token endpoint, when the peer was registered with oidc"`
 }
 
 type listA2APeersIn struct{}
@@ -193,8 +217,11 @@ type a2aPeerOut struct {
 	LastRefresh    *peerRefreshOut `json:"last_refresh,omitempty" jsonschema:"how the last refresh went; absent when never refreshed"`
 	Relay          peerRelayOut    `json:"relay" jsonschema:"the peer's relay health"`
 	AuthScheme     string          `json:"auth_scheme" jsonschema:"the descriptor's scheme; the secret is never shown"`
-	Queues         []string        `json:"queues" jsonschema:"queues the peer may work"`
-	Verbs          []string        `json:"verbs" jsonschema:"verbs the peer's credential grants"`
+	// ClientID and TokenURL are the oidc scheme's two ends (#679), absent for the other schemes.
+	ClientID string   `json:"client_id,omitempty" jsonschema:"the oidc scheme's client id, when the peer uses oidc"`
+	TokenURL string   `json:"token_url,omitempty" jsonschema:"the oidc scheme's token endpoint, when the peer uses oidc"`
+	Queues   []string `json:"queues" jsonschema:"queues the peer may work"`
+	Verbs    []string `json:"verbs" jsonschema:"verbs the peer's credential grants"`
 }
 
 type peerRelayOut struct {
@@ -220,6 +247,9 @@ type refreshA2APeerOut struct {
 	Enabled        bool            `json:"enabled" jsonschema:"whether the peer can take delivery"`
 	DisabledReason string          `json:"disabled_reason,omitempty" jsonschema:"why the peer is disabled; empty when enabled"`
 	LastRefresh    *peerRefreshOut `json:"last_refresh,omitempty" jsonschema:"how this refresh went; absent when no outcome was recorded (another write replaced the card first)"`
+	// ClientID and TokenURL are the oidc scheme's two ends (#679), absent for the other schemes.
+	ClientID string `json:"client_id,omitempty" jsonschema:"the oidc scheme's client id, when the peer uses oidc"`
+	TokenURL string `json:"token_url,omitempty" jsonschema:"the oidc scheme's token endpoint, when the peer uses oidc"`
 }
 
 // registerA2APeerTools installs the endpoint's allowlisted peer verbs; tools/list advertises
@@ -256,6 +286,7 @@ func (h *Handler) registerA2APeerTool(ep store.AuthEndpoint) sdk.ToolHandlerFor[
 		req := PeerRegistration{CardURL: strings.TrimSpace(in.CardURL), Name: strings.TrimSpace(in.Name), Queues: in.Queues, Verbs: in.Verbs}
 		if in.Auth != nil {
 			req.Scheme, req.Header, req.Secret = in.Auth.Scheme, in.Auth.Header, in.Auth.Secret
+			req.ClientID, req.TokenURL = in.Auth.ClientID, in.Auth.TokenURL
 		}
 		res, err := pm.RegisterPeer(ctx, ep.OwnerHumanID, req)
 		if err != nil {
@@ -269,6 +300,7 @@ func (h *Handler) registerA2APeerTool(ep store.AuthEndpoint) sdk.ToolHandlerFor[
 			EndpointID: res.EndpointID, Slug: res.Slug, MCPURL: res.MCPURL, Token: res.Token,
 			Queues: nonNil(res.Queues), Verbs: nonNil(res.Verbs),
 			Card: peerCardOut{Name: res.CardName, URL: res.CardURL}, AuthScheme: res.AuthScheme, AuthSecret: res.AuthSecret,
+			ClientID: res.ClientID, TokenURL: res.TokenURL,
 		}, nil
 	}
 }
@@ -311,6 +343,7 @@ func (h *Handler) refreshA2APeerTool(ep store.AuthEndpoint) sdk.ToolHandlerFor[r
 		return nil, refreshA2APeerOut{
 			EndpointID: out.EndpointID, Changed: res.Changed, CardWorkURL: out.CardWorkURL,
 			Enabled: out.Enabled, DisabledReason: out.DisabledReason, LastRefresh: out.LastRefresh,
+			ClientID: out.ClientID, TokenURL: out.TokenURL,
 		}, nil
 	}
 }
@@ -319,7 +352,9 @@ func peerOutFrom(p Peer) a2aPeerOut {
 	out := a2aPeerOut{
 		EndpointID: p.EndpointID, Slug: p.Slug, Name: p.Name, Enabled: p.Enabled,
 		DisabledReason: p.DisabledReason, CardURL: p.CardURL, CardWorkURL: p.CardWorkURL,
-		FetchedAt: p.FetchedAt, AuthScheme: p.AuthScheme, Queues: nonNil(p.Queues), Verbs: nonNil(p.Verbs),
+		FetchedAt: p.FetchedAt, AuthScheme: p.AuthScheme,
+		ClientID: p.ClientID, TokenURL: p.TokenURL,
+		Queues: nonNil(p.Queues), Verbs: nonNil(p.Verbs),
 	}
 	if p.LastRefresh != nil {
 		out.LastRefresh = &peerRefreshOut{At: p.LastRefresh.At, Outcome: p.LastRefresh.Outcome, Error: p.LastRefresh.Error}

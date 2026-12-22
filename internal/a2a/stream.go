@@ -40,9 +40,9 @@ import (
 
 // Method name constants for the two streaming methods, mirroring MethodSendMessage in send.go.
 const (
-	// MethodSendStreamingMessage is A2A's streaming intake: one message in, an SSE stream of the
+	// MethodMessageStream is A2A's streaming intake: one message in, an SSE stream of the
 	// task it creates out.
-	MethodSendStreamingMessage = "message/stream"
+	MethodMessageStream = "message/stream"
 	// MethodSubscribeToTask attaches an SSE stream to an existing task.
 	MethodSubscribeToTask = "tasks/resubscribe"
 )

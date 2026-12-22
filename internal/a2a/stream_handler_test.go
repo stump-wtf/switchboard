@@ -39,7 +39,7 @@ func newStreamServer(t *testing.T, f *sendFake, guard *push.Validator, limiter *
 	log := discardLog()
 	h := New(f, log)
 	h.Register(MethodSendMessage, NewSendMessageHandler(f, log, guard, limiter))
-	h.Register(MethodSendStreamingMessage, NewSendStreamingHandler(f, log, guard, limiter, hub))
+	h.Register(MethodMessageStream, NewSendStreamingHandler(f, log, guard, limiter, hub))
 	h.Register(MethodSubscribeToTask, NewSubscribeToTaskHandler(f, log, hub))
 	r := chi.NewRouter()
 	r.Mount("/a2a", h.Routes())
@@ -165,7 +165,7 @@ func TestSendStreamingMessageStreamsFullLifecycle(t *testing.T) {
 	hub := NewStreamHub(discardLog())
 	ts := newStreamServer(t, f, publicGuard(), NewSendLimiter(100, 200), hub)
 
-	resp := streamCall(t, ts.URL+"/a2a/agent-a-11111111/", token, MethodSendStreamingMessage, sendParams("msg-1", "reviews", "Fix the failing build"))
+	resp := streamCall(t, ts.URL+"/a2a/agent-a-11111111/", token, MethodMessageStream, sendParams("msg-1", "reviews", "Fix the failing build"))
 	defer func() { _ = resp.Body.Close() }()
 	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
 		t.Fatalf("Content-Type = %q, want text/event-stream", ct)
@@ -254,7 +254,7 @@ func TestSendStreamingMessageHistoryLengthBoundsInitialFrame(t *testing.T) {
 	params := sendParams("msg-hl", "reviews", "Fix the failing build")
 	params.Configuration = &SendConfiguration{HistoryLength: &zero}
 
-	resp := streamCall(t, ts.URL+"/a2a/agent-hl-11111111/", token, MethodSendStreamingMessage, params)
+	resp := streamCall(t, ts.URL+"/a2a/agent-hl-11111111/", token, MethodMessageStream, params)
 	defer func() { _ = resp.Body.Close() }()
 	br := bufio.NewReader(resp.Body)
 
@@ -269,7 +269,7 @@ func TestSendStreamingMessageHistoryLengthBoundsInitialFrame(t *testing.T) {
 	}
 
 	// The same projection without a configuration keeps the delivered work as its history entry.
-	resp2 := streamCall(t, ts.URL+"/a2a/agent-hl-11111111/", token, MethodSendStreamingMessage, sendParams("msg-hl-2", "reviews", "Rotate the creds"))
+	resp2 := streamCall(t, ts.URL+"/a2a/agent-hl-11111111/", token, MethodMessageStream, sendParams("msg-hl-2", "reviews", "Rotate the creds"))
 	defer func() { _ = resp2.Body.Close() }()
 	br2 := bufio.NewReader(resp2.Body)
 	initial2 := readSSEFrame(t, br2)
@@ -340,7 +340,7 @@ func TestTwoSubscribersSeeIdenticalOrderedEvents(t *testing.T) {
 
 	// Stream A creates the task; stream B attaches to it. Both must be subscribed before any
 	// transition is driven, so their sequences start from the same point.
-	respA := streamCall(t, ts.URL+"/a2a/agent-a-11111111/", token, MethodSendStreamingMessage, sendParams("msg-A", "reviews", "A"))
+	respA := streamCall(t, ts.URL+"/a2a/agent-a-11111111/", token, MethodMessageStream, sendParams("msg-A", "reviews", "A"))
 	defer func() { _ = respA.Body.Close() }()
 	brA := bufio.NewReader(respA.Body)
 	initialA := readSSEFrame(t, brA)
@@ -491,7 +491,7 @@ func TestStreamingCapabilityGate(t *testing.T) {
 	ts := newStreamServer(t, f, publicGuard(), NewSendLimiter(100, 200), hub)
 
 	// message/stream against the gated endpoint: UnsupportedOperation, JSON error (no stream).
-	gatedStatus, gatedResp := rpcCall(t, ts.URL+"/a2a/agent-gated/", gatedToken, MethodSendStreamingMessage, sendParams("msg-1", "reviews", "x"))
+	gatedStatus, gatedResp := rpcCall(t, ts.URL+"/a2a/agent-gated/", gatedToken, MethodMessageStream, sendParams("msg-1", "reviews", "x"))
 	if gatedStatus != http.StatusOK {
 		t.Fatalf("gated message/stream status = %d, want 200 (JSON-RPC error in body)", gatedStatus)
 	}

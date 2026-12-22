@@ -29,6 +29,9 @@
     <span class="sb-label" id="sb-peer-reveal-auth-label">Auth descriptor secret · {{$f.Reveal.AuthScheme}} · shown once</span>
     <pre class="sb-pre" tabindex="0" aria-labelledby="sb-peer-reveal-auth-label">{{$f.Reveal.AuthSecret}}</pre>
     {{end}}
+    {{if $f.Reveal.ClientID}}
+    <p class="sb-muted sb-mono">oidc exchange · client <code>{{$f.Reveal.ClientID}}</code> · token endpoint <code>{{$f.Reveal.TokenURL}}</code></p>
+    {{end}}
     <p class="sb-muted sb-mono">queues: {{range $f.Reveal.Queues}}<code>{{.}}</code> {{end}}· verbs: {{range $f.Reveal.Verbs}}<code>{{.}}</code> {{end}}· transport: <code>{{$f.Reveal.Transport}}</code></p>
     <div class="sb-vend__foot">
       <a class="sb-btn" href="/peers/{{$f.Reveal.EndpointID}}">Open the peer</a>
@@ -91,12 +94,17 @@
         <label class="sb-wiz__choice"><input type="radio" name="auth_scheme" value="none"{{if eq $f.AuthScheme "none"}} checked{{end}}> none</label>
         <label class="sb-wiz__choice"><input type="radio" name="auth_scheme" value="bearer"{{if eq $f.AuthScheme "bearer"}} checked{{end}}> bearer token</label>
         <label class="sb-wiz__choice"><input type="radio" name="auth_scheme" value="api_key"{{if eq $f.AuthScheme "api_key"}} checked{{end}}> api key header</label>
+        <label class="sb-wiz__choice"><input type="radio" name="auth_scheme" value="oidc"{{if eq $f.AuthScheme "oidc"}} checked{{end}}> oidc client credentials</label>
       </div>
       <label for="sb-peer-auth-header">API key header</label>
       <input id="sb-peer-auth-header" class="sb-input" name="auth_header" value="{{$f.AuthHeader}}" placeholder="X-API-Key" autocomplete="off">
+      <label for="sb-peer-auth-client-id">OIDC client id</label>
+      <input id="sb-peer-auth-client-id" class="sb-input" name="auth_client_id" value="{{$f.AuthClientID}}" placeholder="the client-credentials grant's client id" autocomplete="off">
+      <label for="sb-peer-auth-token-url">OIDC token URL</label>
+      <input id="sb-peer-auth-token-url" class="sb-input" name="auth_token_url" value="{{$f.AuthTokenURL}}" placeholder="https://identity.example.com/api/oidc/token" autocomplete="off">
       <label for="sb-peer-auth-secret">Secret</label>
       <input id="sb-peer-auth-secret" class="sb-input" name="auth_secret" type="password" autocomplete="off">
-      <p class="sb-help">stored sealed · shown once · applied to every call switchboard makes to the peer</p>
+      <p class="sb-help">stored sealed · shown once · applied to every call switchboard makes to the peer · oidc exchanges the client credentials for a fresh token on every use</p>
     </fieldset>
     <div class="sb-vend__foot">
       <button type="submit" class="sb-btn sb-btn--mono"{{if $f.Unavailable}} disabled{{end}} data-sb-peer-submit>Register peer →</button>
