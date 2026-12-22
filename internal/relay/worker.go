@@ -16,6 +16,10 @@
 //
 // Governing: ADR-0060, SPEC-0040 REQ-4, REQ-7, REQ-9; design.md "Delivery is best-effort and off the
 // ingest path".
+//
+// @joestump 12/21/2026 - The Relay carries the peer card's protocol version and tenant (#679) to
+//
+//	the sender, which keys its wire dialect off them.
 package relay
 
 import (
@@ -79,6 +83,11 @@ type Relay struct {
 	MessageID  string
 	Work       any
 	Token      string
+	// ProtocolVersion is the wire version the peer's card names (#679): the sender speaks A2A 1.0
+	// to a peer whose card names any "1.x", and v0.3 to every other. Tenant is the 1.0-era
+	// routing tenant of the interface the send goes to, empty when the card names none.
+	ProtocolVersion string
+	Tenant          string
 }
 
 // Delivery is the outcome of one relay, after all its attempts.

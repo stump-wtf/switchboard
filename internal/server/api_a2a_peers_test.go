@@ -131,6 +131,7 @@ type peerReg struct {
 	Card struct {
 		Name            string   `json:"name"`
 		URL             string   `json:"url"`
+		ProtocolVersion string   `json:"protocol_version"`
 		Skills          []string `json:"-"`
 		SecuritySchemes []string `json:"security_schemes"`
 		Capabilities    struct {
@@ -139,6 +140,8 @@ type peerReg struct {
 	} `json:"card"`
 	AuthScheme string `json:"auth_scheme"`
 	AuthSecret string `json:"auth_secret"`
+	ClientID   string `json:"client_id"`
+	TokenURL   string `json:"token_url"`
 	Class      string `json:"class"`
 	Code       string `json:"code"`
 	Error      string `json:"error"`
@@ -203,6 +206,73 @@ func TestAPIRegisterPeerCreatesAgentAndEndpoint(t *testing.T) {
 	}
 	if _, err := a2a.ProjectPeerCard(cache.Card); err != nil {
 		t.Errorf("cached card does not project: %v", err)
+	}
+}
+
+// TestAPIRegisterPeerWithOIDC covers the oidc scheme end to end at the API (#679): a peer whose
+// card names its wire version only in supportedInterfaces registers with an oidc descriptor, the
+// card fetch carries the bearer minted from the client-credentials exchange, the registration
+// response reveals the scheme and both of the oidc ends, and the sealed descriptor round-trips
+// through the store with its client id and token endpoint intact.
+func TestAPIRegisterPeerWithOIDC(t *testing.T) {
+	// The rig's single server answers both the token exchange (POST /token) and the card GET, so
+	// the oidc exchange — a plain dial to the descriptor's token URL — lands here too.
+	g := newPeerRig(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			if ct := r.Header.Get("Content-Type"); ct != "application/x-www-form-urlencoded" {
+				t.Errorf("token endpoint content-type = %q", ct)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"tok-oidc-1","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"name":"review_qwen","description":"reviews PRs",
+			"supportedInterfaces":[
+				{"url":"https://`+peerHost+`/agents/kagent/review-qwen","protocolBinding":"JSONRPC","protocolVersion":"1.0","tenant":"kagent/review-qwen"},
+				{"url":"https://`+peerHost+`","protocolBinding":"GRPC","protocolVersion":"1.0"}],
+			"capabilities":{"streaming":true,"pushNotifications":true}}`)
+	})
+	body := `{"card_url":"http://` + peerHost + `/.well-known/agent-card.json","queues":["qwen"],` +
+		`"auth":{"scheme":"oidc","secret":"oidc-secret-1","client_id":"kagent-switchboard","token_url":"` + g.srv.URL + `/token"}}`
+	rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, body)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register: %d %s", rec.Code, rec.Body.String())
+	}
+	var got peerReg
+	decodePeer(t, rec.Body.Bytes(), &got)
+
+	if got.AuthScheme != "oidc" {
+		t.Errorf("auth_scheme = %q, want oidc", got.AuthScheme)
+	}
+	if got.ClientID != "kagent-switchboard" {
+		t.Errorf("client_id = %q, want kagent-switchboard", got.ClientID)
+	}
+	if got.TokenURL != g.srv.URL+"/token" {
+		t.Errorf("token_url = %q, want %q", got.TokenURL, g.srv.URL+"/token")
+	}
+	if got.AuthSecret != "oidc-secret-1" {
+		t.Errorf("auth_secret = %q, want the one-time reveal", got.AuthSecret)
+	}
+	// The card names its wire version only in supportedInterfaces; the projection reads it from
+	// the first interface and reports it on the card.
+	if got.Card.ProtocolVersion != "1.0" {
+		t.Errorf("card.protocol_version = %q, want 1.0", got.Card.ProtocolVersion)
+	}
+	if got.Card.URL != "https://"+peerHost+"/agents/kagent/review-qwen" {
+		t.Errorf("card.url = %q, want the first interface's", got.Card.URL)
+	}
+	// The card fetch carried the bearer minted from the client-credentials exchange.
+	if g.authz != "Bearer tok-oidc-1" {
+		t.Errorf("card fetch Authorization = %q, want the exchanged bearer", g.authz)
+	}
+	// The sealed descriptor round-trips through the store with both oidc ends intact.
+	opened, err := g.st.PeerAuthForHuman(g.ctx, got.Endpoint.ID, g.owner.ID)
+	if err != nil {
+		t.Fatalf("open descriptor: %v", err)
+	}
+	if opened.Scheme != "oidc" || opened.Secret != "oidc-secret-1" ||
+		opened.ClientID != "kagent-switchboard" || opened.TokenURL != g.srv.URL+"/token" {
+		t.Errorf("opened descriptor = %+v", opened)
 	}
 }
 

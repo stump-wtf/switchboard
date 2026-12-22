@@ -102,6 +102,66 @@ func TestRelayPeer(t *testing.T) {
 	}
 }
 
+// TestRelayPeerReadsTheV10CardAndOIDCDescriptor covers #679 at the store seam: a peer whose card
+// names its work url and wire version only in supportedInterfaces resolves through the FIRST
+// interface (the COALESCE in the relay read), and an oidc descriptor opens with its two ends
+// intact for the sender's client-credentials exchange.
+func TestRelayPeerReadsTheV10CardAndOIDCDescriptor(t *testing.T) {
+	s, ctx, _ := testStoreWithCipher(t)
+	ep := seedEndpoint(t, s, ctx, "relay-v10", "inbox")
+	var agentID, ownerHumanID string
+	if err := s.pool.QueryRow(ctx, `SELECT e.agent_id::text, ag.owner_human_id FROM endpoints e JOIN agents ag ON ag.id = e.agent_id WHERE e.id = $1`, ep).Scan(&agentID, &ownerHumanID); err != nil {
+		t.Fatalf("endpoint: %v", err)
+	}
+	if _, err := s.SetEndpointTransportForHuman(ctx, ep, ownerHumanID, TransportA2A); err != nil {
+		t.Fatalf("transport: %v", err)
+	}
+	// A 1.0-era card: no top-level url or protocolVersion, both carried per interface. The first
+	// entry is the preferred one and names the tenant.
+	cache := AgentCardCache{SourceURL: "https://kagent.example/.well-known/agent-card.json", FetchedAt: time.Now()}
+	cache.Card, _ = json.Marshal(map[string]any{
+		"name": "review_qwen",
+		"supportedInterfaces": []map[string]any{
+			{"url": "https://kagent.example/agents/kagent/review-qwen", "protocolBinding": "JSONRPC", "protocolVersion": "1.0", "tenant": "kagent/review-qwen"},
+			{"url": "https://kagent.example", "protocolBinding": "GRPC", "protocolVersion": "1.0"},
+		},
+	})
+	if err := s.ReplaceAgentCardCache(ctx, agentID, ownerHumanID, cache); err != nil {
+		t.Fatalf("card cache: %v", err)
+	}
+	p, err := s.RelayPeer(ctx, ep)
+	if err != nil {
+		t.Fatalf("relay peer: %v", err)
+	}
+	if p.URL != "https://kagent.example/agents/kagent/review-qwen" {
+		t.Errorf("url = %q, want the first interface's", p.URL)
+	}
+	if p.ProtocolVersion != "1.0" {
+		t.Errorf("protocol version = %q, want the first interface's", p.ProtocolVersion)
+	}
+	if p.Tenant != "kagent/review-qwen" {
+		t.Errorf("tenant = %q, want the first interface's", p.Tenant)
+	}
+
+	// An oidc descriptor opens with its two ends intact: the client id and the token endpoint the
+	// sender exchanges the sealed secret at.
+	h := mustHuman(t, s, ctx, "pocket|relay-v10-oidc", "Relay V10 OIDC")
+	rp := registerParams(h.ID, "relay-v10-oidc")
+	rp.Auth = PeerAuthInput{Scheme: PeerAuthSchemeOIDC, Secret: "oidc-client-secret-1", ClientID: "kagent-switchboard", TokenURL: "https://identity.stump.rocks/api/oidc/token"}
+	res, err := s.RegisterA2APeer(ctx, rp)
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	auth, err := s.RelayPeerAuth(ctx, res.Endpoint.ID)
+	if err != nil {
+		t.Fatalf("relay peer auth: %v", err)
+	}
+	if auth.Scheme != PeerAuthSchemeOIDC || auth.Secret != "oidc-client-secret-1" ||
+		auth.ClientID != "kagent-switchboard" || auth.TokenURL != "https://identity.stump.rocks/api/oidc/token" {
+		t.Fatalf("descriptor = %+v", auth)
+	}
+}
+
 // A later SetTodoReadyHook cannot silently drop what is already subscribed (#648, from the #654
 // review): the first setter stands, a second changes nothing, nil still clears, and Add still
 // subscribes beside.
