@@ -25,7 +25,10 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   when the transition carries a result, and a `final: true` status-update that closes the stream
   once the task is terminal (`done`/`failed`/`canceled`/`rejected`). Streaming is gated on the
   endpoint's scope carrying the reserved `streaming` verb; a scope without it gets
-  `UnsupportedOperationError` (-32004) and no stream. Concurrent streams ride one race-safe
+  `UnsupportedOperationError` (-32004) and no stream. The token is grantable on every credential an
+  A2A caller can hold: the vend wizard and quick vend offer it as a deliberately-toggled verb chip,
+  the add-friend modal requests it, and a friend approval grants it onto the vended endpoint.
+  Concurrent streams ride one race-safe
   fan-out — all subscribers of a task see the identical event sequence in the identical order —
   SSE connections are capped per endpoint, and a caller disconnect tears its stream down via
   context cancellation
