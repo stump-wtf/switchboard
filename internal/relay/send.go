@@ -110,6 +110,11 @@ type dataPart struct {
 // among them — with `SendStreamingMessage`, the ROLE_* spellings, parts that carry their content
 // member directly, and the push config under its 1.0 name. The work item is the same data part
 // either way, and so is the callback the push config points at.
+//
+// @joestump 12/22/2026 - The 1.0 push config carries no token member: kagent refuses a non-empty
+//
+//	one ("push notification token is not supported; verify the signed JWT instead") and signs each
+//	delivery JWT itself, while the callback token already rides the URL path.
 func buildSendRequest(r Relay, callbackURL string, attempt int, now time.Time) (*a2a.SendRequest, error) {
 	wi, ok := r.Work.(WorkItem)
 	if !ok {
@@ -132,6 +137,9 @@ func buildSendRequest(r Relay, callbackURL string, attempt int, now time.Time) (
 	}
 	push := &a2a.PushNotificationConfig{ID: r.MessageID, URL: callbackURL, Token: r.Token, Tenant: r.Tenant}
 	if a2a.IsV10(r.ProtocolVersion) {
+		// kagent refuses a non-empty token member and signs each delivery JWT itself; the
+		// callback token already rides the URL path, so the member is omitted (omitempty).
+		push.Token = ""
 		// 1.0: the send returns immediately with the task it created, and the peer's task-state
 		// frames ride the push config back to the callback route. The message carries no contextId
 		// of its own: a 1.0 peer opens its conversation and names the context in what it answers.
