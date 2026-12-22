@@ -151,7 +151,9 @@ func TestListA2APeersShowsHealthAndNeverASecret(t *testing.T) {
 	defer cancel()
 	pm := &fakePeerManager{peers: []Peer{
 		{EndpointID: "ep-1", Slug: "on", Name: "Up", Enabled: true, CardURL: "https://a.example/card", CardWorkURL: "https://a.example/rpc",
-			FetchedAt: "2026-12-01T00:00:00Z", AuthScheme: "none", Queues: []string{"inbox"}, Verbs: []string{"claim"},
+			FetchedAt: "2026-12-01T00:00:00Z", AuthScheme: "oidc",
+			ClientID: "kagent-switchboard", TokenURL: "https://identity.stump.rocks/api/oidc/token",
+			Queues: []string{"inbox"}, Verbs: []string{"claim"},
 			LastRefresh: &PeerRefreshOutcome{At: "2026-12-02T00:00:00Z", Outcome: "ok"}},
 		{EndpointID: "ep-2", Slug: "off", Name: "Down", Enabled: false, DisabledReason: "consecutive_failures", CardURL: "https://b.example/card",
 			FetchedAt: "2026-12-01T00:00:00Z", AuthScheme: "bearer",
@@ -170,6 +172,11 @@ func TestListA2APeersShowsHealthAndNeverASecret(t *testing.T) {
 	if !on.Enabled || on.DisabledReason != "" || on.CardURL != "https://a.example/card" || on.FetchedAt == "" || on.LastRefresh == nil || on.LastRefresh.Outcome != "ok" {
 		t.Errorf("enabled peer = %+v", on)
 	}
+	// An oidc peer's listing carries the descriptor's two ends (#679), the same pair the register
+	// result reveals, so an operator can see which client and token endpoint a peer mints from.
+	if on.AuthScheme != "oidc" || on.ClientID != "kagent-switchboard" || on.TokenURL != "https://identity.stump.rocks/api/oidc/token" {
+		t.Errorf("oidc peer listing = %+v, want the scheme, client id and token endpoint", on)
+	}
 	if off.Enabled || off.DisabledReason != "consecutive_failures" || off.LastRefresh.Outcome != "failed" || !strings.Contains(off.LastRefresh.Error, "503") {
 		t.Errorf("disabled peer = %+v", off)
 	}
@@ -183,10 +190,13 @@ func TestListA2APeersShowsHealthAndNeverASecret(t *testing.T) {
 	if !strings.Contains(raw, `"relay":{"consecutive_failures":0,"last_relay_at":null,"last_status":null}`) {
 		t.Errorf("a peer never relayed to carries last_error or disabled_at: %s", raw)
 	}
-	for _, secret := range []string{"auth_secret", "token", "peer-secret"} {
+	for _, secret := range []string{"auth_secret", `"token":`, "peer-secret"} {
 		if strings.Contains(raw, secret) {
 			t.Errorf("the listing carries %q: %s", secret, raw)
 		}
+	}
+	if !strings.Contains(raw, `"token_url":"https://identity.stump.rocks/api/oidc/token"`) {
+		t.Errorf("the oidc peer's token endpoint is missing from the listing: %s", raw)
 	}
 	if len(pm.humanIDs) != 2 || pm.humanIDs[0] == "" {
 		t.Errorf("the listing was not scoped to the caller's owner: %v", pm.humanIDs)
@@ -200,12 +210,18 @@ func TestRefreshA2APeerReportsTheOutcome(t *testing.T) {
 	defer cancel()
 	pm := &fakePeerManager{refresh: PeerRefreshed{Changed: false, Peer: Peer{
 		EndpointID: "ep-1", Slug: "p", Enabled: true, CardWorkURL: "https://old.example/rpc",
+		AuthScheme: "oidc", ClientID: "kagent-switchboard", TokenURL: "https://identity.stump.rocks/api/oidc/token",
 		LastRefresh: &PeerRefreshOutcome{At: "2026-12-03T00:00:00Z", Outcome: "failed", Error: "card url answered status 503"}}}}
 	cs := peerSession(t, ctx, allPeerVerbs, pm)
 	var out refreshA2APeerOut
 	callOK(t, ctx, cs, "refresh_a2a_peer", map[string]any{"ref": " p "}, &out)
 	if out.Changed || !out.Enabled || out.CardWorkURL != "https://old.example/rpc" || out.LastRefresh.Outcome != "failed" {
 		t.Fatalf("refresh = %+v", out)
+	}
+	// The oidc descriptor's two ends ride the refresh too (#679), the same pair the register
+	// result reveals and the listing carries.
+	if out.ClientID != "kagent-switchboard" || out.TokenURL != "https://identity.stump.rocks/api/oidc/token" {
+		t.Errorf("refresh = %+v, want the oidc client id and token endpoint", out)
 	}
 	callErr(t, ctx, cs, "refresh_a2a_peer", map[string]any{"ref": "  "}, codeInvalidArgument)
 	pm.err = RefusePeer("no peer by that name or id belongs to you")

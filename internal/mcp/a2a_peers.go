@@ -21,6 +21,10 @@ package mcp
 //
 // @joestump 12/21/2026 - The peer verbs carry the oidc descriptor's two ends (#679) through the
 //   registration, listing and refresh shapes.
+//
+// @joestump-agent 12/22/2026 - peerOutFrom now copies the oidc client id and token endpoint onto
+//   the listing and refresh shapes, so list_a2a_peers and refresh_a2a_peer surface the descriptor's
+//   two ends the register result already revealed (#679 review).
 
 import (
 	"context"
@@ -243,6 +247,9 @@ type refreshA2APeerOut struct {
 	Enabled        bool            `json:"enabled" jsonschema:"whether the peer can take delivery"`
 	DisabledReason string          `json:"disabled_reason,omitempty" jsonschema:"why the peer is disabled; empty when enabled"`
 	LastRefresh    *peerRefreshOut `json:"last_refresh,omitempty" jsonschema:"how this refresh went; absent when no outcome was recorded (another write replaced the card first)"`
+	// ClientID and TokenURL are the oidc scheme's two ends (#679), absent for the other schemes.
+	ClientID string `json:"client_id,omitempty" jsonschema:"the oidc scheme's client id, when the peer uses oidc"`
+	TokenURL string `json:"token_url,omitempty" jsonschema:"the oidc scheme's token endpoint, when the peer uses oidc"`
 }
 
 // registerA2APeerTools installs the endpoint's allowlisted peer verbs; tools/list advertises
@@ -336,6 +343,7 @@ func (h *Handler) refreshA2APeerTool(ep store.AuthEndpoint) sdk.ToolHandlerFor[r
 		return nil, refreshA2APeerOut{
 			EndpointID: out.EndpointID, Changed: res.Changed, CardWorkURL: out.CardWorkURL,
 			Enabled: out.Enabled, DisabledReason: out.DisabledReason, LastRefresh: out.LastRefresh,
+			ClientID: out.ClientID, TokenURL: out.TokenURL,
 		}, nil
 	}
 }
@@ -344,7 +352,9 @@ func peerOutFrom(p Peer) a2aPeerOut {
 	out := a2aPeerOut{
 		EndpointID: p.EndpointID, Slug: p.Slug, Name: p.Name, Enabled: p.Enabled,
 		DisabledReason: p.DisabledReason, CardURL: p.CardURL, CardWorkURL: p.CardWorkURL,
-		FetchedAt: p.FetchedAt, AuthScheme: p.AuthScheme, Queues: nonNil(p.Queues), Verbs: nonNil(p.Verbs),
+		FetchedAt: p.FetchedAt, AuthScheme: p.AuthScheme,
+		ClientID: p.ClientID, TokenURL: p.TokenURL,
+		Queues: nonNil(p.Queues), Verbs: nonNil(p.Verbs),
 	}
 	if p.LastRefresh != nil {
 		out.LastRefresh = &peerRefreshOut{At: p.LastRefresh.At, Outcome: p.LastRefresh.Outcome, Error: p.LastRefresh.Error}
