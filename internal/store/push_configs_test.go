@@ -103,6 +103,30 @@ func TestPushConfigGetScoping(t *testing.T) {
 	}
 }
 
+// TestPushConfigMalformedID pins the malformed-id posture: a client-supplied config id that is not
+// a UUID is a clean ErrNotFound on get and an idempotent no-op success on delete, rather than a
+// Postgres 22P02 cast error surfacing as an internal error — the same shape notify_hooks.go takes.
+func TestPushConfigMalformedID(t *testing.T) {
+	s, ctx := testStore(t)
+	taskID, ep := newTask(t, s, ctx, "pc-malformed")
+
+	if _, err := s.GetPushConfig(ctx, "not-a-uuid", taskID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("get with a malformed id must be ErrNotFound, got %v", err)
+	}
+	if err := s.DeletePushConfig(ctx, ep, "not-a-uuid", taskID); err != nil {
+		t.Fatalf("delete with a malformed id must be an idempotent no-op success, got %v", err)
+	}
+	// The no-op moved no row, so it appended no audit entry.
+	var n int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM push_notification_config_audit WHERE task_id = $1`, taskID).Scan(&n); err != nil {
+		t.Fatalf("count audit rows: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("audit rows = %d, want 0 (the malformed-id delete changed no state)", n)
+	}
+}
+
 // TestPushConfigDeleteIdempotent asserts delete succeeds twice for the same id. Governing:
 // SPEC-0019 REQ "PushNotificationConfig CRUD" (Delete is idempotent).
 func TestPushConfigDeleteIdempotent(t *testing.T) {
