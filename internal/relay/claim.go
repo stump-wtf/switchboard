@@ -14,6 +14,8 @@ package relay
 // token; the claimant identity is the fence.
 //
 // Governing: ADR-0060 ("The relay holds the claim", "Presence"), SPEC-0040 REQ-1, REQ-4, REQ-6.
+//
+// @joestump 12/21/2026 - Copies the peer card's protocol version and tenant onto the Relay (#679).
 
 import (
 	"context"
@@ -112,6 +114,7 @@ func (t *Trigger) prepare(ctx context.Context, n notice) {
 	}
 	r := Relay{
 		PeerID: peer.AgentID, EndpointID: todo.EndpointID, TodoID: todo.ID, Queue: todo.Queue, URL: peer.URL,
+		ProtocolVersion: peer.ProtocolVersion, Tenant: peer.Tenant,
 		Work: WorkItem{
 			TodoID: todo.ID, Queue: todo.Queue, Kind: todo.Kind, Source: todo.Source, Title: todo.Title,
 			RoutingTrace: todo.RoutingTrace, WorkOrder: todo.WorkOrder, Payload: todo.Payload,

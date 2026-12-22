@@ -40,6 +40,7 @@ type sendFake struct {
 	calls  []store.CreateForFriendParams
 	pushes []storedPush
 	byKey  map[string]store.Todo
+	byID   map[string]store.Todo // every todo minted, keyed by id — the GetTodo ledger
 	seq    int
 }
 
@@ -55,6 +56,7 @@ func newSendFake() *sendFake {
 		byHash:      map[string]store.AuthEndpoint{},
 		byOAuthHash: map[string]store.AuthEndpoint{},
 		byKey:       map[string]store.Todo{},
+		byID:        map[string]store.Todo{},
 	}
 }
 
@@ -108,6 +110,7 @@ func (f *sendFake) CreateForFriend(_ context.Context, p store.CreateForFriendPar
 	if p.IdempotencyKey != "" {
 		f.byKey[p.IdempotencyKey] = t
 	}
+	f.byID[t.ID] = t
 	return t, true, nil
 }
 
@@ -545,4 +548,38 @@ func TestSendMessageHistoryLengthBoundsResponse(t *testing.T) {
 	if resp.Error == nil || resp.Error.Code != CodeInvalidParams {
 		t.Fatalf("error = %+v, want invalid params for a negative historyLength", resp.Error)
 	}
+}
+
+// GetTodo serves the GetTask-family reads the streaming handlers perform.
+func (f *sendFake) GetTodo(_ context.Context, endpointID, id string) (store.Todo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.byID[id]
+	if !ok || t.EndpointID != endpointID {
+		return store.Todo{}, store.ErrNotFound
+	}
+	return t, nil
+}
+
+// Transition moves a todo to state, the store hook the streaming hub fans out from.
+func (f *sendFake) Transition(id, state string, result []byte) store.Todo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.byID[id]
+	if !ok {
+		return store.Todo{}
+	}
+	t.State = state
+	if result != nil {
+		t.Result = result
+	}
+	now := time.Now().UTC()
+	switch state {
+	case "claimed":
+		t.ClaimedAt = &now
+	case "done":
+		t.CompletedAt = &now
+	}
+	f.byID[id] = t
+	return t
 }

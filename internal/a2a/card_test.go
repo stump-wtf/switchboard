@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,42 +22,113 @@ import (
 func TestNewPeerAuthValidates(t *testing.T) {
 	for name, tc := range map[string]struct {
 		scheme, header, secret string
+		clientID, tokenURL     string
 	}{
-		"unknown scheme":    {"basic", "", "secret-value-9"},
-		"bearer no secret":  {PeerAuthBearer, "", ""},
-		"api key no secret": {PeerAuthAPIKey, "X-API-Key", ""},
-		"crlf in secret":    {PeerAuthBearer, "", "secret-value-9\r\nHost: x"},
-		"bad header name":   {PeerAuthAPIKey, "X: Y", "secret-value-9"},
-		"none with secret":  {"none", "", "secret-value-9"},
+		"unknown scheme":    {"basic", "", "secret-value-9", "", ""},
+		"bearer no secret":  {PeerAuthBearer, "", "", "", ""},
+		"api key no secret": {PeerAuthAPIKey, "X-API-Key", "", "", ""},
+		"crlf in secret":    {PeerAuthBearer, "", "secret-value-9\r\nHost: x", "", ""},
+		"bad header name":   {PeerAuthAPIKey, "X: Y", "secret-value-9", "", ""},
+		"none with secret":  {"none", "", "secret-value-9", "", ""},
+		// The oidc scheme's two ends are required (#679).
+		"oidc no client id":  {PeerAuthOIDC, "", "secret-value-9", "", "https://id.example/api/oidc/token"},
+		"oidc no token url":  {PeerAuthOIDC, "", "secret-value-9", "client-1", ""},
+		"oidc bad token url": {PeerAuthOIDC, "", "secret-value-9", "client-1", "not a url"},
 	} {
-		if _, err := NewPeerAuth(tc.scheme, tc.header, tc.secret); !errors.Is(err, ErrInvalidPeerAuth) {
+		if _, err := NewPeerAuth(tc.scheme, tc.header, tc.secret, tc.clientID, tc.tokenURL); !errors.Is(err, ErrInvalidPeerAuth) {
 			t.Errorf("%s: err = %v, want ErrInvalidPeerAuth", name, err)
 		} else if strings.Contains(err.Error(), "secret-value-9") {
 			t.Errorf("%s: the refusal names the secret", name)
 		}
 	}
-	none, err := NewPeerAuth(" ", "", "")
+	none, err := NewPeerAuth(" ", "", "", "", "")
 	if err != nil || !none.IsNone() || none.SchemeName() != PeerAuthNone {
 		t.Errorf("empty descriptor = %+v %v, want none", none, err)
 	}
-	key, err := NewPeerAuth(" API_KEY ", "", "k-1")
+	key, err := NewPeerAuth(" API_KEY ", "", "k-1", "", "")
 	if err != nil || key.Header != DefaultPeerAPIKeyHeader {
 		t.Errorf("api_key defaults its header: %+v %v", key, err)
 	}
-	bearer, _ := NewPeerAuth("bearer", "", "tok-1")
+	bearer, _ := NewPeerAuth("bearer", "", "tok-1", "", "")
 	h := http.Header{}
-	if err := ApplyPeerAuth(h, none); err != nil || len(h) != 0 {
+	ctx := context.Background()
+	if err := ApplyPeerAuth(ctx, h, none); err != nil || len(h) != 0 {
 		t.Errorf("a none descriptor sets a header: %v %v", h, err)
 	}
-	if err := ApplyPeerAuth(h, bearer); err != nil || h.Get("Authorization") != "Bearer tok-1" {
+	if err := ApplyPeerAuth(ctx, h, bearer); err != nil || h.Get("Authorization") != "Bearer tok-1" {
 		t.Errorf("bearer header = %q %v", h.Get("Authorization"), err)
 	}
 	h = http.Header{}
-	if err := ApplyPeerAuth(h, key); err != nil || h.Get("X-API-Key") != "k-1" || h.Get("Authorization") != "" {
+	if err := ApplyPeerAuth(ctx, h, key); err != nil || h.Get("X-API-Key") != "k-1" || h.Get("Authorization") != "" {
 		t.Errorf("api_key header = %v %v", h, err)
 	}
-	if err := ApplyPeerAuth(h, PeerAuth{Scheme: "oauth"}); !errors.Is(err, ErrInvalidPeerAuth) {
+	if err := ApplyPeerAuth(ctx, h, PeerAuth{Scheme: "oauth"}); !errors.Is(err, ErrInvalidPeerAuth) {
 		t.Errorf("an unknown scheme at apply time: %v", err)
+	}
+}
+
+// TestOIDCAccessToken covers the oidc scheme's exchange (#679): a client-credentials POST to the
+// descriptor's token endpoint, and the process-local cache that serves the token until just
+// before it expires — a second use must not mint a second token.
+func TestOIDCAccessToken(t *testing.T) {
+	mints := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("token endpoint got %s, want POST", r.Method)
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "application/x-www-form-urlencoded" {
+			t.Errorf("token endpoint content-type = %q", ct)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parse form: %v", err)
+		}
+		if got := r.FormValue("grant_type"); got != "client_credentials" {
+			t.Errorf("grant_type = %q", got)
+		}
+		if got := r.FormValue("client_id"); got != "client-1" && got != "client-2" {
+			t.Errorf("client_id = %q", got)
+		}
+		if got := r.FormValue("client_secret"); got != "sec-1" {
+			t.Errorf("client_secret = %q", got)
+		}
+		if got := r.FormValue("scope"); !strings.Contains(got, "openid") || !strings.Contains(got, "groups") {
+			t.Errorf("scope = %q, want the identity claim set", got)
+		}
+		mints++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok-` + strconv.Itoa(mints) + `","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer srv.Close()
+
+	// The cache keys on the descriptor's ends, so each test's client gets its own entry.
+	a := PeerAuth{Scheme: PeerAuthOIDC, ClientID: "client-1", TokenURL: srv.URL, Secret: "sec-1"}
+	h := http.Header{}
+	if err := ApplyPeerAuth(context.Background(), h, a); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if got := h.Get("Authorization"); got != "Bearer tok-1" {
+		t.Errorf("first use: Authorization = %q, want the freshly minted token", got)
+	}
+	// A second use with the same descriptor is served from the cache: no second mint.
+	h = http.Header{}
+	if err := ApplyPeerAuth(context.Background(), h, a); err != nil {
+		t.Fatalf("apply again: %v", err)
+	}
+	if got := h.Get("Authorization"); got != "Bearer tok-1" {
+		t.Errorf("second use: Authorization = %q, want the cached token", got)
+	}
+	if mints != 1 {
+		t.Errorf("the exchange ran %d time(s), want 1: the cache must serve the token until near expiry", mints)
+	}
+
+	// A different client id is a different cache entry, and mints again.
+	a.ClientID = "client-2"
+	h = http.Header{}
+	if err := ApplyPeerAuth(context.Background(), h, a); err != nil {
+		t.Fatalf("apply with another client: %v", err)
+	}
+	if mints != 2 {
+		t.Errorf("mints = %d after a different client id, want 2", mints)
 	}
 }
 

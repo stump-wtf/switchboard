@@ -108,6 +108,53 @@ func TestPeersPageRefusalKeepsValuesAndDropsTheSecret(t *testing.T) {
 	}
 }
 
+// The register form carries the oidc scheme's two ends and the oidc radio (#679), a refusal
+// re-render preserves the selection and the typed values, and the reveal shows the client id and
+// the token endpoint beside the one-time secret.
+func TestPeersPageCarriesTheOIDCFormFields(t *testing.T) {
+	h := newTestHandler(t)
+	// The form: the oidc radio and the two oidc inputs render on a plain GET.
+	body := renderPage(t, h, "peers", view{
+		Title: "Peers", Human: testHuman(), Shell: shell{Active: "peers", DBConnected: true},
+		PeersPage: &peersView{AuthScheme: "none"}, PeerCards: samplePeerCards(),
+	})
+	for _, want := range []string{`name="auth_client_id"`, `name="auth_token_url"`, `value="oidc"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("peers page missing %q", want)
+		}
+	}
+	// A refusal re-render preserves the oidc selection and the typed values.
+	refused := renderPage(t, h, "peers", view{
+		Title: "Peers", Human: testHuman(), PeersPage: &peersView{
+			Error: "an oidc descriptor requires a token url", CardURL: "https://peer.example.com/card",
+			Name: "kept", Queues: "qwen", AuthScheme: "oidc", AuthClientID: "kagent-switchboard",
+			AuthTokenURL: "https://identity.example.com/api/oidc/token",
+		},
+	})
+	for _, want := range []string{`value="oidc" checked`, `value="kagent-switchboard"`, `value="https://identity.example.com/api/oidc/token"`} {
+		if !strings.Contains(refused, want) {
+			t.Errorf("refused form missing %q", want)
+		}
+	}
+	// The reveal shows the client id and the token endpoint beside the one-time secret.
+	reveal := renderPage(t, h, "peers", view{
+		Title: "Peers", Human: testHuman(), Shell: shell{Active: "peers"},
+		PeersPage: &peersView{AuthScheme: "oidc", Reveal: &PeerRegistrationResult{
+			EndpointID: "ep-11", Slug: "kagent-qwen-ef56", State: "active", Transport: "a2a",
+			MCPURL: "https://sb.example.com/mcp/kagent-qwen-ef56", Token: "sbk_token_oidc",
+			Queues: []string{"qwen"}, Verbs: []string{"claim"}, CardName: "review_qwen",
+			AuthScheme: "oidc", AuthSecret: "oidc-secret-once",
+			ClientID: "kagent-switchboard", TokenURL: "https://identity.example.com/api/oidc/token",
+		}},
+		PeerCards: samplePeerCards(),
+	})
+	for _, want := range []string{"kagent-switchboard", "https://identity.example.com/api/oidc/token", "oidc-secret-once"} {
+		if !strings.Contains(reveal, want) {
+			t.Errorf("the reveal is missing %q", want)
+		}
+	}
+}
+
 func TestPeerPageRendersTheStub(t *testing.T) {
 	h := newTestHandler(t)
 	cards := samplePeerCards()

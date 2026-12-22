@@ -91,6 +91,40 @@ func TestResolveVerbSpec(t *testing.T) {
 	}
 }
 
+// The reserved SPEC-0018 A2A streaming capability token resolves by name on the vend surface, sits
+// in canonical VerbOrder position, and belongs to no preset and no default grant — an endpoint
+// streams only when its operator names the token (or a friend approval grants it). Governing:
+// SPEC-0018 REQ "Streaming via SendStreamingMessage and SubscribeToTask".
+//
+// @joestump-agent 12/21/2026 - Added with the #681 fix: the token was unreadable by every vend
+// path because it sat in no enumerable surface.
+func TestStreamingTokenResolves(t *testing.T) {
+	got, err := ResolveVerbSpec([]string{"todo", "streaming"})
+	if err != nil {
+		t.Fatalf("ResolveVerbSpec: %v", err)
+	}
+	want := append(append([]string{}, DrainVerbs()...), "streaming")
+	if !slices.Equal(got, want) {
+		t.Errorf("grant = %q, want %q", got, want)
+	}
+	if !slices.Contains(VerbOrder(), "streaming") {
+		t.Errorf("VerbOrder %q does not carry the streaming token", VerbOrder())
+	}
+	// Not in any preset and not in the default grant: streaming is a deliberate toggle.
+	for _, preset := range VendPresets {
+		if slices.Contains(preset.Verbs, "streaming") {
+			t.Errorf("preset %q grants the streaming token; it is opt-in by name only", preset.Name)
+		}
+	}
+	if slices.Contains(DefaultVendVerbs(), "streaming") {
+		t.Errorf("the default grant carries streaming; an endpoint should stream only by choice")
+	}
+	// Case-insensitive like every other verb name.
+	if got, err := ResolveVerbSpec([]string{"Streaming"}); err != nil || !slices.Equal(got, []string{"streaming"}) {
+		t.Errorf("verb names are case-insensitive: got %q, %v", got, err)
+	}
+}
+
 func TestWebhookAdminVerbsInGrant(t *testing.T) {
 	if held := WebhookAdminVerbsIn(AllVerbs()); !slices.Equal(held, WebhookAdminVerbs()) {
 		t.Errorf("the full grant reports %q as admin, want %q", held, WebhookAdminVerbs())

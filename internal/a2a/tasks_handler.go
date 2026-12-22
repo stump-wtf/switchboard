@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -82,8 +83,9 @@ type CancelTaskParams struct {
 // message/send's configuration.historyLength uses (unset = no limit, 0 = none, N = the N most
 // recent); a negative value is refused before the store is touched.
 func NewGetTaskHandler(st TaskStore) methodHandler {
-	return func(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error) {
-		p, err := decodeTaskParams[GetTaskParams](params)
+	return func(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, req rpcRequest) (any, error) {
+		ctx := r.Context()
+		p, err := decodeTaskParams[GetTaskParams](req.Params)
 		if err != nil {
 			return nil, err
 		}
@@ -119,8 +121,9 @@ func NewGetTaskHandler(st TaskStore) methodHandler {
 // disambiguated by the id tiebreak. Each task's history is bounded by historyLength with GetTask's
 // semantics. Read-only: it mutates nothing.
 func NewListTasksHandler(st TaskStore) methodHandler {
-	return func(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error) {
-		p, err := decodeTaskParams[ListTasksParams](params)
+	return func(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, req rpcRequest) (any, error) {
+		ctx := r.Context()
+		p, err := decodeTaskParams[ListTasksParams](req.Params)
 		if err != nil {
 			return nil, err
 		}
@@ -200,8 +203,9 @@ func NewListTasksHandler(st TaskStore) methodHandler {
 // re-reads and answers with the terminal state the todo rests in, so calling cancel twice succeeds
 // both times and leaves the state unchanged.
 func NewCancelTaskHandler(st TaskStore) methodHandler {
-	return func(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error) {
-		p, err := decodeTaskParams[CancelTaskParams](params)
+	return func(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, req rpcRequest) (any, error) {
+		ctx := r.Context()
+		p, err := decodeTaskParams[CancelTaskParams](req.Params)
 		if err != nil {
 			return nil, err
 		}

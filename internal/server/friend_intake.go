@@ -230,7 +230,8 @@ func validIntakeFields(b *friendRequestBody) bool {
 	if store.CheckQueueNames(b.RequestedQueues...) != nil {
 		return false
 	}
-	// A friend edge can only ever grant create_for and the drain verbs: any other requested verb
+	// A friend edge can only ever grant create_for, the reserved SPEC-0018 streaming capability
+	// token, and the drain verbs: any other requested verb
 	// would act with the approver's authority, so it is dropped before the request is stored (the
 	// store drops it again, for every other caller). Governing: ADR-0038, SPEC-0033 REQ "Closing
 	// the Audited Surfaces" (F3).
