@@ -251,8 +251,8 @@ func TestPosterSendsTheV10Dialect(t *testing.T) {
 		t.Errorf("message.messageId = %v, want %q", msg["messageId"], r.MessageID)
 	}
 	parts, _ := msg["parts"].([]any)
-	if len(parts) != 2 {
-		t.Fatalf("parts = %v, want 2", msg["parts"])
+	if len(parts) != 1 {
+		t.Fatalf("parts = %v, want 1", msg["parts"])
 	}
 	for i, p := range parts {
 		pm, _ := p.(map[string]any)
@@ -260,11 +260,15 @@ func TestPosterSendsTheV10Dialect(t *testing.T) {
 			t.Errorf("part %d carries a kind discriminator, want none in 1.0: %v", i, pm)
 		}
 	}
-	if pm0, _ := parts[0].(map[string]any); pm0["text"] != "Fix «/channel» now second line" {
-		t.Errorf("text part = %v", pm0["text"])
+	// kagent's harness runtime accepts exactly one user text part, so the work item rides in the
+	// same text part as the summary.
+	pm0, _ := parts[0].(map[string]any)
+	text, _ := pm0["text"].(string)
+	if !strings.HasPrefix(text, "Fix «/channel» now second line") {
+		t.Errorf("text part = %v, want it to lead with the summary", text)
 	}
-	if pm1, _ := parts[1].(map[string]any); pm1["data"] == nil {
-		t.Errorf("data part is missing: %v", pm1)
+	if !strings.Contains(text, todoA) || !strings.Contains(text, `"todo_id"`) {
+		t.Errorf("text part lacks the work item: %v", text)
 	}
 	// The push config rides under its 1.0 name, carrying the tenant.
 	cfg, _ := params["configuration"].(map[string]any)

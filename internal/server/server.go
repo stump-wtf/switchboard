@@ -257,6 +257,11 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	cardRefresher := newPeerRefresher(st, peerGuard, nil, cfg, log)
 	relayTrigger := startRelayWorker(ctx, cfg, relayPoster(cfg.BaseURL, hookValidator, st), st, mtr, log,
 		refreshAfterRelayFailure(cardRefresher, log), cardRefresher)
+	// The A2A push delivery dispatcher (SPEC-0019) rides the store's committed-transition hook,
+	// composed here beside the web SSE hub's own subscription so one committed transition feeds
+	// both consumers through a single transition-detection path. It is started after mtr exists so
+	// its counters land in the process registry, and runs on this same lifecycle context.
+	pushDisp := startPushDispatcher(ctx, cfg, st, webh.PublishTodoTransition, hookValidator, mtr, log)
 	r := newRouter(routerDeps{
 		st:          st,
 		peerGuard:   peerGuard,
@@ -348,6 +353,10 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if relayTrigger != nil {
 		relayTrigger.Stop()
 	}
+	// Let the push dispatcher's workers finish before the process goes (SPEC-0019 REQ
+	// "Concurrency Safety"): Run returns once every worker has exited, joining any attempt in
+	// flight and its bounded backoff wait.
+	<-pushDisp.Stopped()
 	return nil
 }
 
@@ -1226,6 +1235,50 @@ func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sende
 	st.AddTodoReadyHook(tr.OnTodoReady)
 	go tr.Run(ctx)
 	return tr
+}
+
+// pushDispatchStore is the store surface the push dispatcher wiring needs: the dispatcher's
+// config reads plus the committed-transition hook it composes at. *store.Store satisfies it.
+type pushDispatchStore interface {
+	a2a.PushDispatchStore
+	SetTodoTransitionHook(store.TodoTransitionHook)
+}
+
+// startPushDispatcher builds the A2A push delivery dispatcher (SPEC-0019) from the operator's
+// configuration and runs it on ctx, returning it. It composes at the store's committed-
+// transition hook — the single slot every committed transition fires through (todos.go and
+// todos_a2a.go), which the web SSE hub already owns — so one committed transition feeds both
+// consumers through one transition-detection path and there is no polling and no second path.
+// The hook composition wraps the publisher Run passes (the web hub's PublishTodoTransition):
+// the SSE hub fires first, then the dispatcher enqueues, and neither can block the other.
+// The doorbell hook was not the composition point: it fires on creations only and sits behind
+// the doorbellGate's one-minute dedup, which would suppress the claimed/done re-rings a task's
+// push config needs. It counts into mtr and creates the push series at zero, so /metrics shows
+// them from the first scrape. It is split out of Run so a test drives the real wiring rather
+// than a dispatcher it built itself. Governing: SPEC-0019 REQ "Authenticated, Retried Delivery",
+// REQ "Delivery Deduplication", REQ "Concurrency Safety"; design.md "Delivery triggers off the
+// same commit hook as everything else".
+func startPushDispatcher(ctx context.Context, cfg config.Config, st pushDispatchStore, publish store.TodoTransitionHook, v *push.Validator, mtr *metrics.Metrics, log *slog.Logger) *a2a.PushDispatcher {
+	mtr.InitA2APushSeries()
+	d := a2a.NewPushDispatcher(a2a.PushDispatcherOptions{
+		Store:          st,
+		Validator:      v,
+		Log:            log,
+		QueueSize:      cfg.A2APushQueueSize,
+		Workers:        cfg.A2APushWorkers,
+		AttemptTimeout: cfg.A2APushAttemptTimeout,
+		MaxAttempts:    cfg.A2APushMaxAttempts,
+		RatePerMinute:  cfg.A2APushRatePerMinute,
+		Metrics:        mtr,
+	})
+	st.SetTodoTransitionHook(func(verb string, t store.Todo) {
+		if publish != nil {
+			publish(verb, t)
+		}
+		d.Enqueue(verb, t)
+	})
+	go d.Run(ctx)
+	return d
 }
 
 // notifyHookValidator builds the SSRF guard the notify-hook verbs (and later the dispatcher) share

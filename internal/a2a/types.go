@@ -142,7 +142,8 @@ type Artifact struct {
 // (https://a2a-protocol.org/latest/specification/#taskstatusupdateevent): the task's status at a
 // point in its lifecycle, projected from the todo's current State and its most recent lifecycle
 // timestamp. Final marks the last event for the task — the stream closes after delivering it
-// (SPEC-0018 scenario "Stream closes on terminal state").
+// (SPEC-0018 scenario "Stream closes on terminal state"), and the same event shape rides the
+// push-notification deliveries (SPEC-0019 REQ "Authenticated, Retried Delivery").
 type TaskStatusUpdateEvent struct {
 	Kind      string     `json:"kind"` // always "status-update"
 	TaskID    string     `json:"taskId"`
