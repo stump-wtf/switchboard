@@ -106,6 +106,29 @@ func TestRegisterA2APeerRevealsSecretsOnce(t *testing.T) {
 		t.Fatalf("register reached the manager %d time(s)", len(pm.humanIDs))
 	}
 
+	// The oidc scheme's two ends come back in the register result (#679): the client id of the
+	// client-credentials grant and the token endpoint it is exchanged at.
+	pm.reg = PeerRegistered{
+		EndpointID: "ep-10", Slug: "kagent-qwen", MCPURL: "https://sb.example/mcp/kagent-qwen", Token: "sbk_peer_token_2",
+		Queues: []string{"qwen"}, Verbs: []string{"claim"}, CardName: "review_qwen", CardURL: "https://kagent.example/rpc",
+		AuthScheme: "oidc", AuthSecret: "oidc-secret-value-3",
+		ClientID: "kagent-switchboard", TokenURL: "https://identity.stump.rocks/api/oidc/token",
+	}
+	var oidcCreated registerA2APeerOut
+	callOK(t, ctx, cs, "register_a2a_peer", map[string]any{
+		"card_url": "https://kagent.example/card", "queues": []string{"qwen"},
+		"auth": map[string]any{"scheme": "oidc", "secret": "oidc-secret-value-3", "client_id": "kagent-switchboard", "token_url": "https://identity.stump.rocks/api/oidc/token"},
+	}, &oidcCreated)
+	if oidcCreated.ClientID != "kagent-switchboard" || oidcCreated.TokenURL != "https://identity.stump.rocks/api/oidc/token" {
+		t.Errorf("oidc register = %+v, want the client id and token endpoint", oidcCreated)
+	}
+	if oidcCreated.AuthScheme != "oidc" || oidcCreated.AuthSecret != "oidc-secret-value-3" {
+		t.Errorf("oidc auth = %+v", oidcCreated)
+	}
+	if oidcCreated.Card.URL != "https://kagent.example/rpc" {
+		t.Errorf("oidc card url = %q, want the card's work url", oidcCreated.Card.URL)
+	}
+
 	// A refusal comes back as invalid_argument with the API's own safe text; nothing internal leaks.
 	pm.err = RefusePeer("card: card url resolves to a private address")
 	msg := callErr(t, ctx, cs, "register_a2a_peer", map[string]any{"card_url": "https://10.0.0.5/card"}, codeInvalidArgument)

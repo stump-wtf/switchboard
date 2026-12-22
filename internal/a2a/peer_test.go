@@ -158,6 +158,67 @@ func TestProjectPeerCardMinimalCard(t *testing.T) {
 	}
 }
 
+// v10PeerCard is a 1.0-era card: no top-level `url` and no top-level `protocolVersion`, with the
+// work URL and the wire version carried per interface in `supportedInterfaces`, whose first entry
+// is the preferred one (#679). The GRPC entry names a tenant that the projection does NOT read —
+// the tenant is the FIRST interface's.
+const v10PeerCard = `{
+  "name": "review_qwen",
+  "description": "Joe's review agent",
+  "version": "v1",
+  "supportedInterfaces": [
+    {"url": "https://kagent.example/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+    {"url": "https://kagent.example", "protocolBinding": "GRPC", "tenant": "kagent/review-qwen", "protocolVersion": "1.0"}
+  ],
+  "capabilities": {"streaming": true, "pushNotifications": true},
+  "skills": []
+}`
+
+// A 1.0-era card with no top-level url projects its work URL, wire version and tenant from the
+// first (preferred) supported interface. The GRPC entry's tenant is not read.
+func TestProjectPeerCardReadsTheV10Interfaces(t *testing.T) {
+	card, err := ProjectPeerCard(json.RawMessage(v10PeerCard))
+	if err != nil {
+		t.Fatalf("project v1.0 card: %v", err)
+	}
+	if card.URL != "https://kagent.example/a2a" {
+		t.Errorf("url = %q, want the first interface's", card.URL)
+	}
+	if card.ProtocolVersion != "1.0" {
+		t.Errorf("protocolVersion = %q, want the first interface's 1.0", card.ProtocolVersion)
+	}
+	if card.Tenant != "" {
+		t.Errorf("tenant = %q, want empty: the first interface names none", card.Tenant)
+	}
+	if !card.Capabilities.Streaming || !card.Capabilities.PushNotifications {
+		t.Errorf("capabilities = %+v", card.Capabilities)
+	}
+	if IsV10(card.ProtocolVersion) != true {
+		t.Error("a projected 1.0 card should switch the sender dialect")
+	}
+}
+
+// A card that carries both a top-level url and supportedInterfaces keeps the top-level url, but
+// still reads the wire version and the tenant from the first interface when the top level omits
+// them.
+func TestProjectPeerCardTopLevelUrlWithInterfaces(t *testing.T) {
+	raw := `{"name":"x","url":"https://peer.example/a2a","supportedInterfaces":[
+		{"url":"https://peer.example/ignored","protocolBinding":"GRPC","tenant":"acme/team","protocolVersion":"1.0"}]}`
+	card, err := ProjectPeerCard(json.RawMessage(raw))
+	if err != nil {
+		t.Fatalf("project: %v", err)
+	}
+	if card.URL != "https://peer.example/a2a" {
+		t.Errorf("url = %q, want the top-level url kept", card.URL)
+	}
+	if card.ProtocolVersion != "1.0" {
+		t.Errorf("protocolVersion = %q, want the first interface's 1.0", card.ProtocolVersion)
+	}
+	if card.Tenant != "acme/team" {
+		t.Errorf("tenant = %q, want the first interface's", card.Tenant)
+	}
+}
+
 // A document that is not a card is ErrInvalidCard naming the rejected condition, so a caller can
 // tell a malformed cached card from a store or transport failure.
 func TestProjectPeerCardRefusesMalformedDocuments(t *testing.T) {

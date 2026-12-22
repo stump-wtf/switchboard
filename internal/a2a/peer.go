@@ -10,7 +10,12 @@
 // The projection is a pure read of the cached document: it never rewrites the peer's published
 // card, and unknown members — on the card, a skill, or a security scheme — stay untouched in the
 // cached raw bytes. Only the fields switchboard actually reads are surfaced: name, description,
-// skills, capabilities, the work-intake `url`, and the declared security schemes.
+// skills, capabilities, the work-intake URL, the wire version the peer speaks, and the declared
+// security schemes.
+//
+// @joestump 12/21/2026 - Projects the wire version, work URL and tenant from a 1.0-era card's
+//
+//	supportedInterfaces (#679), whose first entry is preferred when the card names no top-level url.
 package a2a
 
 import (
@@ -46,16 +51,34 @@ type PeerCapabilities struct {
 }
 
 // PeerCard is the use-time projection of a cached Agent Card: the fields switchboard reads when it
-// lists a peer, routes to it, or dials it. URL is the card's `url` — for a peer that IS the work
-// intake (ADR-0059, "Card URL is the work endpoint"), distinct from the source URL the card
+// lists a peer, routes to it, or dials it. URL is the card's work intake — for a peer that IS the
+// work intake (ADR-0059, "Card URL is the work endpoint"), distinct from the source URL the card
 // document was fetched from, which the cache records alongside the card.
+//
+// URL and ProtocolVersion come from whichever place the card's own era puts them (#679): a
+// v0.3-era card carries a top-level `url` and `protocolVersion`; a 1.0-era card carries both per
+// interface in `supportedInterfaces`, whose first entry is the preferred one. Tenant is the first
+// interface's routing tenant, empty when the card names none.
 type PeerCard struct {
 	Name            string
 	Description     string
 	URL             string
+	ProtocolVersion string
+	Tenant          string
 	Skills          []PeerSkill
 	Capabilities    PeerCapabilities
 	SecuritySchemes map[string]json.RawMessage
+}
+
+// PeerInterface is one entry of a 1.0-era card's `supportedInterfaces`: a URL, the protocol
+// binding it serves (`JSONRPC`, `GRPC`, `HTTP+JSON`), an optional routing tenant, and the A2A
+// version that interface exposes. kagent's cards carry the work URL and the wire version HERE,
+// with no top-level `url` at all (#679).
+type PeerInterface struct {
+	URL             string `json:"url"`
+	ProtocolBinding string `json:"protocolBinding"`
+	Tenant          string `json:"tenant"`
+	ProtocolVersion string `json:"protocolVersion"`
 }
 
 // cardDocument is the decode target for ProjectPeerCard: the subset of the A2A Agent Card the
@@ -64,12 +87,14 @@ type PeerCard struct {
 // scheme shapes (http bearer, apiKey header, openIdConnect, mutualTLS, ...) are the peer's own and
 // are applied verbatim by the auth descriptor story, not normalized here.
 type cardDocument struct {
-	Name            string                     `json:"name"`
-	Description     string                     `json:"description"`
-	URL             string                     `json:"url"`
-	Skills          []PeerSkill                `json:"skills"`
-	Capabilities    PeerCapabilities           `json:"capabilities"`
-	SecuritySchemes map[string]json.RawMessage `json:"securitySchemes"`
+	Name                string                     `json:"name"`
+	Description         string                     `json:"description"`
+	URL                 string                     `json:"url"`
+	ProtocolVersion     string                     `json:"protocolVersion"`
+	SupportedInterfaces []PeerInterface            `json:"supportedInterfaces"`
+	Skills              []PeerSkill                `json:"skills"`
+	Capabilities        PeerCapabilities           `json:"capabilities"`
+	SecuritySchemes     map[string]json.RawMessage `json:"securitySchemes"`
 }
 
 // ProjectPeerCard projects a cached A2A Agent Card document into the fields switchboard uses at
@@ -96,8 +121,31 @@ func ProjectPeerCard(raw json.RawMessage) (PeerCard, error) {
 	if doc.Name == "" {
 		return PeerCard{}, fmt.Errorf("%w: missing required name", ErrInvalidCard)
 	}
-	if doc.URL == "" {
+	// The work URL and the wire version, from whichever place the card's era puts them: top-level
+	// members on a v0.3-era card, the first (preferred) supported interface on a 1.0-era one. One
+	// rule here and the same one in the relay's store read (store.RelayPeer), so the projection and
+	// the dial never disagree about which URL a peer is spoken to at.
+	workURL, version, tenant := doc.URL, doc.ProtocolVersion, ""
+	if len(doc.SupportedInterfaces) > 0 {
+		if workURL == "" {
+			workURL = doc.SupportedInterfaces[0].URL
+		}
+		if version == "" {
+			version = doc.SupportedInterfaces[0].ProtocolVersion
+		}
+		tenant = doc.SupportedInterfaces[0].Tenant
+	}
+	if workURL == "" {
 		return PeerCard{}, fmt.Errorf("%w: missing required url", ErrInvalidCard)
 	}
-	return PeerCard(doc), nil
+	return PeerCard{
+		Name:            doc.Name,
+		Description:     doc.Description,
+		URL:             workURL,
+		ProtocolVersion: version,
+		Tenant:          tenant,
+		Skills:          doc.Skills,
+		Capabilities:    doc.Capabilities,
+		SecuritySchemes: doc.SecuritySchemes,
+	}, nil
 }

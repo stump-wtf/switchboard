@@ -1,6 +1,8 @@
 // Package server wires the switchboard HTTP surface: webhooks, the human web UI, the vended MCP
 // endpoints (Streamable HTTP; ADR-0017), static assets, and background workers (lease reaper,
 // retention pruner) — one chi router, one PostgreSQL layer.
+//
+// @joestump 12/21/2026 - The peer registrar hands the oidc descriptor's two ends (#679).
 package server
 
 import (
@@ -537,7 +539,10 @@ func newRouter(d routerDeps) chi.Router {
 	d.webh.SetPeerRegistrar(func(ctx context.Context, humanID string, req web.PeerRegistrationRequest) (web.PeerRegistrationResult, error) {
 		out, err := api.registerPeer(ctx, humanID, registerPeerIn{
 			CardURL: req.CardURL, Name: req.Name, Queues: req.Queues,
-			Auth: &registerPeerAuthIn{Scheme: req.AuthScheme, Header: req.AuthHeader, Secret: req.AuthSecret},
+			Auth: &registerPeerAuthIn{
+				Scheme: req.AuthScheme, Header: req.AuthHeader, Secret: req.AuthSecret,
+				ClientID: req.AuthClientID, TokenURL: req.AuthTokenURL,
+			},
 		})
 		if err != nil {
 			var refused *peerRefusal
@@ -556,6 +561,7 @@ func newRouter(d routerDeps) chi.Router {
 			Queues: out.Endpoint.Queues, Verbs: out.Endpoint.Verbs, AgentName: out.Agent.Name,
 			CardName: out.Card.Name, CardDesc: out.Card.Description, CardWorkURL: out.Card.URL,
 			AuthScheme: out.AuthScheme, AuthSecret: out.AuthSecret,
+			ClientID: out.ClientID, TokenURL: out.TokenURL,
 		}, nil
 	})
 	r.Mount("/api/v1", api.Routes())

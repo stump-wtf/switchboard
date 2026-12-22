@@ -52,6 +52,63 @@ func TestDecodeFrameAcceptsTheThreeShapes(t *testing.T) {
 	}
 }
 
+// TestDecodeFrameAcceptsTheV10Union covers the A2A 1.0 StreamResponse union (#679): a 1.0 peer
+// POSTs the frame as exactly one member named after the event — task, statusUpdate, artifactUpdate
+// or message — with task states spelled TASK_STATE_* and parts that carry their content member
+// directly and no `kind` discriminator. Both eras fold into the one Frame, and a 1.0 part's kind
+// is projected from the member it carries (data, text or file).
+func TestDecodeFrameAcceptsTheV10Union(t *testing.T) {
+	cases := []struct {
+		name, body string
+		kind       string
+		state      TaskState
+		final      bool
+		artifacts  int
+		// partKinds is the projected Kind of each part of the first artifact, in order; nil when
+		// the frame carries no artifact.
+		partKinds []string
+	}{
+		{"task member", `{"task":{"id":"task-7","contextId":"inbox","status":{"state":"TASK_STATE_COMPLETED","timestamp":"t"},
+			"artifacts":[{"artifactId":"a1","name":"diff","parts":[{"text":"done"},{"data":{"x":1}}]}]}}`,
+			FrameKindTask, TaskStateCompleted, false, 1, []string{"text", "data"}},
+		{"status update", `{"statusUpdate":{"taskId":"task-7","contextId":"inbox","status":{"state":"TASK_STATE_WORKING"}}}`,
+			FrameKindStatusUpdate, TaskStateWorking, false, 0, nil},
+		{"status update with a message", `{"statusUpdate":{"taskId":"task-7","status":{"state":"TASK_STATE_FAILED","message":{"role":"agent","parts":[{"text":"nope"}]}}},"final":true}`,
+			FrameKindStatusUpdate, TaskStateFailed, true, 0, nil},
+		{"artifact update", `{"artifactUpdate":{"taskId":"task-7","contextId":"inbox","artifact":{"artifactId":"a2","parts":[{"uri":"https://x.example/f","mimeType":"text/plain"}]},"append":false,"lastChunk":true}}`,
+			FrameKindArtifactUpdate, "", false, 1, []string{"file"}},
+		{"file part inline raw", `{"artifactUpdate":{"taskId":"task-7","artifact":{"artifactId":"a3","parts":[{"raw":"AAAA","mediaType":"text/plain","filename":"f.txt"}]}}}`,
+			FrameKindArtifactUpdate, "", false, 1, []string{"file"}},
+		{"message member", `{"message":{"taskId":"task-7","role":"agent","parts":[{"text":"hello"}],"messageId":"m1"}}`,
+			FrameKindMessage, "", false, 0, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := DecodeFrame([]byte(tc.body))
+			if err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if f.Kind != tc.kind || f.State != tc.state || f.Final != tc.final || f.TaskID != "task-7" {
+				t.Fatalf("frame = %+v", f)
+			}
+			if len(f.Artifacts) != tc.artifacts {
+				t.Fatalf("artifacts = %d, want %d", len(f.Artifacts), tc.artifacts)
+			}
+			if f.Artifacts == nil {
+				t.Fatal("artifacts are nil, want an empty array")
+			}
+			for i, want := range tc.partKinds {
+				if got := f.Artifacts[0].Parts[i].Kind; got != want {
+					t.Errorf("artifact part %d kind = %q, want %q", i, got, want)
+				}
+			}
+			if _, err := json.Marshal(f.Artifacts); err != nil {
+				t.Fatalf("artifacts do not encode: %v", err)
+			}
+		})
+	}
+}
+
 func TestDecodeFrameRefusesWhatIsNotAFrame(t *testing.T) {
 	cases := map[string]string{
 		"not json":                    `this is not a frame`,

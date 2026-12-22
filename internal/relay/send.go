@@ -15,6 +15,9 @@
 //
 // Governing: ADR-0060, SPEC-0040 REQ-2, REQ-8; SPEC-0039 REQ "Peer Auth Descriptor"; design.md
 // "A slow responder is a timeout".
+//
+// @joestump 12/21/2026 - Builds the A2A 1.0 send (#679): SendStreamingMessage with the ROLE_*
+//   spellings, kind-less parts, the taskPushNotificationConfig and the A2A-Version header.
 
 package relay
 
@@ -101,8 +104,12 @@ type dataPart struct {
 	Payload      json.RawMessage `json:"payload"`
 }
 
-// buildSendRequest is the one `message/send` a relay puts on the wire: the summary text part, the
-// work item data part, the stable message id, and the push config pointing at the callback.
+// buildSendRequest is the one send a relay puts on the wire, in the dialect the peer's card names
+// (#679): a v0.3 peer is spoken to with `message/send`, its `kind` discriminators and its
+// `pushNotificationConfig`; a 1.0 peer — any card whose protocolVersion starts "1.", kagent 1.0.2
+// among them — with `SendStreamingMessage`, the ROLE_* spellings, parts that carry their content
+// member directly, and the push config under its 1.0 name. The work item is the same data part
+// either way, and so is the callback the push config points at.
 func buildSendRequest(r Relay, callbackURL string, attempt int, now time.Time) (*a2a.SendRequest, error) {
 	wi, ok := r.Work.(WorkItem)
 	if !ok {
@@ -123,6 +130,30 @@ func buildSendRequest(r Relay, callbackURL string, attempt int, now time.Time) (
 	if err != nil {
 		return nil, fmt.Errorf("%w: encode work item", ErrPermanent)
 	}
+	push := &a2a.PushNotificationConfig{ID: r.MessageID, URL: callbackURL, Token: r.Token, Tenant: r.Tenant}
+	if a2a.IsV10(r.ProtocolVersion) {
+		// 1.0: the send returns immediately with the task it created, and the peer's task-state
+		// frames ride the push config back to the callback route. The message carries no contextId
+		// of its own: a 1.0 peer opens its conversation and names the context in what it answers.
+		yes := true
+		return &a2a.SendRequest{
+			JSONRPC: "2.0", ID: r.MessageID, Method: a2a.MethodSendStreamingMessage,
+			Params: a2a.SendParams{
+				Tenant: r.Tenant,
+				Message: a2a.Message{
+					Role: a2a.RoleUserV10, MessageID: r.MessageID,
+					Parts: []a2a.Part{
+						{Text: data.Summary},
+						{Data: encoded},
+					},
+				},
+				Configuration: &a2a.SendConfiguration{
+					ReturnImmediately:          &yes,
+					TaskPushNotificationConfig: push,
+				},
+			},
+		}, nil
+	}
 	return &a2a.SendRequest{
 		JSONRPC: "2.0", ID: r.MessageID, Method: a2a.MethodSendMessage,
 		Params: a2a.SendParams{
@@ -133,9 +164,7 @@ func buildSendRequest(r Relay, callbackURL string, attempt int, now time.Time) (
 					{Kind: "data", Data: encoded},
 				},
 			},
-			Configuration: &a2a.SendConfiguration{PushNotificationConfig: &a2a.PushNotificationConfig{
-				ID: r.MessageID, URL: callbackURL, Token: r.Token,
-			}},
+			Configuration: &a2a.SendConfiguration{PushNotificationConfig: push},
 		},
 	}, nil
 }
@@ -216,6 +245,10 @@ func (s *Poster) post(ctx context.Context, r Relay, body *a2a.SendRequest) (int,
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "switchboard/"+buildinfo.Get().Version)
+	if a2a.IsV10(r.ProtocolVersion) {
+		// The 1.0 wire stamps every request with the version it speaks (#679).
+		req.Header.Set(a2a.HeaderA2AVersion, a2a.ProtocolVersionV10)
+	}
 	auth, err := s.Store.RelayPeerAuth(ctx, r.EndpointID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -223,11 +256,11 @@ func (s *Poster) post(ctx context.Context, r Relay, body *a2a.SendRequest) (int,
 		}
 		return 0, fmt.Errorf("%w: read peer auth", ErrRetryable)
 	}
-	descriptor, derr := a2a.NewPeerAuth(auth.Scheme, auth.Header, auth.Secret)
+	descriptor, derr := a2a.NewPeerAuth(auth.Scheme, auth.Header, auth.Secret, auth.ClientID, auth.TokenURL)
 	if derr != nil {
 		return 0, fmt.Errorf("%w: peer auth descriptor", ErrPermanent)
 	}
-	if err := a2a.ApplyPeerAuth(req.Header, descriptor); err != nil {
+	if err := a2a.ApplyPeerAuth(ctx, req.Header, descriptor); err != nil {
 		return 0, fmt.Errorf("%w: peer auth descriptor", ErrPermanent)
 	}
 

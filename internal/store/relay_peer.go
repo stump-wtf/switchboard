@@ -9,6 +9,9 @@ package store
 //
 // Governing: ADR-0060, SPEC-0040 REQ-1 "Trigger and Sender Gate", REQ-6 "Presence"; SPEC-0039
 // REQ "Peer Is an Endpoint".
+//
+// @joestump 12/21/2026 - Reads the wire version and tenant (#679): the card's top-level
+//   protocolVersion or its first supported interface's, COALESCEd across the two eras.
 
 import (
 	"context"
@@ -27,8 +30,17 @@ import (
 // the endpoint's default lease, which the relay's claim takes like any worker's would.
 type RelayPeer struct {
 	AgentID string
-	// URL is the card's `url` member: the work intake. It is handed to the Sender and never logged.
+	// URL is the card's work intake: the top-level `url` member on a v0.3-era card, the first
+	// (preferred) `supportedInterfaces` entry's on a 1.0-era one (#679). It is handed to the
+	// Sender and never logged.
 	URL string
+	// ProtocolVersion is the wire version the peer's card names (#679): the card's top-level
+	// `protocolVersion`, or the first supported interface's. The sender keys its dialect off it —
+	// any "1.x" is spoken to in A2A 1.0, everything else in v0.3.
+	ProtocolVersion string
+	// Tenant is the first supported interface's routing tenant ("" when the card names none),
+	// carried on the 1.0 send's params (#679).
+	Tenant string
 	// DefaultLeaseTTLSeconds is the endpoint's default lease, nil when it has none.
 	DefaultLeaseTTLSeconds *int
 	// IgnorePresence is the endpoint's relay opt-out (SPEC-0040 REQ-6, endpoints.ignore_presence):
@@ -54,7 +66,13 @@ func (s *Store) RelayPeer(ctx context.Context, endpointID string) (RelayPeer, er
 	}
 	var p RelayPeer
 	err := s.pool.QueryRow(ctx, `
-		SELECT ag.id::text, COALESCE(ag.runtime_meta->'a2a'->'card'->>'url', ''), e.default_lease_ttl_seconds,
+		SELECT ag.id::text,
+			COALESCE(ag.runtime_meta->'a2a'->'card'->>'url',
+				ag.runtime_meta->'a2a'->'card'->'supportedInterfaces'->0->>'url', ''),
+			COALESCE(ag.runtime_meta->'a2a'->'card'->>'protocolVersion',
+				ag.runtime_meta->'a2a'->'card'->'supportedInterfaces'->0->>'protocolVersion', ''),
+			COALESCE(ag.runtime_meta->'a2a'->'card'->'supportedInterfaces'->0->>'tenant', ''),
+			e.default_lease_ttl_seconds,
 			e.ignore_presence, `+endpointPresenceColumns+`
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
 		WHERE e.id = $1 AND e.transport = $2 AND e.state = 'active'
@@ -62,7 +80,7 @@ func (s *Store) RelayPeer(ctx context.Context, endpointID string) (RelayPeer, er
 			AND NOT EXISTS (SELECT 1 FROM a2a_peer_relay_health h
 				WHERE h.endpoint_id = e.id AND h.disabled_reason IS NOT NULL)`,
 		endpointID, TransportA2A,
-	).Scan(&p.AgentID, &p.URL, &p.DefaultLeaseTTLSeconds, &p.IgnorePresence, &p.Presence.Shift,
+	).Scan(&p.AgentID, &p.URL, &p.ProtocolVersion, &p.Tenant, &p.DefaultLeaseTTLSeconds, &p.IgnorePresence, &p.Presence.Shift,
 		&p.Presence.Override, &p.Presence.OverrideUntil, &p.Presence.OverrideSetAt, &p.Presence.OverrideBy,
 		&p.Presence.Seen, &p.Presence.ChangedAt, &p.Presence.ChangedBy)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -104,16 +122,18 @@ func (s *Store) RelayPeerAuth(ctx context.Context, endpointID string) (PeerAuthS
 		return PeerAuthSecret{}, ErrNotFound
 	}
 	var stored *string
-	var scheme, header string
+	var scheme, header, clientID, tokenURL string
 	err := s.pool.QueryRow(ctx, `
 		SELECT ag.runtime_meta->'a2a'->'auth'->>'secret',
 			COALESCE(ag.runtime_meta->'a2a'->'auth'->>'scheme', ''),
-			COALESCE(ag.runtime_meta->'a2a'->'auth'->>'header', '')
+			COALESCE(ag.runtime_meta->'a2a'->'auth'->>'header', ''),
+			COALESCE(ag.runtime_meta->'a2a'->'auth'->>'client_id', ''),
+			COALESCE(ag.runtime_meta->'a2a'->'auth'->>'token_url', '')
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
 		WHERE e.id = $1 AND e.transport = $2 AND e.state = 'active'
 			AND (e.expires_at IS NULL OR e.expires_at > now())`,
 		endpointID, TransportA2A,
-	).Scan(&stored, &scheme, &header)
+	).Scan(&stored, &scheme, &header, &clientID, &tokenURL)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PeerAuthSecret{}, ErrNotFound
 	}
@@ -133,7 +153,7 @@ func (s *Store) RelayPeerAuth(ctx context.Context, endpointID string) (PeerAuthS
 	if err != nil {
 		return PeerAuthSecret{}, fmt.Errorf("store: open relay peer auth secret: %w", err)
 	}
-	return PeerAuthSecret{Scheme: scheme, Header: header, Secret: plaintext}, nil
+	return PeerAuthSecret{Scheme: scheme, Header: header, Secret: plaintext, ClientID: clientID, TokenURL: tokenURL}, nil
 }
 
 // SetRelayCallback records what a relay's message/send produced on its todo (SPEC-0040 REQ-2). An

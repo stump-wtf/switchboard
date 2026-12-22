@@ -11,6 +11,8 @@
 // Concurrency: refreshes of one peer are coalesced in-process (one fetch at a time per endpoint)
 // and made safe across processes by the store, which discards a fetch older than the card it holds.
 // The last successful fetch wins and no reader sees a torn card.
+//
+// @joestump 12/21/2026 - NewPeerAuth takes the oidc descriptor's client id and token url (#679).
 package a2a
 
 import (
@@ -187,7 +189,7 @@ func (r *Refresher) refresh(ctx context.Context, endpointID, ownerHumanID string
 		// A peer with no descriptor returns a zero secret; only a missing cipher or a gone peer err.
 		return RefreshResult{}, fmt.Errorf("a2a: refresh peer card: open peer auth: %w", err)
 	}
-	descriptor, err := NewPeerAuth(auth.Scheme, auth.Header, auth.Secret)
+	descriptor, err := NewPeerAuth(auth.Scheme, auth.Header, auth.Secret, auth.ClientID, auth.TokenURL)
 	if err != nil {
 		return RefreshResult{}, fmt.Errorf("a2a: refresh peer card: %w", err)
 	}
