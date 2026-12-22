@@ -382,6 +382,9 @@ func authorizeScopeBullets(req oauthAuthzRequest) []string {
 // falls through verbatim rather than being dressed up. Governing: SPEC-0016 scenario "Consent
 // reflects real enforcement" ("every bullet corresponds to that stored scope — nothing advertised
 // that the scope guard would not actually allow").
+//
+// @joestump-agent 12/21/2026 - The SPEC-0018 streaming token gets its own bullet with the #681
+// fix, so a consent screen names what carrying it actually gates (#681 review).
 func scopeBullets(queues, verbs []string) []string {
 	has := func(v string) bool { return slices.Contains(verbs, v) }
 	inScope := func(family []string) []string {
@@ -434,7 +437,12 @@ func scopeBullets(queues, verbs []string) []string {
 	if peers := inScope(mcp.A2APeerVerbs()); len(peers) > 0 {
 		bullets = append(bullets, "register and manage A2A peers by agent card URL, which switchboard fetches ("+strings.Join(peers, " · ")+")")
 	}
-	known := append(append(mcp.AllVerbs(), mcp.NotifyHookVerbs()...), mcp.A2APeerVerbs()...)
+	// SPEC-0018: the reserved streaming token is labelled for what it gates — the A2A task surface
+	// answering message/stream and tasks/resubscribe with SSE.
+	if stream := inScope(mcp.StreamingVerbs()); len(stream) > 0 {
+		bullets = append(bullets, "stream A2A task transitions over SSE ("+strings.Join(stream, " · ")+")")
+	}
+	known := append(append(append(mcp.AllVerbs(), mcp.NotifyHookVerbs()...), mcp.A2APeerVerbs()...), mcp.StreamingVerbs()...)
 	for _, v := range verbs {
 		if !slices.Contains(known, v) {
 			bullets = append(bullets, v)

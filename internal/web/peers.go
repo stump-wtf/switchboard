@@ -18,6 +18,8 @@ package web
 // Governing: ADR-0059, SPEC-0039 REQ "Peer Registration", REQ "Peer Auth Descriptor"; SPEC-0013
 // REQ "Value-Preserving Re-Render"; SPEC-0039 "CSRF Protection" (the POST sits in the session +
 // CSRF group).
+//
+// @joestump 12/21/2026 - The register form and reveal carry the oidc descriptor's two ends (#679).
 
 import (
 	"context"
@@ -55,9 +57,13 @@ type PeerRegistrationRequest struct {
 	Name       string
 	CardURL    string
 	Queues     []string
-	AuthScheme string // a2a.PeerAuthNone | a2a.PeerAuthBearer | a2a.PeerAuthAPIKey
+	AuthScheme string // a2a.PeerAuthNone | a2a.PeerAuthBearer | a2a.PeerAuthAPIKey | a2a.PeerAuthOIDC
 	AuthHeader string
 	AuthSecret string
+	// AuthClientID and AuthTokenURL are the oidc scheme's two ends (#679): the client id of the
+	// client-credentials grant and the token endpoint it is exchanged at.
+	AuthClientID string
+	AuthTokenURL string
 }
 
 // PeerRegistrationResult is a registration that committed. Token and AuthSecret are the two
@@ -78,6 +84,9 @@ type PeerRegistrationResult struct {
 	AuthScheme  string
 	AuthHeader  string
 	AuthSecret  string // "" when the peer was registered with no descriptor
+	// ClientID and TokenURL are the oidc scheme's two ends (#679), empty for the other schemes.
+	ClientID string
+	TokenURL string
 }
 
 // SetPeerRegistrar registers the registration path. Wire it before the handler serves traffic;
@@ -115,17 +124,21 @@ func peerRefreshText(r *store.CardRefresh) string {
 // peerCardView is one peer row: the endpoint it IS, plus what its card says. No secret field by
 // construction; the descriptor appears as its scheme name (SPEC-0039 REQ "Peer Auth Descriptor").
 type peerCardView struct {
-	ID               string // endpoint id — the page's handle
-	Slug             string
-	Name             string // the card's name (fallback: the agent name)
-	Description      string
-	State            string
-	Queues           []string
-	WorkHost         string // host of the card's work url — never its query
-	CardHost         string // host the card was fetched from — never its query
-	Skills           []string
-	AuthScheme       string
-	AuthHeader       string // the api_key header name (not a secret)
+	ID          string // endpoint id — the page's handle
+	Slug        string
+	Name        string // the card's name (fallback: the agent name)
+	Description string
+	State       string
+	Queues      []string
+	WorkHost    string // host of the card's work url — never its query
+	CardHost    string // host the card was fetched from — never its query
+	Skills      []string
+	AuthScheme  string
+	AuthHeader  string // the api_key header name (not a secret)
+	// AuthClientID and AuthTokenURL are the oidc scheme's two ends (#679), empty for the other
+	// schemes (not secrets).
+	AuthClientID     string
+	AuthTokenURL     string
 	CredentialPrefix string
 	DetailURL        string
 	// Enabled and DisabledReason mirror the listing's health (SPEC-0039 REQ "Peer Health and
@@ -149,6 +162,9 @@ type peersView struct {
 	Queues     string
 	AuthScheme string
 	AuthHeader string
+	// AuthClientID and AuthTokenURL are the oidc scheme's two ends (#679), preserved like the rest.
+	AuthClientID string
+	AuthTokenURL string
 	// Error is the refusal, rendered inline.
 	Error string
 	// Reveal is set on the POST that registered a peer: the one-time credential and descriptor
@@ -180,6 +196,7 @@ func peerCardFrom(p store.A2APeer) peerCardView {
 	v := peerCardView{
 		ID: p.EndpointID, Slug: p.Slug, Name: p.Name, State: p.State, Queues: p.ScopeQueues,
 		AuthScheme: p.AuthScheme, AuthHeader: p.AuthHeader, CredentialPrefix: p.CredentialPrefix,
+		AuthClientID: p.AuthClientID, AuthTokenURL: p.AuthTokenURL,
 		DetailURL: "/peers/" + p.EndpointID, CardHost: urlHost(p.SourceURL), Enabled: true,
 	}
 	if p.FetchedAt != nil {
@@ -262,11 +279,13 @@ func (h *Handler) RegisterPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v := peersView{
-		CardURL:    strings.TrimSpace(r.FormValue("card_url")),
-		Name:       strings.TrimSpace(r.FormValue("name")),
-		Queues:     strings.TrimSpace(r.FormValue("queues")),
-		AuthScheme: strings.TrimSpace(strings.ToLower(r.FormValue("auth_scheme"))),
-		AuthHeader: strings.TrimSpace(r.FormValue("auth_header")),
+		CardURL:      strings.TrimSpace(r.FormValue("card_url")),
+		Name:         strings.TrimSpace(r.FormValue("name")),
+		Queues:       strings.TrimSpace(r.FormValue("queues")),
+		AuthScheme:   strings.TrimSpace(strings.ToLower(r.FormValue("auth_scheme"))),
+		AuthHeader:   strings.TrimSpace(r.FormValue("auth_header")),
+		AuthClientID: strings.TrimSpace(r.FormValue("auth_client_id")),
+		AuthTokenURL: strings.TrimSpace(r.FormValue("auth_token_url")),
 	}
 	if v.AuthScheme == "" {
 		v.AuthScheme = a2a.PeerAuthNone
@@ -292,6 +311,7 @@ func (h *Handler) RegisterPeer(w http.ResponseWriter, r *http.Request) {
 	res, err := h.registerPeer(r.Context(), human.ID, PeerRegistrationRequest{
 		Name: v.Name, CardURL: v.CardURL, Queues: splitCSV(v.Queues),
 		AuthScheme: v.AuthScheme, AuthHeader: v.AuthHeader, AuthSecret: secret,
+		AuthClientID: v.AuthClientID, AuthTokenURL: v.AuthTokenURL,
 	})
 	if err != nil {
 		var refused *PeerRefusal

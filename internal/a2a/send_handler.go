@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +31,8 @@ import (
 // friendship behind the presented endpoint, enforces the negotiated verb/queue grant, and mints
 // the todo — so SendMessage and MCP's create_for converge on one creation path. CreatePushConfig
 // persists the SPEC-0019 push-notification config a request's configuration member carries; the
-// endpointID rides along so the store's audit row names the acting vended endpoint.
+// endpointID rides along so the store's audit row names the acting vended endpoint, and the delivery
+// worker that consumes those rows is a follow-up story.
 type SendStore interface {
 	CreateForFriend(ctx context.Context, p store.CreateForFriendParams) (store.Todo, bool, error)
 	CreatePushConfig(ctx context.Context, endpointID, taskID, url, token string, auth []byte) (store.PushConfig, error)
@@ -131,8 +133,9 @@ func (l *SendLimiter) allow(key string) bool {
 // returned without waiting for completion. `acceptedOutputModes` is not projected: the todo payload
 // is opaque JSON, so every mode is equally acceptable.
 func NewSendMessageHandler(st SendStore, log *slog.Logger, guard *push.Validator, limiter *SendLimiter) methodHandler {
-	return func(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error) {
-		p, err := decodeSendParams(params)
+	return func(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, req rpcRequest) (any, error) {
+		ctx := r.Context()
+		p, err := decodeSendParams(req.Params)
 		if err != nil {
 			return nil, err
 		}

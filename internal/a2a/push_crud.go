@@ -123,12 +123,13 @@ func NewPushCRUD(st PushCRUDStore, log *slog.Logger, guard *push.Validator, limi
 // registration), the call rides the per-endpoint token bucket, and the write commits with its audit
 // row. A client-supplied config id is advisory: switchboard assigns the config id server-side (the
 // store's uuid primary key), so the response always carries the server-assigned id.
-func (p *PushCRUD) Set(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error) {
+func (p *PushCRUD) Set(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, rq rpcRequest) (any, error) {
+	ctx := r.Context()
 	if err := p.gatePush(ctx, ep, MethodTaskPushConfigSet); err != nil {
 		return nil, err
 	}
 	var req TaskPushNotificationConfig
-	if err := decodePushParams(params, &req); err != nil {
+	if err := decodePushParams(rq.Params, &req); err != nil {
 		return nil, err
 	}
 	taskID := strings.TrimSpace(req.TaskID)
@@ -201,12 +202,13 @@ func (p *PushCRUD) Set(ctx context.Context, ep store.AuthEndpoint, params json.R
 // the most recently registered, which is what ListPushConfigs' newest-first order puts first. A task
 // the endpoint does not own is indistinguishable from one that does not exist (the store's
 // endpoint-scoped GetTodo posture), rejecting exactly as GetTask would and leaking no config detail.
-func (p *PushCRUD) Get(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error) {
+func (p *PushCRUD) Get(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, rq rpcRequest) (any, error) {
+	ctx := r.Context()
 	if err := p.gatePush(ctx, ep, MethodTaskPushConfigGet); err != nil {
 		return nil, err
 	}
 	var req pushConfigGetParams
-	if err := decodePushParams(params, &req); err != nil {
+	if err := decodePushParams(rq.Params, &req); err != nil {
 		return nil, err
 	}
 	todo, err := p.resolveTask(ctx, ep, req.TaskID)
@@ -243,12 +245,13 @@ func (p *PushCRUD) Get(ctx context.Context, ep store.AuthEndpoint, params json.R
 // List implements tasks/pushNotificationConfig/list (ListTaskPushNotificationConfigs): read every
 // config a task carries, newest first. The params are the v0.3.0 ListTaskPushNotificationConfigParams
 // — the bare TaskIdParams shape. An empty result is an empty array, never null.
-func (p *PushCRUD) List(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error) {
+func (p *PushCRUD) List(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, rq rpcRequest) (any, error) {
+	ctx := r.Context()
 	if err := p.gatePush(ctx, ep, MethodTaskPushConfigList); err != nil {
 		return nil, err
 	}
 	var req pushConfigListParams
-	if err := decodePushParams(params, &req); err != nil {
+	if err := decodePushParams(rq.Params, &req); err != nil {
 		return nil, err
 	}
 	todo, err := p.resolveTask(ctx, ep, req.TaskID)
@@ -276,12 +279,13 @@ func (p *PushCRUD) List(ctx context.Context, ep store.AuthEndpoint, params json.
 // Delete is idempotent: the store's delete returns nil for an id that matches no row (already
 // deleted, or never existed), so the second call for the same config id succeeds. The result is the
 // JSON literal null on success, matching the protocol's response shape.
-func (p *PushCRUD) Delete(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error) {
+func (p *PushCRUD) Delete(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, rq rpcRequest) (any, error) {
+	ctx := r.Context()
 	if err := p.gatePush(ctx, ep, MethodTaskPushConfigDelete); err != nil {
 		return nil, err
 	}
 	var req pushConfigDeleteParams
-	if err := decodePushParams(params, &req); err != nil {
+	if err := decodePushParams(rq.Params, &req); err != nil {
 		return nil, err
 	}
 	todo, err := p.resolveTask(ctx, ep, req.TaskID)

@@ -113,6 +113,9 @@ func TestRegisterA2APeerRefusesBadDescriptors(t *testing.T) {
 		"empty secret":      {Scheme: PeerAuthSchemeBearer},
 		"api key no header": {Scheme: PeerAuthSchemeAPIKey, Secret: "s3cret-xyz"},
 		"none with secret":  {Scheme: "none", Secret: "s3cret-xyz"},
+		// The oidc scheme's two ends are required (#679).
+		"oidc no client id": {Scheme: PeerAuthSchemeOIDC, Secret: "s3cret-xyz"},
+		"oidc no token url": {Scheme: PeerAuthSchemeOIDC, Secret: "s3cret-xyz", ClientID: "cid-1"},
 	}
 	for name, auth := range cases {
 		p := registerParams(h.ID, "bad-"+name)
@@ -140,6 +143,24 @@ func TestRegisterA2APeerRefusesBadDescriptors(t *testing.T) {
 	p.Card.SourceURL = ""
 	if _, err := s.RegisterA2APeer(ctx, p); !errors.Is(err, ErrInvalidCardCache) {
 		t.Errorf("cache without source url: err = %v, want ErrInvalidCardCache", err)
+	}
+	// A good oidc descriptor seals its secret and keeps both of its ends through the round trip
+	// (#679): the client id and the token endpoint come back intact when it is opened.
+	good := registerParams(h.ID, "oidc-good")
+	good.Auth = PeerAuthInput{Scheme: PeerAuthSchemeOIDC, Secret: "oidc-secret-good", ClientID: "kagent-switchboard", TokenURL: "https://identity.stump.rocks/api/oidc/token"}
+	res, err := s.RegisterA2APeer(ctx, good)
+	if err != nil {
+		t.Fatalf("register oidc: %v", err)
+	}
+	if cache, _ := s.GetAgentCardCache(ctx, res.Endpoint.AgentID, h.ID); cache.Auth == nil ||
+		cache.Auth.Scheme != PeerAuthSchemeOIDC || cache.Auth.ClientID != "kagent-switchboard" ||
+		cache.Auth.TokenURL != "https://identity.stump.rocks/api/oidc/token" ||
+		!strings.HasPrefix(cache.Auth.Secret, sealedSecretPrefix) {
+		t.Errorf("sealed oidc descriptor = %+v", cache.Auth)
+	}
+	opened, err := s.PeerAuthForHuman(ctx, res.Endpoint.ID, h.ID)
+	if err != nil || opened != (PeerAuthSecret{Scheme: PeerAuthSchemeOIDC, Secret: "oidc-secret-good", ClientID: "kagent-switchboard", TokenURL: "https://identity.stump.rocks/api/oidc/token"}) {
+		t.Errorf("opened oidc descriptor = %+v %v", opened, err)
 	}
 }
 

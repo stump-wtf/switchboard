@@ -140,6 +140,7 @@ func TestVendStepVerbsRendersChips(t *testing.T) {
 		`name="verbs" value="list_todos" checked`, // drain verbs pre-checked by default
 		`name="verbs" value="claim" checked`,
 		`name="verbs" value="create_webhook"`, // wider surface offered…
+		`name="verbs" value="streaming"`,      // …the SPEC-0018 capability token rides the same chips
 		`href="/endpoints/vend/queues" data-sb-wiz-back`,
 	} {
 		if !strings.Contains(body, want) {
@@ -147,7 +148,7 @@ func TestVendStepVerbsRendersChips(t *testing.T) {
 		}
 	}
 	// …but never pre-checked: wider grants are a deliberate toggle.
-	for _, verb := range []string{"create_webhook", "list_webhook_events", "replay_webhook_event"} {
+	for _, verb := range []string{"create_webhook", "list_webhook_events", "replay_webhook_event", "streaming"} {
 		if strings.Contains(body, `value="`+verb+`" checked`) {
 			t.Errorf("verbs step: %s must not be pre-checked", verb)
 		}

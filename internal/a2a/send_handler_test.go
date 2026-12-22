@@ -633,3 +633,26 @@ func TestSendMessageHistoryLengthBoundsResponse(t *testing.T) {
 		t.Fatalf("error = %+v, want invalid params for a negative historyLength", resp.Error)
 	}
 }
+
+// Transition moves a todo to state, the store hook the streaming hub fans out from.
+func (f *sendFake) Transition(id, state string, result []byte) store.Todo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.todos[id]
+	if !ok {
+		return store.Todo{}
+	}
+	t.State = state
+	if result != nil {
+		t.Result = result
+	}
+	now := time.Now().UTC()
+	switch state {
+	case "claimed":
+		t.ClaimedAt = &now
+	case "done":
+		t.CompletedAt = &now
+	}
+	f.todos[id] = t
+	return t
+}
