@@ -616,6 +616,12 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **The 1.0 relay message carries the work item in a single text part.** kagent's harness runtime
+  accepts exactly one user text part, so the relay's two-part message (a summary text part plus a
+  data part) failed the task before the agent ever ran ("harness runtime accepts exactly one user
+  text part"). The 1.0 send now leads with the summary and carries the work-item JSON in the same
+  text part; the v0.3 dialect keeps its text-plus-data pair.
+
 - **A 1.0 relay's push config no longer carries a token member kagent refuses.** kagent's A2A
   push validation rejects a non-empty `token` on `taskPushNotificationConfig` ("push notification
   token is not supported; verify the signed JWT instead") and signs each delivery JWT itself, so
