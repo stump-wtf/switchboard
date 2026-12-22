@@ -389,3 +389,60 @@ func TestRelayConfig(t *testing.T) {
 		t.Setenv(tc.env, "")
 	}
 }
+
+// TestA2APushConfig pins SPEC-0019's operator settings: unset is each default, a valid value is
+// honoured, and a malformed, non-positive or over-ceiling value fails startup rather than silently
+// applying the default to a typo. Governing: SPEC-0019 REQ "Authenticated, Retried Delivery".
+func TestA2APushConfig(t *testing.T) {
+	for _, k := range []string{
+		"SWITCHBOARD_A2A_PUSH_QUEUE_SIZE", "SWITCHBOARD_A2A_PUSH_WORKERS",
+		"SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT", "SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS",
+		"SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE",
+	} {
+		t.Setenv(k, "")
+	}
+	def := FromEnv()
+	if def.A2APushQueueSize != DefaultA2APushQueueSize || def.A2APushWorkers != DefaultA2APushWorkers ||
+		def.A2APushAttemptTimeout != DefaultA2APushAttemptTimeout ||
+		def.A2APushMaxAttempts != DefaultA2APushMaxAttempts ||
+		def.A2APushRatePerMinute != DefaultA2APushRatePerMinute {
+		t.Fatalf("defaults = %d %d %s %d %d", def.A2APushQueueSize, def.A2APushWorkers,
+			def.A2APushAttemptTimeout, def.A2APushMaxAttempts, def.A2APushRatePerMinute)
+	}
+	for _, tc := range map[string]struct{ env, val string }{
+		"queue size": {"SWITCHBOARD_A2A_PUSH_QUEUE_SIZE", "2048"},
+		"workers":    {"SWITCHBOARD_A2A_PUSH_WORKERS", "3"},
+		"timeout":    {"SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT", "10s"},
+		"attempts":   {"SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "8"},
+		"rate":       {"SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE", "60"},
+	} {
+		t.Setenv(tc.env, tc.val)
+		cfg := FromEnv()
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%s=%s: Validate() = %v", tc.env, tc.val, err)
+		}
+	}
+	// The honoured values are the configured ones, not the defaults.
+	t.Setenv("SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "8")
+	if cfg := FromEnv(); cfg.A2APushMaxAttempts != 8 {
+		t.Fatalf("A2APushMaxAttempts = %d, want 8", cfg.A2APushMaxAttempts)
+	}
+	t.Setenv("SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "")
+	for _, tc := range map[string]struct{ env, val string }{
+		"zero queue":    {"SWITCHBOARD_A2A_PUSH_QUEUE_SIZE", "0"},
+		"negative":      {"SWITCHBOARD_A2A_PUSH_WORKERS", "-2"},
+		"garbage":       {"SWITCHBOARD_A2A_PUSH_QUEUE_SIZE", "many"},
+		"zero timeout":  {"SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT", "0s"},
+		"bad duration":  {"SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT", "5"},
+		"over ceiling":  {"SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "101"},
+		"zero attempts": {"SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "0"},
+		"garbage rate":  {"SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE", "fast"},
+	} {
+		t.Setenv(tc.env, tc.val)
+		err := FromEnv().Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.env) {
+			t.Errorf("%s=%s: Validate() = %v, want an error naming %s", tc.env, tc.val, err, tc.env)
+		}
+		t.Setenv(tc.env, "")
+	}
+}

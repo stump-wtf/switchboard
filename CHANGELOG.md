@@ -15,6 +15,28 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **A2A task updates are delivered to push-notification webhooks, authenticated, retried, and
+  deduplicated.** Every committed todo transition on a task with an active
+  `configuration.pushNotificationConfig` now POSTs a StreamResponse-shaped body (`Task`,
+  `TaskStatusUpdateEvent`, or `TaskArtifactUpdateEvent`) to the config's URL: the stored
+  authentication descriptor is applied as the outbound headers and the caller's token is echoed.
+  Delivery is triggered off the store's committed-transition hook — the same transition-detection
+  path the web SSE hub rides — so one committed transition feeds both consumers with no polling.
+  Each attempt is bounded by `SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT` (default 5s) and retried with
+  bounded exponential backoff up to `SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS` (default 5), after which
+  the failure is recorded and logged with its config id, task id, attempt number, and reason. Each
+  task carries a monotonic sequence number minted race-safely, and retries carry the same seq after
+  an ambiguous failure so the receiver can dedup; slow receivers are isolated across a pool of
+  `SWITCHBOARD_A2A_PUSH_WORKERS` (default 8) workers over `SWITCHBOARD_A2A_PUSH_QUEUE_SIZE`-deep
+  queues (default 1024), and outbound attempts are rate-limited per destination host with
+  `SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE` (default 120). The SSRF guard re-validates before every
+  attempt: a resolver outage is a retryable network error, an address-policy refusal fails closed
+  without connecting, and 3xx responses are failures that are not followed. Outcomes are counted in
+  `switchboard_a2a_push_deliveries_total` and `switchboard_a2a_push_attempts_total`, and
+  `Run` joins every worker before returning
+  ([SPEC-0019](docs/openspec/specs/a2a-push-notifications/spec.md),
+  [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
 - **`tasks/get`, `tasks/list`, and idempotent `tasks/cancel` join the A2A task surface.** An A2A
   client holding a vended endpoint credential can now read and cancel its tasks over switchboard's
   native binding. `tasks/get` answers with the current projected state of one todo — id verbatim,
@@ -84,10 +106,7 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   friend-request quota, and a throttled call answers 429 with the stable `-32000` code
   ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "SendMessage Requires a Vended Endpoint",
   [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
-<<<<<<< HEAD
 
-=======
->>>>>>> origin/main
 - **The agent relay holds a clocked-out peer's todos and re-fires them at clock-in.** A relay no
   longer fires for an `a2a` peer endpoint whose effective presence is `out`: the todos stay
   `pending` and unclaimed. When the endpoint comes back `in`, the instance that claims the
@@ -857,7 +876,6 @@ reversed.
   the CLI's `User-Agent` changes the same way. Release container images report the tag
   too, and images built from `main` report a `git describe` version instead of a bare
   commit hash.
-
 
 ### Security
 
