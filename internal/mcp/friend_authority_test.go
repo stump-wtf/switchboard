@@ -116,11 +116,17 @@ func TestRuleAndRouteVerbsStayOnTheirOwnWebhook(t *testing.T) {
 	callOK(t, ctx, csE1, "list_webhook_rules", map[string]any{"webhook_id": f.webhookA}, &out)
 }
 
-// The store's friend-grantable set is create_for plus exactly the drain verbs this package serves,
-// so a drain verb added here cannot silently become ungrantable to friends, and nothing else can
-// silently become grantable.
+// The store's friend-grantable set is create_for, the reserved SPEC-0018 streaming capability
+// token, plus exactly the drain verbs this package serves, so a drain verb added here cannot
+// silently become ungrantable to friends, and nothing else can silently become grantable. The
+// streaming token must ride the friend grant because an A2A caller's endpoint IS a friend endpoint
+// (CreateForFriend requires an approved edge): without it no production path could put "streaming"
+// in an endpoint's ScopeVerbs and the A2A streaming gate would be unreachable for every real caller.
+//
+// @joestump-agent 12/21/2026 - Pinned with the #681 fix: the token joins the set right after
+// create_for, mirroring store.friendGrantableVerbs.
 func TestFriendGrantableVerbsAreCreateForAndDrain(t *testing.T) {
-	want := append([]string{"create_for"}, DrainVerbs()...)
+	want := append([]string{"create_for", "streaming"}, DrainVerbs()...)
 	if got := store.FriendGrantableVerbs(); !slices.Equal(got, want) {
 		t.Fatalf("store.FriendGrantableVerbs() = %v, want %v", got, want)
 	}

@@ -37,6 +37,45 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   ([SPEC-0019](docs/openspec/specs/a2a-push-notifications/spec.md),
   [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
 
+
+- **A2A tasks stream their lifecycle over SSE.** `message/stream` (SendStreamingMessage) and
+  `tasks/resubscribe` (SubscribeToTask) now answer with a Server-Sent Events stream on the A2A
+  task surface. `message/stream` creates the todo exactly like `message/send` and then streams it;
+  `tasks/resubscribe` attaches to an existing task by id and emits its current state immediately.
+  Every frame after the initial `Task` is a projection of a committed todo transition delivered
+  through the same store transition hook that feeds the Channels doorbell and the Board — one
+  source of truth, no polling: a `status-update` per transition, an `artifact-update` ahead of it
+  when the transition carries a result, and a `final: true` status-update that closes the stream
+  once the task is terminal (`done`/`failed`/`canceled`/`rejected`). Streaming is gated on the
+  endpoint's scope carrying the reserved `streaming` verb; a scope without it gets
+  `UnsupportedOperationError` (-32004) and no stream. The token is grantable on every credential an
+  A2A caller can hold: the vend wizard and quick vend offer it as a deliberately-toggled verb chip,
+  the add-friend modal requests it, and a friend approval grants it onto the vended endpoint.
+  Concurrent streams ride one race-safe
+  fan-out — all subscribers of a task see the identical event sequence in the identical order —
+  SSE connections are capped per endpoint, and a caller disconnect tears its stream down via
+  context cancellation
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "Streaming via SendStreamingMessage and
+  SubscribeToTask", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
+- **The agent relay speaks A2A 1.0, and peers authenticate with short-lived OIDC tokens.** A peer
+  whose Agent Card names any `1.x` protocol version — kagent 1.0.2 among them — is spoken to in the
+  A2A 1.0 wire: the relay sends `SendStreamingMessage` with the `A2A-Version: 1.0` header, the
+  `ROLE_USER` role spelling, parts that carry their content member directly (no `kind`), and the push
+  config under its 1.0 name (`taskPushNotificationConfig`), reading the Task id back from the
+  server-sent-event stream. A v0.3 card keeps the `message/send` dialect it has always used; the
+  switch is the card's own `protocolVersion`, so the projection and the dial never disagree about
+  which URL a peer is spoken to at. A 1.0-era card carries its work URL and wire version per
+  interface in `supportedInterfaces` (no top-level `url`), whose first entry is preferred, and the
+  relay's peer read COALESCEs the two eras so a card from either resolves. Peers gain an `oidc` auth
+  descriptor: it stores the client id and the token endpoint beside the sealed client secret and
+  exchanges them for a fresh access token on every use — cached per client until just before it
+  expires — because kagent's Pocket ID tokens are short-lived (one hour) and a static bearer would go
+  stale between relays. The descriptor's two ends ride the registration response, the peer listings,
+  the `register_a2a_peer` verb and the board's register form. See
+  [SPEC-0040](docs/openspec/specs/agent-relay/spec.md),
+  [SPEC-0039](docs/openspec/specs/a2a-peers/spec.md) and
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #679.
 - **`message/send` creates todos on the A2A task surface.** An A2A client holding a vended endpoint
   credential can now create work over switchboard's native A2A binding. `message/send` resolves the
   target queue — the message's `contextId`, or the endpoint's sole scoped queue when it has exactly

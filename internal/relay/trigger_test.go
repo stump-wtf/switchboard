@@ -26,8 +26,11 @@ const endpointA = "33333333-3333-4333-8333-333333333333"
 // fakeTriggerStore is the slice of the store the trigger reads. peers maps an endpoint to its
 // card URL, or "" for an endpoint that is not a relay target; claimErr is what a claim answers.
 type fakeTriggerStore struct {
-	mu         sync.Mutex
-	peers      map[string]string
+	mu    sync.Mutex
+	peers map[string]string
+	// dialect maps an endpoint to the [protocolVersion, tenant] its cached card names (#679),
+	// empty when the card names neither.
+	dialect    map[string][2]string
 	claimErr   error
 	claims     []string // "endpoint/todo/owner"
 	releases   []string // "endpoint/todo/owner:summary"
@@ -59,7 +62,11 @@ func (f *fakeTriggerStore) RelayPeer(_ context.Context, endpointID string) (stor
 	if !ok || url == "" {
 		return store.RelayPeer{}, store.ErrNotFound
 	}
-	return store.RelayPeer{AgentID: peerA, URL: url}, nil
+	p := store.RelayPeer{AgentID: peerA, URL: url}
+	if d, ok := f.dialect[endpointID]; ok {
+		p.ProtocolVersion, p.Tenant = d[0], d[1]
+	}
+	return p, nil
 }
 
 func (f *fakeTriggerStore) ClaimTodoWith(_ context.Context, endpointID, id, owner string, o store.ClaimOpts) (store.Todo, store.ClaimedAttempt, error) {
@@ -99,7 +106,7 @@ type triggerHarness struct {
 
 func newTriggerHarness(t *testing.T, send func(context.Context, Relay, int) (int, error), mutate ...func(*Worker, *Trigger)) *triggerHarness {
 	t.Helper()
-	h := &triggerHarness{st: &fakeTriggerStore{peers: map[string]string{}}, sent: make(chan Relay, 64), m: &counters{relays: map[string]int64{}, attempts: map[string]int64{}},
+	h := &triggerHarness{st: &fakeTriggerStore{peers: map[string]string{}, dialect: map[string][2]string{}}, sent: make(chan Relay, 64), m: &counters{relays: map[string]int64{}, attempts: map[string]int64{}},
 		log: &bytes.Buffer{}}
 	w := New(Options{
 		Sender: &fakeSender{fn: func(ctx context.Context, r Relay, attempt int) (int, error) {
@@ -136,6 +143,34 @@ func (h *triggerHarness) addPeer(endpointID string) {
 	h.st.mu.Lock()
 	defer h.st.mu.Unlock()
 	h.st.peers[endpointID] = cardURL
+}
+
+// addPeerDialect seeds a peer whose cached card names a wire version and a tenant (#679), so the
+// trigger's claim carries them through to the Relay it hands the worker.
+func (h *triggerHarness) addPeerDialect(endpointID, version, tenant string) {
+	h.st.mu.Lock()
+	defer h.st.mu.Unlock()
+	h.st.peers[endpointID] = cardURL
+	h.st.dialect[endpointID] = [2]string{version, tenant}
+}
+
+// The relay carries the peer card's dialect through to the sender (#679): a 1.0-era peer's
+// protocol version and tenant ride the Relay the worker is handed, where the sender keys its wire
+// dialect off them.
+func TestTriggerCarriesTheV10Dialect(t *testing.T) {
+	h := newTriggerHarness(t, nil)
+	h.addPeerDialect(endpointA, "1.0", "kagent/review-qwen")
+	h.t.OnTodoReady(readyA2A(store.Todo{}), store.ReadyCreated)
+	r := h.waitSent(t)
+	if r.ProtocolVersion != "1.0" {
+		t.Errorf("relay protocol version = %q, want 1.0", r.ProtocolVersion)
+	}
+	if r.Tenant != "kagent/review-qwen" {
+		t.Errorf("relay tenant = %q, want kagent/review-qwen", r.Tenant)
+	}
+	if r.URL != cardURL {
+		t.Errorf("relay url = %q, want the card url", r.URL)
+	}
 }
 
 // waitSent returns the next relay the sender was handed.

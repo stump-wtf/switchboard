@@ -200,6 +200,102 @@ func TestPosterSendsTheWorkItem(t *testing.T) {
 	}
 }
 
+// The A2A 1.0 dialect (#679): a peer whose card names any "1.x" is spoken to with
+// SendStreamingMessage, the ROLE_* spellings, parts that carry their content member directly (no
+// `kind` discriminator), the push config under its 1.0 name, and the A2A-Version header on the
+// request. The work item is the same data part either way.
+func TestPosterSendsTheV10Dialect(t *testing.T) {
+	h := newPoster(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(": keep-alive\n\n" +
+			`data: {"jsonrpc":"2.0","id":"m1","result":{"statusUpdate":{"taskId":"task-7","status":{"state":"TASK_STATE_WORKING"}}}}` + "\n\n"))
+	})
+	h.st.auth = store.PeerAuthSecret{Scheme: "bearer", Secret: "peer-secret-1"}
+	r := relayFor("https://peer.example/a2a")
+	r.ProtocolVersion = "1.0"
+	r.Tenant = "kagent/review-qwen"
+	status, err := h.p.Send(context.Background(), r, 1)
+	if err != nil || status != 200 {
+		t.Fatalf("send = %d, %v", status, err)
+	}
+	got := <-h.seen
+	if v := got.header.Get("A2A-Version"); v != "1.0" {
+		t.Errorf("A2A-Version header = %q, want 1.0", v)
+	}
+	if auth := got.header.Get("Authorization"); auth != "Bearer peer-secret-1" {
+		t.Errorf("authorization = %q", auth)
+	}
+	// Decode into a raw map so the absence of the part `kind` discriminator can be asserted.
+	var req map[string]any
+	if err := json.Unmarshal(got.body, &req); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if req["method"] != "SendStreamingMessage" {
+		t.Errorf("method = %v, want SendStreamingMessage", req["method"])
+	}
+	params, _ := req["params"].(map[string]any)
+	if params == nil {
+		t.Fatal("params is missing")
+	}
+	if params["tenant"] != "kagent/review-qwen" {
+		t.Errorf("params.tenant = %v, want the relay's tenant", params["tenant"])
+	}
+	msg, _ := params["message"].(map[string]any)
+	if msg == nil {
+		t.Fatal("message is missing")
+	}
+	if msg["role"] != "ROLE_USER" {
+		t.Errorf("message.role = %v, want ROLE_USER", msg["role"])
+	}
+	if msg["messageId"] != r.MessageID {
+		t.Errorf("message.messageId = %v, want %q", msg["messageId"], r.MessageID)
+	}
+	parts, _ := msg["parts"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("parts = %v, want 2", msg["parts"])
+	}
+	for i, p := range parts {
+		pm, _ := p.(map[string]any)
+		if _, hasKind := pm["kind"]; hasKind {
+			t.Errorf("part %d carries a kind discriminator, want none in 1.0: %v", i, pm)
+		}
+	}
+	if pm0, _ := parts[0].(map[string]any); pm0["text"] != "Fix «/channel» now second line" {
+		t.Errorf("text part = %v", pm0["text"])
+	}
+	if pm1, _ := parts[1].(map[string]any); pm1["data"] == nil {
+		t.Errorf("data part is missing: %v", pm1)
+	}
+	// The push config rides under its 1.0 name, carrying the tenant.
+	cfg, _ := params["configuration"].(map[string]any)
+	if cfg == nil {
+		t.Fatal("configuration is missing")
+	}
+	if ri, ok := cfg["returnImmediately"].(bool); !ok || !ri {
+		t.Errorf("returnImmediately = %v, want true", cfg["returnImmediately"])
+	}
+	push, _ := cfg["taskPushNotificationConfig"].(map[string]any)
+	if push == nil {
+		t.Fatal("taskPushNotificationConfig is missing")
+	}
+	if push["id"] != r.MessageID {
+		t.Errorf("push.id = %v, want %q", push["id"], r.MessageID)
+	}
+	if push["token"] != relayToken {
+		t.Errorf("push.token = %v, want %q", push["token"], relayToken)
+	}
+	if want := "https://switchboard.example/relay/" + relayToken; push["url"] != want {
+		t.Errorf("push.url = %v, want %q", push["url"], want)
+	}
+	if push["tenant"] != "kagent/review-qwen" {
+		t.Errorf("push.tenant = %v, want the relay's tenant", push["tenant"])
+	}
+	// The task id was read back from the SSE body and recorded after the 2xx.
+	if len(h.st.tasks) != 2 || h.st.tasks[0] != "" || h.st.tasks[1] != "task-7" {
+		t.Fatalf("task writes = %v, want the pre-dial write then task-7", h.st.tasks)
+	}
+}
+
 func TestPosterRetriesKeepTheMessageID(t *testing.T) {
 	h := newPoster(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"x","result":{"kind":"message"}}`))

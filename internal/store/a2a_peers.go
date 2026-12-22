@@ -11,6 +11,9 @@ package store
 // Governing: ADR-0059 (external A2A agents register by agent card), SPEC-0039 REQ "Peer
 // Registration", REQ "Peer Auth Descriptor", REQ "Peer Health and Visibility" (the listing's
 // fields), REQ "Database Operation Standards".
+//
+// @joestump 12/21/2026 - Added the oidc auth descriptor (#679): the client id and token endpoint
+//   ride beside the sealed client secret through registration and the owner-scoped reads.
 
 import (
 	"context"
@@ -28,6 +31,10 @@ import (
 const (
 	PeerAuthSchemeBearer = "bearer"
 	PeerAuthSchemeAPIKey = "api_key"
+	// PeerAuthSchemeOIDC is the client-credentials scheme (#679): the descriptor carries the
+	// client id and the token endpoint beside the sealed client secret, and every use exchanges
+	// them for a fresh access token.
+	PeerAuthSchemeOIDC = "oidc"
 )
 
 // ErrInvalidPeerAuthDescriptor is an auth descriptor the store refuses to hold: an unknown scheme,
@@ -40,14 +47,20 @@ type PeerAuthInput struct {
 	Scheme string
 	Header string
 	Secret string
+	// ClientID and TokenURL are the oidc scheme's two ends (#679): the client id of the
+	// client-credentials grant and the token endpoint it is exchanged at.
+	ClientID string
+	TokenURL string
 }
 
 // PeerAuthSecret is a descriptor opened for use: the plaintext secret, for the one caller about to
 // dial the peer. It is never marshalled and never logged.
 type PeerAuthSecret struct {
-	Scheme string
-	Header string
-	Secret string
+	Scheme   string
+	Header   string
+	Secret   string
+	ClientID string
+	TokenURL string
 }
 
 // sealPeerAuth validates and seals a descriptor for storage. No descriptor ("" scheme) is nil, nil
@@ -61,15 +74,28 @@ func (s *Store) sealPeerAuth(in PeerAuthInput) (*PeerAuthDescriptor, error) {
 		}
 		return nil, nil
 	}
-	d := &PeerAuthDescriptor{Scheme: in.Scheme, Header: strings.TrimSpace(in.Header)}
+	d := &PeerAuthDescriptor{
+		Scheme:   in.Scheme,
+		Header:   strings.TrimSpace(in.Header),
+		ClientID: strings.TrimSpace(in.ClientID),
+		TokenURL: strings.TrimSpace(in.TokenURL),
+	}
 	switch in.Scheme {
 	case PeerAuthSchemeBearer:
 	case PeerAuthSchemeAPIKey:
 		if d.Header == "" {
 			return nil, fmt.Errorf("%w: an api_key descriptor requires a header name", ErrInvalidPeerAuthDescriptor)
 		}
+	case PeerAuthSchemeOIDC:
+		// The exchange needs both ends: the client id and the token endpoint it is posted to.
+		if d.ClientID == "" {
+			return nil, fmt.Errorf("%w: an oidc descriptor requires a client id", ErrInvalidPeerAuthDescriptor)
+		}
+		if d.TokenURL == "" {
+			return nil, fmt.Errorf("%w: an oidc descriptor requires a token url", ErrInvalidPeerAuthDescriptor)
+		}
 	default:
-		return nil, fmt.Errorf("%w: scheme must be bearer or api_key", ErrInvalidPeerAuthDescriptor)
+		return nil, fmt.Errorf("%w: scheme must be bearer, api_key or oidc", ErrInvalidPeerAuthDescriptor)
 	}
 	if in.Secret == "" {
 		return nil, fmt.Errorf("%w: a %s descriptor requires a secret", ErrInvalidPeerAuthDescriptor, in.Scheme)
@@ -185,9 +211,12 @@ type A2APeer struct {
 	// FetchedAt is when it was fetched (zero only on a row written outside registration).
 	FetchedAt *time.Time
 	// AuthScheme is the descriptor's scheme ("" when the peer has none); AuthHeader is the api_key
-	// header name.
-	AuthScheme string
-	AuthHeader string
+	// header name. AuthClientID and AuthTokenURL are the oidc scheme's two ends (#679), empty for
+	// the other schemes.
+	AuthScheme   string
+	AuthHeader   string
+	AuthClientID string
+	AuthTokenURL string
 	// Refresh is how the last refresh went: nil on a peer registered but never refreshed (the
 	// registration fetch is then the card's whole history).
 	Refresh *CardRefresh
@@ -241,13 +270,15 @@ const a2aPeerColumns = `e.id::text, ag.id::text, ag.name, e.slug, e.credential_p
 	NULLIF(ag.runtime_meta->'a2a'->>'fetched_at', '')::timestamptz,
 	COALESCE(ag.runtime_meta->'a2a'->'auth'->>'scheme', ''),
 	COALESCE(ag.runtime_meta->'a2a'->'auth'->>'header', ''),
+	COALESCE(ag.runtime_meta->'a2a'->'auth'->>'client_id', ''),
+	COALESCE(ag.runtime_meta->'a2a'->'auth'->>'token_url', ''),
 	ag.runtime_meta->'a2a'->'refresh', ` + relayHealthCols
 
 func scanA2APeer(row pgx.Row) (A2APeer, error) {
 	var p A2APeer
 	err := row.Scan(&p.EndpointID, &p.AgentID, &p.Name, &p.Slug, &p.CredentialPrefix, &p.ScopeQueues, &p.ScopeVerbs,
 		&p.State, &p.Transport, &p.CreatedAt, &p.Card, &p.SourceURL, &p.FetchedAt,
-		&p.AuthScheme, &p.AuthHeader, &p.Refresh,
+		&p.AuthScheme, &p.AuthHeader, &p.AuthClientID, &p.AuthTokenURL, &p.Refresh,
 		&p.Relay.LastRelayAt, &p.Relay.LastStatus, &p.Relay.LastError, &p.Relay.ConsecutiveFailures,
 		&p.Relay.DisabledReason, &p.Relay.DisabledAt)
 	if p.ScopeQueues == nil {
@@ -367,7 +398,10 @@ func (s *Store) OpenPeerAuth(ctx context.Context, endpointID string) (PeerAuthSe
 	if err != nil {
 		return PeerAuthSecret{}, err
 	}
-	return PeerAuthSecret{Scheme: p.AuthScheme, Header: p.AuthHeader, Secret: plaintext}, nil
+	return PeerAuthSecret{
+		Scheme: p.AuthScheme, Header: p.AuthHeader, Secret: plaintext,
+		ClientID: p.AuthClientID, TokenURL: p.AuthTokenURL,
+	}, nil
 }
 
 // PeerForRefresh is the refresher's peer read: scoped to the human when ownerHumanID is set, by

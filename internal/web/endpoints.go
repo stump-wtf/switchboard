@@ -39,15 +39,21 @@ type vendVerbOption struct {
 
 // vendVerbOptions builds the verb chips: the SPEC-0006 todo-drain surface starts checked (the core
 // scope an endpoint exists to carry), while the webhook self-management and event-history verbs
-// start unchecked so wider grants are always a deliberate toggle. The server re-validates the
-// submission. Governing: SPEC-0015 REQ "Endpoints View And Vend Wizard" (verbs step).
+// start unchecked so wider grants are always a deliberate toggle. The SPEC-0018 streaming
+// capability token rides at the end of the same list, also unchecked: an endpoint streams only
+// when its human ticks it (or a friend approval grants it). The server re-validates the
+// submission. Governing: SPEC-0015 REQ "Endpoints View And Vend Wizard" (verbs step),
+// SPEC-0018 REQ "Streaming via SendStreamingMessage and SubscribeToTask".
+//
+// @joestump-agent 12/21/2026 - StreamingVerbs joins the chips with the #681 fix, so a standalone
+// (non-friend) vend can carry the token the A2A streaming gate reads off ScopeVerbs.
 func vendVerbOptions() []vendVerbOption {
 	core := map[string]bool{}
 	for _, v := range mcp.DrainVerbs() {
 		core[v] = true
 	}
 	var opts []vendVerbOption
-	for _, v := range mcp.AllVerbs() {
+	for _, v := range append(mcp.AllVerbs(), mcp.StreamingVerbs()...) {
 		opts = append(opts, vendVerbOption{Name: v, Checked: core[v]})
 	}
 	return opts
