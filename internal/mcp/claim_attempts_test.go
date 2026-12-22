@@ -423,7 +423,7 @@ func attemptsDBSession(t *testing.T, ctx context.Context, st *store.Store, agent
 // REQ-5 and REQ-7 against Postgres, through the verbs.
 func TestAttemptsOverRealStore(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 	ep, cs := attemptsDBSession(t, ctx, f.st, f.agentA1, "attempts-a-12121212", false)

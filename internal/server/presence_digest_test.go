@@ -64,7 +64,7 @@ func newDigestFixture(t *testing.T, opts ...digestInstanceOpt) (context.Context,
 	if dsn == "" {
 		t.Skip("set SWITCHBOARD_TEST_DATABASE_URL to run the digest tests")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	t.Cleanup(cancel)
 	if err := testdb.Create(ctx, dsn, digestTestDB); err != nil {
 		t.Fatalf("create digest test database: %v", err)
@@ -127,6 +127,12 @@ type digestInstance struct {
 type digestInstanceOpt struct {
 	configure func(*http.Server)
 	record    bool
+	// keepAlive overrides the stream's keep-alive comment gap (default 15s). A test that games the
+	// socket's write deadline needs the two to cooperate: a tick that fires after the deadline has
+	// passed fails, and the failed tick is what takes the connection — and with it the session —
+	// down, so the gap has to be wide enough that no tick lands between the deadline passing and
+	// the write the test is about.
+	keepAlive time.Duration
 }
 
 // lockedBuffer is a goroutine-safe bytes.Buffer for a recording slog handler.
@@ -150,7 +156,7 @@ func (b *lockedBuffer) String() string {
 // waitLog blocks until want appears in the instance's recorded log, or fails the test.
 func (in *digestInstance) waitLog(t *testing.T, want string) string {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		if out := in.logs.String(); strings.Contains(out, want) {
 			return out
@@ -186,6 +192,9 @@ func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture, opts
 	for _, o := range opts {
 		if o.configure != nil {
 			o.configure(ts.Config)
+		}
+		if o.keepAlive > 0 {
+			h.SetStreamKeepAlive(o.keepAlive)
 		}
 	}
 	ts.Start()
@@ -266,7 +275,7 @@ func newDigestInstance(t *testing.T, ctx context.Context, f *digestFixture, opts
 	// its presence loaded before anything is written. A digest written before the transport has
 	// registered the stream would fail and, being at-most-once, never be retried — so the test
 	// settles before it starts rather than racing that registration.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for !slices.Contains(h.Receivers(), f.ep) {
 		if time.Now().After(deadline) {
 			t.Fatal("the session never registered on this instance")
@@ -335,14 +344,14 @@ func (w *transitionWatcher) transitions() []string {
 // waitSeen blocks until the endpoint's presence_seen is want.
 func waitSeen(t *testing.T, ctx context.Context, st *store.Store, ep, want string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for {
 		p, err := st.EndpointPresence(ctx, ep)
 		if err == nil && p.Seen == want {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("presence_seen = %q (%v) after 10s, want %q", p.Seen, err, want)
+			t.Fatalf("presence_seen = %q (%v) after 60s, want %q", p.Seen, err, want)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -360,7 +369,7 @@ func expectDigestFrame(t *testing.T, name string, frames <-chan frame, pending s
 		if _, has := m["todo_id"]; has {
 			t.Fatalf("%s received a digest naming a todo: %v", name, m)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatalf("%s: no digest arrived", name)
 	}
 }

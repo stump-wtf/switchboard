@@ -278,7 +278,7 @@ func approveFriend(t *testing.T, ctx context.Context, st *store.Store, edgeID, t
 // Governing: SPEC-0001 REQ "Deterministic Route Fan-Out (Token-Free)", ADR-0022.
 func TestAddWebhookRouteToOwnEndpointFansOut(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 	cs := routeSession(t, ctx, f.st, f.slugA1, f.tokenA1)
@@ -358,7 +358,7 @@ func TestAddWebhookRouteToOwnEndpointFansOut(t *testing.T) {
 // Revocable, Non-Transitive Edges" (a pending edge grants nothing; revocation is terminal).
 func TestAddWebhookRouteCrossHumanRequiresApprovedFriendEdge(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 	cs := routeSession(t, ctx, f.st, f.slugA1, f.tokenA1)
@@ -415,7 +415,7 @@ func TestAddWebhookRouteCrossHumanRequiresApprovedFriendEdge(t *testing.T) {
 // enforced at resolve time. Governing: ADR-0022, SPEC-0007 REQ "Instant, Total Revocation".
 func TestResolveWebhookTargetsDropsRevokedEndpoint(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 
@@ -448,7 +448,7 @@ func TestResolveWebhookTargetsDropsRevokedEndpoint(t *testing.T) {
 // the whole suite; this locks it. Governing: ADR-0022, SPEC-0007 REQ "Instant, Total Revocation".
 func TestResolveWebhookTargetsDropsExpiredEndpoint(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 
@@ -492,7 +492,7 @@ func TestResolveWebhookTargetsDropsExpiredEndpoint(t *testing.T) {
 // REQ "Per-Direction, Revocable, Non-Transitive Edges".
 func TestResolveWebhookTargetsDropsNonApprovedFriendEdge(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 
@@ -525,7 +525,7 @@ func TestResolveWebhookTargetsDropsNonApprovedFriendEdge(t *testing.T) {
 // Non-Transitive Edges".
 func TestAddWebhookRouteWrongDirectionEdgeForbidden(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 	cs := routeSession(t, ctx, f.st, f.slugA1, f.tokenA1)
@@ -558,7 +558,7 @@ func TestAddWebhookRouteWrongDirectionEdgeForbidden(t *testing.T) {
 // SPEC-0006 REQ "Structured Output and Stable Error Shape".
 func TestWebhookRouteOnUnownedWebhookIsIndistinguishableFromUnknown(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 	cs := routeSession(t, ctx, f.st, f.slugA1, f.tokenA1)
@@ -596,7 +596,7 @@ func TestWebhookRouteOnUnownedWebhookIsIndistinguishableFromUnknown(t *testing.T
 // The refusal is not_found (same non-leaking shape as above) and B's route survives untouched.
 func TestRemoveWebhookRouteOnUnownedWebhookLeavesItIntact(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 	cs := routeSession(t, ctx, f.st, f.slugA1, f.tokenA1)
@@ -622,7 +622,7 @@ func TestRemoveWebhookRouteOnUnownedWebhookLeavesItIntact(t *testing.T) {
 // after a timeout must not get a conflict or a duplicate target.
 func TestAddWebhookRouteIsIdempotent(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 	cs := routeSession(t, ctx, f.st, f.slugA1, f.tokenA1)
@@ -661,7 +661,7 @@ func TestAddWebhookRouteIsIdempotent(t *testing.T) {
 // Governing: ADR-0022.
 func TestAddWebhookRouteToUnknownTargetIsIndistinguishableFromUnfriended(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 	cs := routeSession(t, ctx, f.st, f.slugA1, f.tokenA1)
@@ -685,7 +685,7 @@ func TestAddWebhookRouteToUnknownTargetIsIndistinguishableFromUnfriended(t *test
 // Boundary", SPEC-0014 REQ "Agent Tool Surface over MCP".
 func TestWebhookRouteVerbsScopeGated(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 

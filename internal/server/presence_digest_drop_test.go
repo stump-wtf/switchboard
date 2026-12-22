@@ -19,11 +19,20 @@ import (
 
 func TestDigestWriteFailureIsLoggedDroppedAndLeftForTheSweep(t *testing.T) {
 	// streamWriteDeadline is how long the stream's socket accepts writes. The session opens well
-	// inside it; the digest is written after it has passed.
-	const streamWriteDeadline = 1500 * time.Millisecond
+	// inside it; the digest is written after it has passed. The window has to cover the whole slow
+	// fixture setup — the out-transition and the backlog seed each write to the stream, and under a
+	// loaded CI runner those landed tens of seconds in. The keep-alive gap has to be wide enough
+	// that no tick lands between the deadline passing and the clock-in write: a tick that fires
+	// after the deadline fails, and that failed tick is what takes the connection — and with it
+	// the session — down, leaving the clock-in with no session to write to. 30s covers the
+	// observed setup span; the 90s gap keeps the first tick past every observed clock-in, and the
+	// digest write at clock-in is still the first write after the deadline has passed, which is
+	// the path under test.
+	const streamWriteDeadline = 30 * time.Second
 	ctx, f, a := newDigestFixture(t, digestInstanceOpt{
 		configure: func(cfg *http.Server) { cfg.WriteTimeout = streamWriteDeadline },
 		record:    true,
+		keepAlive: 90 * time.Second,
 	})
 
 	// Out, then a todo lands while out.
