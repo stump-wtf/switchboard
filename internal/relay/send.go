@@ -115,6 +115,11 @@ type dataPart struct {
 //
 //	one ("push notification token is not supported; verify the signed JWT instead") and signs each
 //	delivery JWT itself, while the callback token already rides the URL path.
+//
+// @joestump 12/22/2026 - The 1.0 message carries the work item in the same single text part as the
+//
+//	summary: kagent's harness runtime accepts exactly one user text part, so a second data part
+//	failed the task before the agent ever ran.
 func buildSendRequest(r Relay, callbackURL string, attempt int, now time.Time) (*a2a.SendRequest, error) {
 	wi, ok := r.Work.(WorkItem)
 	if !ok {
@@ -143,6 +148,8 @@ func buildSendRequest(r Relay, callbackURL string, attempt int, now time.Time) (
 		// 1.0: the send returns immediately with the task it created, and the peer's task-state
 		// frames ride the push config back to the callback route. The message carries no contextId
 		// of its own: a 1.0 peer opens its conversation and names the context in what it answers.
+		// kagent's harness runtime accepts exactly one user text part, so the work item rides in
+		// the same text part as the summary rather than a second data part.
 		yes := true
 		return &a2a.SendRequest{
 			JSONRPC: "2.0", ID: r.MessageID, Method: a2a.MethodSendStreamingMessage,
@@ -151,8 +158,7 @@ func buildSendRequest(r Relay, callbackURL string, attempt int, now time.Time) (
 				Message: a2a.Message{
 					Role: a2a.RoleUserV10, MessageID: r.MessageID,
 					Parts: []a2a.Part{
-						{Text: data.Summary},
-						{Data: encoded},
+						{Text: data.Summary + "\n\n" + string(encoded)},
 					},
 				},
 				Configuration: &a2a.SendConfiguration{
