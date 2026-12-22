@@ -255,8 +255,9 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		mcp:         mcph,
 		// The A2A task surface (ADR-0021, SPEC-0018) authenticates against the SAME vended-endpoint
 		// credential the MCP surface uses — *store.Store satisfies both EndpointStore interfaces, so an
-		// A2A call and an MCP call resolve a credential identically.
-		a2a:     a2a.New(st, log),
+		// A2A call and an MCP call resolve a credential identically. Its method handlers are registered
+		// here, at wiring time, over the foundation's stubs.
+		a2a:     newA2ASurface(st, log, cfg, hookValidator),
 		oauth:   oauthsrv.New(st, cfg.BaseURL, log),
 		friends: newFriendIntake(st, authr, log),
 		metrics: mtr,
@@ -1105,6 +1106,19 @@ func newPeerGuard(cfg config.Config, log *slog.Logger) *push.Validator {
 		push.WithAllowCIDRs(allow...),
 		push.WithOwnListenAddrs(cfg.Addr),
 	)
+}
+
+// newA2ASurface builds the A2A JSON-RPC task surface (ADR-0021, SPEC-0018) and registers its method
+// handlers over the foundation's stubs. The SendMessage handler rides the store's create_for
+// backend with the notify-hook SSRF guard validating any push config the request carries, under the
+// per-endpoint task-creation limiter sized by SWITCHBOARD_A2A_SEND_RPS / SWITCHBOARD_A2A_SEND_BURST.
+// Governing: SPEC-0018 REQ "SendMessage Requires a Vended Endpoint", REQ "Task-Creation Volume Rate
+// Limiting".
+func newA2ASurface(st *store.Store, log *slog.Logger, cfg config.Config, pushGuard *push.Validator) *a2a.Handler {
+	h := a2a.New(st, log)
+	h.Register(a2a.MethodSendMessage,
+		a2a.NewSendMessageHandler(st, log, pushGuard, a2a.NewSendLimiter(cfg.A2ASendLimiterBounds())))
+	return h
 }
 
 // newPeerRefresher builds the card refresher from the operator's configuration: the same guarded
