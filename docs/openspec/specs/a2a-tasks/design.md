@@ -220,8 +220,11 @@ stateDiagram-v2
 
 ## Open Questions
 
-- **Exact rate-limit defaults.** Bucket size and refill rate for the per-endpoint `SendMessage` limiter
-  are not fixed by this design; they need an operational starting point plus room to tune.
+- ~~**Exact rate-limit defaults.**~~ Decided with the #60 implementation: the per-endpoint
+  `SendMessage` limiter defaults to a burst of 20 todos and a refill of 1 todo/second — conservative
+  for handing work to a human's queue, with room for a busy, already-approved peer to raise both. Both
+  are operator settings: `SWITCHBOARD_A2A_SEND_BURST` and `SWITCHBOARD_A2A_SEND_RPS`; a malformed value
+  fails startup.
 - **`input-required`/`auth-required` timeout policy.** How long a todo may sit in an interrupt state
   before switchboard gives up and transitions it to `failed` (or leaves it interrupted indefinitely) is
   addressed by [ADR-0046](../../adrs/ADR-0046-interrupt-lease-ttl.md) (**proposed**): a 24h deadline by
@@ -230,6 +233,9 @@ stateDiagram-v2
 - **Cursor implementation for `ListTasks`.** Whether the pagination cursor is an opaque encoded offset,
   a keyset on `(created_at, id)`, or something else is an implementation detail to settle during coding,
   not an architectural choice this design needs to pin down.
-- **Cross-protocol dedup key parity.** Whether A2A's `SendMessage` should accept/require an idempotency
-  key in the same shape MCP's `create_for` does, or derive one from A2A's own `messageId`, needs a
-  decision before implementation.
+- ~~**Cross-protocol dedup key parity.**~~ Decided with the #60 implementation: `SendMessage` derives
+  its idempotency key from the A2A message's own `messageId` — the agent relay already keeps one message
+  id stable across a relay's attempts, so a retried handoff dedups against the first attempt without the
+  caller carrying a separate key. An absent `messageId` opts out of dedup entirely, matching
+  `create_for`'s empty-key behavior; `CreateForFriend` namespaces the key by friendship, so two friends
+  granted the same queue never collide in the dedup namespace.

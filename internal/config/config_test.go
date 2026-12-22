@@ -264,6 +264,53 @@ func TestWebhookRateLimitSettings(t *testing.T) {
 	}
 }
 
+// TestA2ASendRateLimitSettings pins SPEC-0018's per-endpoint SendMessage limiter settings: unset
+// keeps the documented defaults (1 todo/s, burst 20), a positive override is applied, and a
+// zero/negative/malformed value fails startup naming the variable rather than silently defaulting a
+// typo — a zero bucket would throttle every task creation.
+func TestA2ASendRateLimitSettings(t *testing.T) {
+	t.Setenv("SWITCHBOARD_A2A_SEND_RPS", "")
+	t.Setenv("SWITCHBOARD_A2A_SEND_BURST", "")
+	cfg := FromEnv()
+	if cfg.A2ASendRPS != DefaultA2ASendRPS || cfg.A2ASendBurst != DefaultA2ASendBurst {
+		t.Fatalf("defaults: got %d/%d, want %d/%d", cfg.A2ASendRPS, cfg.A2ASendBurst, DefaultA2ASendRPS, DefaultA2ASendBurst)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("defaults must validate: %v", err)
+	}
+	if rps, burst := cfg.A2ASendLimiterBounds(); rps != DefaultA2ASendRPS || burst != DefaultA2ASendBurst {
+		t.Fatalf("A2ASendLimiterBounds: got %v/%v, want %d/%d", rps, burst, DefaultA2ASendRPS, DefaultA2ASendBurst)
+	}
+
+	t.Setenv("SWITCHBOARD_A2A_SEND_RPS", " 5 ")
+	t.Setenv("SWITCHBOARD_A2A_SEND_BURST", "50")
+	cfg = FromEnv()
+	if cfg.A2ASendRPS != 5 || cfg.A2ASendBurst != 50 {
+		t.Fatalf("override: got %d/%d, want 5/50", cfg.A2ASendRPS, cfg.A2ASendBurst)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("override must validate: %v", err)
+	}
+	if rps, burst := cfg.A2ASendLimiterBounds(); rps != 5 || burst != 50 {
+		t.Fatalf("A2ASendLimiterBounds: got %v/%v, want 5/50", rps, burst)
+	}
+
+	for _, key := range []string{"SWITCHBOARD_A2A_SEND_RPS", "SWITCHBOARD_A2A_SEND_BURST"} {
+		other := "SWITCHBOARD_A2A_SEND_BURST"
+		if key == "SWITCHBOARD_A2A_SEND_BURST" {
+			other = "SWITCHBOARD_A2A_SEND_RPS"
+		}
+		for _, bad := range []string{"0", "-1", "ten", "1.5"} {
+			t.Setenv(key, bad)
+			t.Setenv(other, "")
+			err := FromEnv().Validate()
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("%s=%q: Validate() = %v, want an error naming %s", key, bad, err, key)
+			}
+		}
+	}
+}
+
 // TestProviderReadAllowedOrigins pins #614's operator bound: unset means no restriction (so a stored
 // provider address changes no behavior on its own), a valid list parses into origins, and a malformed
 // entry fails startup naming the variable — a typo in a security-relevant allowlist must not silently
