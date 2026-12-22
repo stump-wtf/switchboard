@@ -619,6 +619,13 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **A 1.0 relay's push config no longer carries a token member kagent refuses.** kagent's A2A
+  push validation rejects a non-empty `token` on `taskPushNotificationConfig` ("push notification
+  token is not supported; verify the signed JWT instead") and signs each delivery JWT itself, so
+  a relay to a kagent peer answered 2xx at the HTTP level while the SSE stream carried the
+  rejection and no task was ever created. The 1.0 push config now omits the member — the callback
+  token already rides the URL path (`/relay/<token>`) — while the v0.3 dialect keeps it.
+
 - **A presence write that lands while its endpoint is being evaluated is no longer dropped.** The
   evaluator ran one evaluation per endpoint at a time and discarded a second notification that
   arrived mid-evaluation, so a quick second write (a clock-out cleared straight away) was not
