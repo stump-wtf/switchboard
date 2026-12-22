@@ -84,6 +84,11 @@ type AuthEndpoint struct {
 	// (EndpointDefaultLease), so an edit applies to the next claim, not the next session.
 	// Governing: ADR-0043.
 	DefaultLeaseTTLSeconds *int
+	// PersonaID is the persona the endpoint is scoped to ("" = an agent-level endpoint). It lets a
+	// call resolve the persona whose Agent Card answers for the endpoint — the card projection the
+	// A2A push-config capability gate reads (SPEC-0019 REQ "Capability Gate") — without a second
+	// lookup by join.
+	PersonaID string
 }
 
 // CreateAgent registers an agent owned by a human.
@@ -828,13 +833,14 @@ func (s *Store) EndpointByCredHash(ctx context.Context, credHash string) (AuthEn
 	var a AuthEndpoint
 	err := s.pool.QueryRow(ctx, `
 		SELECT e.id::text, e.agent_id::text, ag.name, ag.owner_human_id::text, e.slug, e.scope_queues, e.scope_verbs,
-		       e.webhook_max, e.webhook_source_types, e.webhook_queues, e.default_lease_ttl_seconds
+		       e.webhook_max, e.webhook_source_types, e.webhook_queues, e.default_lease_ttl_seconds,
+		       COALESCE(e.persona_id::text, '')
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
 		WHERE e.credential_hash = $1 AND e.state = 'active'
 		  AND (e.expires_at IS NULL OR e.expires_at > now())`,
 		credHash,
 	).Scan(&a.ID, &a.AgentID, &a.AgentName, &a.OwnerHumanID, &a.Slug, &a.ScopeQueues, &a.ScopeVerbs,
-		&a.WebhookMax, &a.WebhookSourceTypes, &a.WebhookQueues, &a.DefaultLeaseTTLSeconds)
+		&a.WebhookMax, &a.WebhookSourceTypes, &a.WebhookQueues, &a.DefaultLeaseTTLSeconds, &a.PersonaID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AuthEndpoint{}, ErrNotFound
 	}
