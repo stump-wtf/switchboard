@@ -116,9 +116,15 @@ func (s *Store) CreatePushConfig(ctx context.Context, endpointID, taskID, url, t
 
 // GetPushConfig returns a single config by id scoped to its task: the task_id guard is the scoping
 // check so a caller cannot read a config for a task outside the id/task pair it presents. An id that
-// matches no row (or a mismatched task) returns ErrNotFound with no detail leaked.
-// Governing: SPEC-0019 REQ "PushNotificationConfig CRUD" (scoped to the caller's own tasks).
+// matches no row (or a mismatched task) returns ErrNotFound with no detail leaked. A malformed (non-
+// UUID) id is ErrNotFound too, via isUUID, rather than a Postgres 22P02 cast error that would
+// surface as an internal error and tell "malformed" apart from "not yours" — the same posture
+// notify_hooks.go takes for its hook ids. Governing: SPEC-0019 REQ "PushNotificationConfig CRUD"
+// (scoped to the caller's own tasks).
 func (s *Store) GetPushConfig(ctx context.Context, id, taskID string) (PushConfig, error) {
+	if !isUUID(id) {
+		return PushConfig{}, ErrNotFound
+	}
 	ctx, cancel := context.WithTimeout(ctx, pushConfigTimeout)
 	defer cancel()
 
@@ -165,6 +171,8 @@ func (s *Store) ListPushConfigs(ctx context.Context, taskID string) ([]PushConfi
 // DeletePushConfig tears down a config scoped to its task, and is idempotent: deleting an id that
 // matches no row (already deleted, or never existed) returns nil, not ErrNotFound — matching
 // DeleteTaskPushNotificationConfig's required idempotency. The task_id guard is the scoping check.
+// A malformed (non-UUID) id is the same idempotent no-op: it matches no row, so the delete succeeds
+// without appending an audit entry, rather than tripping a Postgres 22P02 cast error.
 //
 // The DELETE and its 'deleted' audit row commit in one transaction; the audit row records the
 // webhook target as it was at delete time, so the trail outlives the config row. A no-op delete
@@ -186,16 +194,20 @@ func (s *Store) DeletePushConfig(ctx context.Context, endpointID, id, taskID str
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var deletedURL string
-	err = tx.QueryRow(ctx,
-		`DELETE FROM push_notification_configs WHERE id = $1 AND task_id = $2 RETURNING url`,
-		id, taskID).Scan(&deletedURL)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("store: delete push config: %w", err)
+	var found bool
+	if isUUID(id) {
+		err = tx.QueryRow(ctx,
+			`DELETE FROM push_notification_configs WHERE id = $1 AND task_id = $2 RETURNING url`,
+			id, taskID).Scan(&deletedURL)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("store: delete push config: %w", err)
+		}
+		found = err == nil
 	}
 
 	// Only a delete that actually removed a row appends an audit entry; the idempotent repeat finds
 	// nothing left to record.
-	if err == nil {
+	if found {
 		if err := appendPushConfigAudit(ctx, tx, id, taskID, "deleted", endpointID, deletedURL); err != nil {
 			return err
 		}
