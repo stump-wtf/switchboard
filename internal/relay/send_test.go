@@ -281,8 +281,10 @@ func TestPosterSendsTheV10Dialect(t *testing.T) {
 	if push["id"] != r.MessageID {
 		t.Errorf("push.id = %v, want %q", push["id"], r.MessageID)
 	}
-	if push["token"] != relayToken {
-		t.Errorf("push.token = %v, want %q", push["token"], relayToken)
+	// kagent refuses a non-empty token member and signs each delivery JWT itself; the callback
+	// token rides the URL path instead, so the member is omitted in the 1.0 dialect.
+	if tok, has := push["token"]; has {
+		t.Errorf("push.token = %v, want the member omitted in 1.0", tok)
 	}
 	if want := "https://switchboard.example/relay/" + relayToken; push["url"] != want {
 		t.Errorf("push.url = %v, want %q", push["url"], want)
