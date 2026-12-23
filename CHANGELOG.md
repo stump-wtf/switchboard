@@ -13,6 +13,16 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ## [Unreleased]
 
+### Changed
+
+- **The oldest-pending queue gauge names its owner.** `switchboard_queue_oldest_pending_seconds` now carries an
+  `endpoint` label (the owning agent's name) alongside `queue`, one zero-filled series per `(queue, endpoint)`
+  pair. A queue name is a global namespace, so more than one endpoint can hold a queue called `reviews` or
+  `inbox`; the old aggregate age could not say whose stall it was, and a watcher reading it either restarted the
+  wrong worker or refused while the item aged. Endpoint names are bounded by the same kind of label limiter as
+  queues, and endpoint ids and slugs never become labels. `switchboard_queue_todos{queue,state}` is unchanged
+  and still fleet-wide per queue.
+
 ### Added
 
 - **A2A push-notification configs are manageable over the task surface.** The four

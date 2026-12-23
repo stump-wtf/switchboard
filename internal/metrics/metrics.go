@@ -116,6 +116,9 @@ type Options struct {
 	// WebhookCap is the same bound for the webhook label on routing decisions. Zero means
 	// DefaultLabelCap.
 	WebhookCap int
+	// EndpointCap bounds the endpoint label on queue liveness (the owning agent's name). Zero
+	// means DefaultLabelCap.
+	EndpointCap int
 	// Log receives exposition errors from the scrape handler. Nil discards them.
 	Log *slog.Logger
 }
@@ -125,8 +128,9 @@ type Metrics struct {
 	reg *prometheus.Registry
 	log *slog.Logger
 
-	queues   *labelLimiter
-	webhooks *labelLimiter
+	queues    *labelLimiter
+	webhooks  *labelLimiter
+	endpoints *labelLimiter
 
 	// REQ-3 lifecycle counters.
 	todosCreated   *prometheus.CounterVec
@@ -181,8 +185,9 @@ func New(opts Options) *Metrics {
 		log: opts.Log,
 		// The reserved quarantine queue never folds into Other: the liveness alert excludes it by
 		// name (SPEC-0026 REQ-11).
-		queues:   newLabelLimiter(opts.QueueCap, store.QueueQuarantine),
-		webhooks: newLabelLimiter(opts.WebhookCap),
+		queues:    newLabelLimiter(opts.QueueCap, store.QueueQuarantine),
+		webhooks:  newLabelLimiter(opts.WebhookCap),
+		endpoints: newLabelLimiter(opts.EndpointCap),
 		// The reject ledger has no Prometheus vector of its own: the family is collected from the
 		// ledger at scrape time, so the card and /metrics read one counter, not two that can drift.
 		preIntakeRejects: newRejectLedger(),
@@ -318,6 +323,17 @@ func (m *Metrics) QueueLabel(queue string) string {
 		return Other
 	}
 	return m.queues.label(queue)
+}
+
+// EndpointLabel maps an owning agent's name to the label value it reports under on
+// switchboard_queue_oldest_pending_seconds. The bounded value is the agent name (not an endpoint
+// id or slug, which are not bounded and not what an operator restarts); a name past the cap reads
+// __other__. A nil receiver returns Other.
+func (m *Metrics) EndpointLabel(endpoint string) string {
+	if m == nil {
+		return Other
+	}
+	return m.endpoints.label(endpoint)
 }
 
 // webhookLabel is QueueLabel's twin for the webhook dimension of routing decisions.

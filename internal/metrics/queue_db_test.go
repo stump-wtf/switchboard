@@ -142,28 +142,74 @@ func TestQueueLivenessIncidentScrape(t *testing.T) {
 	got := scrapeQueueText(t, m)
 
 	want := map[string]string{
-		`switchboard_queue_todos{queue="forge",state="pending"}`:         strconv.Itoa(pending),
-		`switchboard_queue_todos{queue="forge",state="claimed"}`:         "0",
-		`switchboard_queue_todos{queue="forge",state="done"}`:            "0",
-		`switchboard_queue_todos{queue="forge",state="failed"}`:          "0",
-		`switchboard_queue_todos{queue="deploys",state="pending"}`:       "0",
-		`switchboard_queue_todos{queue="deploys",state="claimed"}`:       "0",
-		`switchboard_queue_todos{queue="deploys",state="done"}`:          "0",
-		`switchboard_queue_todos{queue="deploys",state="failed"}`:        "0",
-		`switchboard_queue_oldest_pending_seconds{queue="deploys"}`:      "0",
-		`switchboard_metrics_collection_errors_total{collector="queue"}`: "0",
+		`switchboard_queue_todos{queue="forge",state="pending"}`:                        strconv.Itoa(pending),
+		`switchboard_queue_todos{queue="forge",state="claimed"}`:                        "0",
+		`switchboard_queue_todos{queue="forge",state="done"}`:                           "0",
+		`switchboard_queue_todos{queue="forge",state="failed"}`:                         "0",
+		`switchboard_queue_todos{queue="deploys",state="pending"}`:                      "0",
+		`switchboard_queue_todos{queue="deploys",state="claimed"}`:                      "0",
+		`switchboard_queue_todos{queue="deploys",state="done"}`:                         "0",
+		`switchboard_queue_todos{queue="deploys",state="failed"}`:                       "0",
+		`switchboard_queue_oldest_pending_seconds{endpoint="incident",queue="deploys"}`: "0",
+		`switchboard_metrics_collection_errors_total{collector="queue"}`:                "0",
 	}
 	for series, v := range want {
 		if got[series] != v {
 			t.Errorf("scrape: %s = %q, want %q", series, got[series], v)
 		}
 	}
-	age, err := strconv.ParseFloat(got[`switchboard_queue_oldest_pending_seconds{queue="forge"}`], 64)
+	age, err := strconv.ParseFloat(got[`switchboard_queue_oldest_pending_seconds{endpoint="incident",queue="forge"}`], 64)
 	if err != nil {
 		t.Fatalf("forge oldest pending: %v", err)
 	}
 	if age < 20*3600 {
 		t.Errorf("forge oldest pending = %.0fs, want >= 20h (the backdated head)", age)
+	}
+}
+
+// The reviews ambiguity, pinned against the real store: two agents' endpoints both hold a queue
+// called `reviews`; one endpoint's oldest pending todo is hours old and the other's is fresh, and a
+// third scoped endpoint has none. Each endpoint gets its own series, so the stale one is the only
+// owner a watcher restarts.
+// Governing: SPEC-0023 REQ-2 (owner attribution); REQ-5 (Cardinality).
+func TestQueueLivenessOldestIsAttributedToOwningEndpoint(t *testing.T) {
+	st, pool, ctx := queueTestStore(t)
+	vossEP := queueSeedEndpoint(t, st, ctx, "voss", "reviews")
+	rivetEP := queueSeedEndpoint(t, st, ctx, "rivet", "reviews")
+	queueSeedEndpoint(t, st, ctx, "hailey", "reviews")
+
+	stale, _, err := st.CreateTodo(ctx, store.CreateTodoParams{EndpointID: vossEP, Queue: "reviews",
+		Title: "stale", IdempotencyKey: "reviews-stale"})
+	if err != nil {
+		t.Fatalf("create stale todo: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE todos SET created_at = now() - interval '3 hours' WHERE id = $1`, stale.ID); err != nil {
+		t.Fatalf("backdate stale todo: %v", err)
+	}
+	if _, _, err := st.CreateTodo(ctx, store.CreateTodoParams{EndpointID: rivetEP, Queue: "reviews",
+		Title: "fresh", IdempotencyKey: "reviews-fresh"}); err != nil {
+		t.Fatalf("create fresh todo: %v", err)
+	}
+
+	m := New(Options{})
+	m.RegisterQueueStats(st)
+	got := scrapeQueueText(t, m)
+
+	if v := got[`switchboard_queue_todos{queue="reviews",state="pending"}`]; v != "2" {
+		t.Errorf("reviews pending = %q, want 2 (fleet-wide count)", v)
+	}
+	vossAge, err := strconv.ParseFloat(got[`switchboard_queue_oldest_pending_seconds{endpoint="voss",queue="reviews"}`], 64)
+	if err != nil || vossAge < 3*3600 {
+		t.Errorf("voss reviews oldest = %q, want >= 3h", got[`switchboard_queue_oldest_pending_seconds{endpoint="voss",queue="reviews"}`])
+	}
+	if v := got[`switchboard_queue_oldest_pending_seconds{endpoint="rivet",queue="reviews"}`]; v == "" {
+		t.Errorf("rivet reviews oldest is absent; want its own fresh series: %v", got)
+	} else if age, err := strconv.ParseFloat(v, 64); err != nil || age > 300 {
+		t.Errorf("rivet reviews oldest = %q, want < 300s (its todo is fresh)", v)
+	}
+	if v := got[`switchboard_queue_oldest_pending_seconds{endpoint="hailey",queue="reviews"}`]; v != "0" {
+		t.Errorf("hailey reviews oldest = %q, want 0 (scoped endpoint with nothing pending)", v)
 	}
 }
 
