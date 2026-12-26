@@ -13,6 +13,10 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-26
+
+The A2A task surface grows end to end and endpoint presence lands with clock in/out and digests. **Read the [upgrade note](https://github.com/stump-wtf/switchboard/blob/main/docs/guides/15-upgrading.md) before upgrading**: existing Stripe and Slack webhooks move to `awaiting_secret` until you paste the provider's signing secret, and a queue literally named `quarantine` must be moved before migration `0028_quarantine` runs.
+
 ### Added
 
 - **`switchboard login --device` signs in on a headless host, with no port forward.** The operator
