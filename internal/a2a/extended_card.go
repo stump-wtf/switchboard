@@ -45,16 +45,16 @@ type ExtendedCardStore interface {
 // peer can render one template over both), then the endpoint-specific richness a credential holder
 // needs. No secret or credential is projected — the bearer the caller already holds is not echoed.
 type extendedCard struct {
-	ProtocolVersion   string           `json:"protocolVersion"`
-	Name              string           `json:"name"`
-	Description       string           `json:"description"`
-	URL               string           `json:"url"`
-	Provider          cardProvider     `json:"provider"`
-	Version           string           `json:"version"`
+	ProtocolVersion   string               `json:"protocolVersion"`
+	Name              string               `json:"name"`
+	Description       string               `json:"description"`
+	URL               string               `json:"url"`
+	Provider          cardProvider         `json:"provider"`
+	Version           string               `json:"version"`
 	Capabilities      persona.Capabilities `json:"capabilities"`
-	DefaultInputModes []string         `json:"defaultInputModes"`
-	DefaultOutputMode []string         `json:"defaultOutputModes"`
-	Skills            []cardSkill      `json:"skills"`
+	DefaultInputModes []string             `json:"defaultInputModes"`
+	DefaultOutputMode []string             `json:"defaultOutputModes"`
+	Skills            []cardSkill          `json:"skills"`
 	// Endpoint is the A2A JSON-RPC surface this credential talks to — the URL a holder POSTs
 	// message/send, tasks/get, the streaming methods and the push-config CRUD to.
 	Endpoint cardEndpoint `json:"endpoint"`
@@ -150,12 +150,12 @@ func NewGetExtendedCardHandler(st ExtendedCardStore, baseURL string) methodHandl
 		}
 
 		return extendedCard{
-			ProtocolVersion: extendedCardProtocolVersion,
-			Name:            name,
-			Description:     description,
-			URL:             url,
-			Provider:        cardProvider{Organization: ep.AgentName, URL: base},
-			Version:         extendedCardVersion,
+			ProtocolVersion:   extendedCardProtocolVersion,
+			Name:              name,
+			Description:       description,
+			URL:               url,
+			Provider:          cardProvider{Organization: ep.AgentName, URL: base},
+			Version:           extendedCardVersion,
 			Capabilities:      persona.DeriveCapabilities(verbs),
 			DefaultInputModes: []string{"application/json"},
 			DefaultOutputMode: []string{"application/json"},
