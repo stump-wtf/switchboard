@@ -44,7 +44,18 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   omitting the argument is the escape hatch. The event keeps the full body either way: projection
   shrinks what a worker is handed, not what the operator can audit. See
   [ADR-0062](docs/adrs/ADR-0062-payload-projection-is-a-field-selector.md). Closes #585.
-
+- **`agent/getExtendedCard` answers with the authenticated, richer Agent Card.** A credential
+  holder can now read the enriched variant of the persona's Agent Card over the A2A surface: the
+  public card's projection (name, description, discovery URL, provider, derived skills) plus the
+  endpoint-specific facts a holder needs to work the surface — the A2A JSON-RPC URL, the queues and
+  verbs the grant carries, the webhook ceiling, and the default lease. A persona-scoped endpoint
+  resolves its persona through the owning human; an agent-level endpoint (or a persona deleted
+  after the vend) falls back to the endpoint's own vended verbs. Unauthenticated callers never
+  reach the handler — bearer auth rejects them with 401 — so the extended fields are
+  credential-gated by construction. The well-known card now advertises
+  `capabilities.streaming: true`, backed by the real SSE surface.
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "GetExtendedAgentCard", REQ "Agent Card
+  Advertises Streaming", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
 - **A2A push-notification configs are manageable over the task surface.** The four
   `tasks/pushNotificationConfig` methods — `set`, `get`, `list`, and `delete` — now run over the
   per-endpoint A2A JSON-RPC surface. `set` registers the webhook switchboard POSTs task updates to

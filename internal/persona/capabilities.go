@@ -21,22 +21,27 @@ type Capabilities struct {
 // vends. The derivation mirrors DeriveSkills: the card advertises exactly what the persona can do,
 // so advertised capability can never exceed vended capability.
 //
-// Today the set is verb-independent and discovery-only — the same all-false projection the card has
-// always carried, now expressed once in code instead of hardcoded at each projection site: no
-// streaming (the SSE surface is a later story), no state-transition history, and no push
-// notifications, because SPEC-0019's delivery worker is not operational yet. The push flag flips to
-// true when the delivery story lands and its worker is wired; until then every persona advertises
-// false, and the A2A push-config CRUD gate answers every call with PushNotificationNotSupported
-// (SPEC-0019 REQ "Capability Gate": the flag MUST NOT be advertised before the delivery path
-// exists). verbSubset is accepted so a future derivation can key capabilities off the vended verbs
-// the way DeriveSkills does, without touching the call sites.
+// Today the set is verb-independent: streaming IS advertised — the SSE task surface
+// (message/stream, tasks/resubscribe) is live, so a persona's card says any endpoint holder may
+// call the streaming methods — while state-transition history stays unadvertised and push
+// notifications stay false, because SPEC-0019's delivery worker is not operational yet. The push
+// flag flips to true when the delivery story lands and its worker is wired; until then every
+// persona advertises false, and the A2A push-config CRUD gate answers every call with
+// PushNotificationNotSupported (SPEC-0019 REQ "Capability Gate": the flag MUST NOT be advertised
+// before the delivery path exists). verbSubset is accepted so a future derivation can key
+// capabilities off the vended verbs the way DeriveSkills does, without touching the call sites.
 //
 // Governing: ADR-0021 (the capability flags flip to true as the task RPC surface gains real
-// backing), SPEC-0009 REQ "Agent Card Mapping", SPEC-0019 REQ "Capability Gate".
+// backing), SPEC-0009 REQ "Agent Card Mapping", SPEC-0018 REQ "Agent Card Advertises Streaming",
+// SPEC-0019 REQ "Capability Gate".
+//
+// @joestump 12/25/2026 - Flipped Streaming to true (#685): the SSE streaming methods are served,
+//
+//	so the shared derivation the well-known card and the push-config gate read advertises them.
 func DeriveCapabilities(verbSubset []string) Capabilities {
 	_ = verbSubset
 	return Capabilities{
-		Streaming:              false,
+		Streaming:              true,
 		PushNotifications:      false,
 		StateTransitionHistory: false,
 	}

@@ -1179,6 +1179,10 @@ func newA2ASurface(st *store.Store, log *slog.Logger, cfg config.Config, pushGua
 	h.Register(a2a.MethodGetTask, a2a.NewGetTaskHandler(st))
 	h.Register(a2a.MethodListTasks, a2a.NewListTasksHandler(st))
 	h.Register(a2a.MethodCancelTask, a2a.NewCancelTaskHandler(st))
+	// agent/getExtendedCard is the authenticated, richer Agent Card variant (SPEC-0018 REQ
+	// "GetExtendedAgentCard"): the same store slice, projected over the endpoint the bearer
+	// authenticated as, with the switchboard base URL building its links.
+	h.Register(a2a.MethodGetExtendedCard, a2a.NewGetExtendedCardHandler(st, cfg.BaseURL))
 	return h
 }
 

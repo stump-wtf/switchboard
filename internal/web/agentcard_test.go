@@ -113,9 +113,13 @@ func TestPersonaCardMapping(t *testing.T) {
 	if !hasSkill(card.Skills, "process-work") {
 		t.Errorf("card must advertise the derived process-work skill, got %v", skillIDs(card.Skills))
 	}
-	// Capabilities are discovery-only: no delegation intake advertised.
-	if card.Capabilities.Streaming || card.Capabilities.PushNotifications || card.Capabilities.StateTransitionHistory {
-		t.Errorf("card capabilities must be discovery-only (all false), got %+v", card.Capabilities)
+	// Streaming is real and advertised; push notifications and state-transition history are not
+	// yet (SPEC-0019 governs the push flag until its delivery worker is operational).
+	if !card.Capabilities.Streaming {
+		t.Errorf("card must advertise streaming, got %+v", card.Capabilities)
+	}
+	if card.Capabilities.PushNotifications || card.Capabilities.StateTransitionHistory {
+		t.Errorf("push notifications and state-transition history must stay unadvertised, got %+v", card.Capabilities)
 	}
 }
 
@@ -166,7 +170,7 @@ func TestPersonaCardJSONOutputUnchanged(t *testing.T) {
 	want := `{"protocolVersion":"0.3.0","name":"Reviewer","description":"Reviews pull requests.",` +
 		`"url":"https://sb.example.com/a/11111111-1111-1111-1111-111111111111/",` +
 		`"provider":{"organization":"Ada Lovelace","url":"https://sb.example.com"},"version":"1.0.0",` +
-		`"capabilities":{"streaming":false,"pushNotifications":false,"stateTransitionHistory":false},` +
+		`"capabilities":{"streaming":true,"pushNotifications":false,"stateTransitionHistory":false},` +
 		`"defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],` +
 		`"skills":[{"id":"process-work","name":"Process work",` +
 		`"description":"Drains todos from its queues: lists pending work, claims it under a lease, and reports completion.",` +
