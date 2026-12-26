@@ -535,6 +535,7 @@ func newRouter(d routerDeps) chi.Router {
 	// Governing: ADR-0023 REQ "Registration Vends the Whole Happy Path"; ADR-0019.
 	api := newAPIHandler(d.st, d.cfg.BaseURL, d.log, apiRevokeHook(d))
 	api.rules.Router = apiRulesRouter(d)
+	api.webhooks.AllowSuppliedSecret = func() bool { return d.cfg.WebhookAllowSuppliedSecret }
 	api.endpointLeaseChanged = apiLeaseHook(d)
 	api.providerReadOrigins = d.cfg.ProviderReadOrigins()
 	if len(api.providerReadOrigins) > 0 {
