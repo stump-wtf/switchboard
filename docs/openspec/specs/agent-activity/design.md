@@ -285,10 +285,10 @@ rendered as "99+" above 99. It is computed in `buildShell` only when the human h
 
 ### Live updates reuse the transition hook
 
-`SetTodoTransitionHook` already fires on every lifecycle change (`internal/server/server.go`,
-wired to `web.PublishTodoTransition`). It gains a sibling, `SetTodoActivityHook(func(todoID string,
-kind string))`. The store fires it after commit for activity inserts, and the receiver fires it
-after a span batch commits. `internal/web/live.go` renders a `trail_entry` OOB fragment into
+`AddTodoTransitionHook` subscribers already see every lifecycle change
+(`internal/server/server.go`, among them `web.PublishTodoTransition`). It gains a sibling,
+`SetTodoActivityHook(func(todoID string, kind string))`. The store fires it after commit for
+activity inserts, and the receiver fires it after a span batch commits. `internal/web/live.go` renders a `trail_entry` OOB fragment into
 `#sb-trail-live-<todoID>`, and a `trail_spans` refresh for spans. Span refreshes are coalesced by a
 per-todo 1-second timer. Events go only to the owning human (`Event.Owner`), as today.
 

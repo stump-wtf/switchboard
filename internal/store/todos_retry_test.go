@@ -55,8 +55,7 @@ func TestFailSchedulesBackoffRetry(t *testing.T) {
 	}
 	// …and re-queues it once due, firing the 'pending' transition hook (the UI's re-surface).
 	var verbs []string
-	s.SetTodoTransitionHook(func(verb string, _ Todo) { verbs = append(verbs, verb) })
-	defer s.SetTodoTransitionHook(nil)
+	s.AddTodoTransitionHook(func(verb string, _ Todo) { verbs = append(verbs, verb) })
 	if _, err := s.pool.Exec(ctx, `UPDATE todos SET next_retry_at = now() - interval '1 second' WHERE id=$1`, td.ID); err != nil {
 		t.Fatalf("rewind retry window: %v", err)
 	}

@@ -76,12 +76,13 @@ type Store struct {
 	// currently the plaintext-signing-secret warning in secretwarn.go. Optional and nil-safe: the
 	// store's data-access behaviour does not depend on it.
 	log *slog.Logger
-	// todoHook/eventHook/endpointSeenHook are read on every transition and set (rarely) at wiring
-	// time; atomic so a late Set*Hook can never race in-flight transitions.
-	todoHook         atomic.Pointer[TodoTransitionHook]
+	// todoHooks/eventHook/endpointSeenHook are read on every transition and set (rarely) at wiring
+	// time; atomic so a late registration can never race in-flight transitions. Transitions have
+	// several consumers (AddTodoTransitionHook), the other two have one.
+	todoHooks        atomic.Pointer[[]TodoTransitionHook]
 	eventHook        atomic.Pointer[EventHook]
 	endpointSeenHook atomic.Pointer[EndpointSeenHook]
-	// doorbellHook mirrors todoHook for push-eligible creations (the MCP channel doorbell).
+	// doorbellHook is the same seam for push-eligible creations (the MCP channel doorbell).
 	doorbellHook atomic.Pointer[TodoDoorbellHook]
 	// readyHook observes push-eligible transitions into pending — creations AND requeues — for the
 	// SPEC-0024 notify-hook dispatcher and the SPEC-0040 agent-relay trigger (SetTodoReadyHook,
@@ -105,21 +106,37 @@ func New(pool *pgxpool.Pool, opts ...Option) *Store {
 	return s
 }
 
-// SetTodoTransitionHook registers fn to observe committed todo transitions. Safe to call
-// concurrently with store use; passing nil clears the hook.
-func (s *Store) SetTodoTransitionHook(fn TodoTransitionHook) {
+// AddTodoTransitionHook subscribes fn to committed todo transitions, beside the hooks already
+// registered. The web board, the A2A task streams and the A2A push dispatcher all subscribe here, and
+// there is deliberately no way to replace or clear the list: a setter here once let the push
+// dispatcher's wiring displace the task streams without a trace. Safe to call concurrently with store
+// use; a hook added after transitions have happened sees the next one only.
+func (s *Store) AddTodoTransitionHook(fn TodoTransitionHook) {
 	if fn == nil {
-		s.todoHook.Store(nil)
 		return
 	}
-	s.todoHook.Store(&fn)
+	for {
+		old := s.todoHooks.Load()
+		var fns []TodoTransitionHook
+		if old != nil {
+			fns = append(fns, *old...)
+		}
+		fns = append(fns, fn)
+		if s.todoHooks.CompareAndSwap(old, &fns) {
+			return
+		}
+	}
 }
 
-// fireTodoHook invokes the registered transition hook, if any. Called only after a transition has
-// durably committed, so observers can never see a state the database does not.
+// fireTodoHook invokes every registered transition hook, in the order they were added. Called only
+// after a transition has durably committed, so observers can never see a state the database does not.
 func (s *Store) fireTodoHook(verb string, t Todo) {
-	if fn := s.todoHook.Load(); fn != nil {
-		(*fn)(verb, t)
+	fns := s.todoHooks.Load()
+	if fns == nil {
+		return
+	}
+	for _, fn := range *fns {
+		fn(verb, t)
 	}
 }
 

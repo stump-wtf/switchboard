@@ -122,7 +122,7 @@ func newLiveBoardRouter(t *testing.T) (chi.Router, *store.Store, context.Context
 	}
 	// Production hook wiring (server.go Run): committed store transitions and in-flight ingest
 	// observations become the board's typed SSE frames.
-	st.SetTodoTransitionHook(webh.PublishTodoTransition)
+	st.AddTodoTransitionHook(webh.PublishTodoTransition)
 	st.SetEventHook(webh.PublishEventReceived)
 	st.SetEndpointSeenHook(webh.PublishEndpointSeen)
 	ing := ingest.New(st, ingest.NewHub(), log, ingest.Config{})
@@ -163,18 +163,21 @@ func openSSE(t *testing.T, ts *httptest.Server, token string) (*sseStream, func(
 		t.Fatalf("build /events request: %v", err)
 	}
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
-	resp, err := ts.Client().Do(req)
+	return followSSE(t, ts.Client(), req), cancel
+}
+
+// followSSE sends req, which must be answered with an event stream, and parses frames off the wire
+// until the stream ends or req's context does.
+func followSSE(t *testing.T, client *http.Client, req *http.Request) *sseStream {
+	t.Helper()
+	resp, err := client.Do(req)
 	if err != nil {
-		cancel()
-		t.Fatalf("GET /events: %v", err)
+		t.Fatalf("%s %s: %v", req.Method, req.URL.Path, err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		cancel()
-		t.Fatalf("GET /events: status %d", resp.StatusCode)
-	}
-	if got := resp.Header.Get("Content-Type"); got != "text/event-stream" {
-		cancel()
-		t.Fatalf("GET /events: Content-Type %q", got)
+	if got := resp.Header.Get("Content-Type"); resp.StatusCode != http.StatusOK || got != "text/event-stream" {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		_ = resp.Body.Close()
+		t.Fatalf("%s %s: status %d, Content-Type %q: %s", req.Method, req.URL.Path, resp.StatusCode, got, body)
 	}
 	ch := make(chan sseFrame, 64)
 	go func() {
@@ -199,8 +202,7 @@ func openSSE(t *testing.T, ts *httptest.Server, token string) (*sseStream, func(
 			}
 		}
 	}()
-	stop := func() { cancel() }
-	return &sseStream{t: t, ch: ch}, stop
+	return &sseStream{t: t, ch: ch}
 }
 
 // await consumes frames until the named one arrives (recording everything seen on the way) or

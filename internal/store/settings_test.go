@@ -1,6 +1,9 @@
 package store
 
 import (
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,6 +29,37 @@ func TestSettingInt(t *testing.T) {
 	}
 }
 
+// Every hook added hears every transition, in the order it was added, however many are added at once:
+// the web board, the A2A task streams and the A2A push dispatcher share this seam, and a later one
+// must not displace an earlier one.
+func TestTodoTransitionHooksDoNotDisplaceEachOther(t *testing.T) {
+	s := New(nil)
+	s.fireTodoHook("created", Todo{}) // nobody is subscribed yet
+
+	var heard []string
+	for _, name := range []string{"board", "streams", "push"} {
+		s.AddTodoTransitionHook(func(verb string, td Todo) { heard = append(heard, name+":"+verb+":"+td.ID) })
+	}
+	s.AddTodoTransitionHook(nil)
+	s.fireTodoHook("claimed", Todo{ID: "td_1"})
+	if want := []string{"board:claimed:td_1", "streams:claimed:td_1", "push:claimed:td_1"}; !slices.Equal(heard, want) {
+		t.Fatalf("hooks heard %v, want %v", heard, want)
+	}
+
+	s = New(nil)
+	const n = 50
+	var wg sync.WaitGroup
+	var fired atomic.Int64
+	for range n {
+		wg.Go(func() { s.AddTodoTransitionHook(func(string, Todo) { fired.Add(1) }) })
+	}
+	wg.Wait()
+	s.fireTodoHook("done", Todo{})
+	if got := fired.Load(); got != n {
+		t.Fatalf("%d of %d hooks added concurrently fired", got, n)
+	}
+}
+
 // Governing: SPEC-0012 REQ "Live Updates via SSE" — committed todo lifecycle transitions reach the
 // registered process-local hook with the transition verb, so the web SSE hub can fan them out.
 func TestTodoTransitionHookFires(t *testing.T) {
@@ -34,8 +68,7 @@ func TestTodoTransitionHookFires(t *testing.T) {
 	ep := seedEndpoint(t, s, ctx, "todo-transition-hook-fires")
 
 	var verbs []string
-	s.SetTodoTransitionHook(func(verb string, td Todo) { verbs = append(verbs, verb) })
-	defer s.SetTodoTransitionHook(nil)
+	s.AddTodoTransitionHook(func(verb string, td Todo) { verbs = append(verbs, verb) })
 
 	td, _, err := s.CreateTodo(ctx, CreateTodoParams{EndpointID: ep, Queue: "q", Title: "hooked", IdempotencyKey: "hk1"})
 	if err != nil {

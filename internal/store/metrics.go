@@ -9,8 +9,8 @@ package store
 // one way (the metrics package's scrape-time collectors read the store, never the reverse). Do not
 // import internal/metrics from this package: pass the documented string literals instead.
 //
-// This is deliberately its own slot, not a second subscriber multiplexed through
-// SetTodoTransitionHook: that hook is single-slot and owned by the web layer's SSE fan-out.
+// This is deliberately its own seam, not another AddTodoTransitionHook subscriber: a hook is told the
+// verb and the resulting todo, which does not say, for one, that a claim took over a lapsed lease.
 //
 // Governing: SPEC-0023 REQ-3 "Lifecycle counters", design.md "Shape" (counters inline); ADR-0028.
 //

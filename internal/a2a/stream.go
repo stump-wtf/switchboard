@@ -88,9 +88,9 @@ type streamEvent struct {
 }
 
 // StreamHub fans committed todo transitions out to the SSE streams opened by message/stream and
-// tasks/resubscribe. It is the A2A-level fan-out the store's single-slot TodoTransitionHook is
-// chained into at the wiring point (internal/server): the web layer's Board publisher keeps the
-// slot, and each committed transition is handed to BOTH consumers.
+// tasks/resubscribe. Its Observe is one subscriber to the store's transition hook
+// (store.AddTodoTransitionHook), added at the wiring point (internal/server) beside the web layer's
+// Board publisher and the push dispatcher.
 //
 // Concurrency model (SPEC-0018 REQ "Concurrency Safety"): one mutex guards the subscriber lists
 // and the per-endpoint live counts; a transition is pushed to every current subscriber of its

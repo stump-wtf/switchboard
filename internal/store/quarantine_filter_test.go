@@ -42,7 +42,7 @@ var quarantineAllowlist = map[string]string{
 	"CreateIntakeEventTodos":    "writer: quarantine is created here",
 	"CreateForFriend":           "writer: a friend handoff targets the friend's scope queues, never quarantine",
 	"SetTodoDoorbellHook":       "hook registration, no todo access (fireDoorbell refuses quarantine itself)",
-	"SetTodoTransitionHook":     "hook registration, no todo access",
+	"AddTodoTransitionHook":     "hook registration, no todo access",
 	"SetTodoReadyHook":          "hook registration, no todo access (fireReady refuses quarantine itself)",
 	"AddTodoReadyHook":          "hook registration, no todo access (fireReady refuses quarantine itself)",
 	"SetTodoRequeuedHook":       "hook registration, no todo access",

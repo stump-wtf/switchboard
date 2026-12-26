@@ -272,11 +272,10 @@ func TestA2ATransitionsFireHookAfterCommit(t *testing.T) {
 
 	var verbs []string
 	var states []string
-	s.SetTodoTransitionHook(func(verb string, td Todo) {
+	s.AddTodoTransitionHook(func(verb string, td Todo) {
 		verbs = append(verbs, verb)
 		states = append(states, td.State)
 	})
-	defer s.SetTodoTransitionHook(nil)
 
 	ep := seedEndpoint(t, s, ctx, "a2a-hooks", "q")
 
@@ -477,11 +476,10 @@ func TestCancelTodoClaimedSignalsHook(t *testing.T) {
 
 	var verbs []string
 	var got Todo
-	s.SetTodoTransitionHook(func(verb string, td Todo) {
+	s.AddTodoTransitionHook(func(verb string, td Todo) {
 		verbs = append(verbs, verb)
 		got = td
 	})
-	defer s.SetTodoTransitionHook(nil)
 
 	c, err := s.CancelTodo(ctx, td.ID, []byte(`{"reason":"caller canceled"}`))
 	if err != nil {

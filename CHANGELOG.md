@@ -669,6 +669,12 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   rejection and no task was ever created. The 1.0 push config now omits the member — the callback
   token already rides the URL path (`/relay/<token>`) — while the v0.3 dialect keeps it.
 
+- **A2A task streams get their updates.** `message/stream` and `tasks/resubscribe` sent the task's
+  current state and then nothing: no `status-update`, no final event, and a stream that stayed open
+  after its task had finished. The store held one transition hook, and wiring the push dispatcher
+  replaced the one that fed the streams. Every consumer now subscribes beside the others, so one
+  committed transition reaches the web board, the streams and the push webhooks.
+
 - **A presence write that lands while its endpoint is being evaluated is no longer dropped.** The
   evaluator ran one evaluation per endpoint at a time and discarded a second notification that
   arrived mid-evaluation, so a quick second write (a clock-out cleared straight away) was not

@@ -7,10 +7,10 @@
 // config's url — applying the configured authentication, echoing the caller's token — from an
 // async worker pool distinct from the commit path, so a slow receiver never stalls a transition.
 //
-//   - Trigger: the store's committed-transition hook (store.SetTodoTransitionHook — the single
-//     slot the web SSE hub rides), composed at the wiring point so one fire feeds both consumers
-//     and there is no second transition-detection path. The hook never blocks: a full queue
-//     sheds the transition, counted and logged.
+//   - Trigger: the store's committed-transition hook (store.AddTodoTransitionHook), subscribed at
+//     the wiring point beside the web board and the task streams, so there is no second
+//     transition-detection path. The hook never blocks: a full queue sheds the transition, counted
+//     and logged.
 //   - Match: the task's push configs are read per transition; every config becomes its own
 //     delivery job on a second bounded queue, so one config's retries never delay a sibling's
 //     first attempt. The config is re-read before every attempt, so a delete stops the next one.

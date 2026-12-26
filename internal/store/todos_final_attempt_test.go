@@ -29,13 +29,12 @@ type hookRecorder struct {
 func recordHook(t *testing.T, s *Store) *hookRecorder {
 	t.Helper()
 	r := &hookRecorder{}
-	s.SetTodoTransitionHook(func(verb string, td Todo) {
+	s.AddTodoTransitionHook(func(verb string, td Todo) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.verbs = append(r.verbs, verb)
 		r.todos = append(r.todos, td)
 	})
-	t.Cleanup(func() { s.SetTodoTransitionHook(nil) })
 	return r
 }
 
