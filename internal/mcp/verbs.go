@@ -66,6 +66,24 @@ func EventVerbs() []string {
 	return []string{"list_webhook_events", "get_webhook_event", "replay_webhook_event"}
 }
 
+// SelfVerbs returns the SPEC-0022 presence verbs in display order: clock_out, clock_in, presence.
+// They are SELF verbs — each acts only on the caller's own endpoint and takes no argument that
+// could name an endpoint, queue, todo or webhook — so the boundary offers them to every
+// authenticated session and no grant holds them. They are therefore deliberately NOT part of
+// AllVerbs, VerbOrder or any preset: the vend wizard and the OAuth consent screen enumerate those,
+// and a self verb is not grantable.
+//
+// Governing: SPEC-0022 REQ "Presence Verbs", REQ "Self Verbs Are Unscoped".
+func SelfVerbs() []string {
+	return []string{"clock_out", "clock_in", "presence"}
+}
+
+// selfVerbs is the set scopeGuard exempts and registerPresenceTools always registers.
+var selfVerbs = verbSet(SelfVerbs())
+
+// IsSelfVerb reports whether verb is one of the unscoped self verbs.
+func IsSelfVerb(verb string) bool { return selfVerbs[verb] }
+
 // WebhookAdminVerbs returns the verbs that change how deliveries reach endpoints, rather than how
 // one endpoint works: the webhook lifecycle, routing, rules and trusted-actor verbs, then the event
 // history including replay. It is the blast-radius set issue #589 describes, the grant a worker lane
@@ -83,6 +101,32 @@ func WebhookAdminVerbs() []string {
 func NotifyHookVerbs() []string {
 	return []string{"create_notify_hook", "list_notify_hooks", "rotate_notify_hook", "delete_notify_hook"}
 }
+
+// A2APeerVerbs returns the SPEC-0039 A2A peer surface in display order: register an external
+// A2A agent by its Agent Card URL, list the caller's owner's peers, and re-fetch a peer's card.
+// Like the notify-hook verbs they make Switchboard fetch tenant-chosen URLs, so they are grantable
+// per endpoint, never part of AllVerbs or any default grant, and listed with the outbound group.
+// (remove_a2a_peer lands with the removal story.)
+// Governing: SPEC-0039 REQ "Peer Registration", REQ "Card Cache and Refresh"; ADR-0059.
+func A2APeerVerbs() []string {
+	return []string{"register_a2a_peer", "list_a2a_peers", "refresh_a2a_peer"}
+}
+
+// StreamingVerbs returns the reserved SPEC-0018 A2A streaming capability token in display order:
+// the single verb "streaming" an endpoint's grant (ScopeVerbs) must carry for the A2A task surface
+// to answer message/stream and tasks/resubscribe with SSE instead of UnsupportedOperationError
+// (-32004). It is a capability token, not an MCP tool: no tools/call names it, and the A2A surface
+// reads it straight off the endpoint's scope (internal/a2a streamingAdvertised). Like the
+// notify-hook verbs it is grantable per endpoint but never part of AllVerbs or any default grant —
+// an endpoint streams only when its human ticks it or a friend approval grants it — and it rides
+// VerbOrder so a resolved vend stores and prints it in canonical position. Friend edges carry it
+// too (store.friendGrantableVerbs), because an A2A caller's endpoint IS a friend endpoint.
+// Governing: SPEC-0018 REQ "Streaming via SendStreamingMessage and SubscribeToTask"; ADR-0021.
+//
+// @joestump-agent 12/21/2026 - Added for the #681 review: the streaming gate was unreachable in
+// production because no grant path could put the token in ScopeVerbs — this family plus
+// store.friendGrantableVerbs is the fix.
+func StreamingVerbs() []string { return []string{"streaming"} }
 
 // QueueReadVerbs returns the read half of the operator queue-supervision surface in display order:
 // the one call that answers "is this queue stalled or just quiet", with the leases outstanding on
@@ -169,9 +213,14 @@ func DefaultVendVerbs() []string {
 // VerbOrder returns every grantable verb in canonical display order, operator supervision verbs
 // before the notify-hook verbs last: the order a resolved grant is stored and printed in, whatever
 // order the operator typed them in.
+//
+// @joestump-agent 12/21/2026 - StreamingVerbs joins the order after the A2A peer verbs, so a vend
+// that names "streaming" resolves and stores in canonical position (#681 review).
 func VerbOrder() []string {
 	out := append(append([]string{}, AllVerbs()...), QueueOperatorVerbs()...)
-	return append(out, NotifyHookVerbs()...)
+	out = append(out, NotifyHookVerbs()...)
+	out = append(out, A2APeerVerbs()...)
+	return append(out, StreamingVerbs()...)
 }
 
 // VendVerbGrant resolves a vend verb spec into the grant to store. A spec that names nothing — absent,

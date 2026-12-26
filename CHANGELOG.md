@@ -30,6 +30,390 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   shrinks what a worker is handed, not what the operator can audit. See
   [ADR-0062](docs/adrs/ADR-0062-payload-projection-is-a-field-selector.md). Closes #585.
 
+- **A2A push-notification configs are manageable over the task surface.** The four
+  `tasks/pushNotificationConfig` methods — `set`, `get`, `list`, and `delete` — now run over the
+  per-endpoint A2A JSON-RPC surface. `set` registers the webhook switchboard POSTs task updates to
+  for a task: the URL passes the same SSRF guard the notify hooks and the agent relay ride before it
+  is persisted, an optional correlation `token` and an optional JSON `authentication` descriptor ride
+  along, and the config id is assigned server-side. `get` reads one config back by id — or the task's
+  current one when no id is given — `list` returns every config a task carries newest-first, and
+  `delete` is idempotent: the second call for the same config id succeeds. Every operation resolves
+  the referenced task through the endpoint-scoped todo lookup and enforces the endpoint's queue scope
+  the way `message/send` does, so a task the endpoint does not own is indistinguishable from one that
+  does not exist, and each write commits with its audit row naming the acting endpoint and the
+  webhook target exactly as written. `set` is rate-limited per endpoint under the same
+  `SWITCHBOARD_A2A_SEND_RPS` / `SWITCHBOARD_A2A_SEND_BURST` knobs that size the task-creation
+  bucket, and every params member is decoded under the stricter 8 KiB body bound these methods carry.
+  The capability gate reads exactly what the persona's Agent Card advertises: a persona whose card
+  does not advertise `capabilities.pushNotifications` is answered with
+  `PushNotificationNotSupportedError` (-32003) on all four methods until the delivery worker is
+  wired, at which point the shared derivation flips the flag and the gate opens
+  ([SPEC-0019](docs/openspec/specs/a2a-push-notifications/spec.md) REQ "PushNotificationConfig
+  CRUD", REQ "Capability Gate", REQ "Database Operation Standards",
+  [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+- **A2A task updates are delivered to push-notification webhooks, authenticated, retried, and
+  deduplicated.** Every committed todo transition on a task with an active
+  `configuration.pushNotificationConfig` now POSTs a StreamResponse-shaped body (`Task`,
+  `TaskStatusUpdateEvent`, or `TaskArtifactUpdateEvent`) to the config's URL: the stored
+  authentication descriptor is applied as the outbound headers and the caller's token is echoed.
+  Delivery is triggered off the store's committed-transition hook — the same transition-detection
+  path the web SSE hub rides — so one committed transition feeds both consumers with no polling.
+  Each attempt is bounded by `SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT` (default 5s) and retried with
+  bounded exponential backoff up to `SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS` (default 5), after which
+  the failure is recorded and logged with its config id, task id, attempt number, and reason. Each
+  task carries a monotonic sequence number minted race-safely, and retries carry the same seq after
+  an ambiguous failure so the receiver can dedup; slow receivers are isolated across a pool of
+  `SWITCHBOARD_A2A_PUSH_WORKERS` (default 8) workers over `SWITCHBOARD_A2A_PUSH_QUEUE_SIZE`-deep
+  queues (default 1024), and outbound attempts are rate-limited per destination host with
+  `SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE` (default 120). The SSRF guard re-validates before every
+  attempt: a resolver outage is a retryable network error, an address-policy refusal fails closed
+  without connecting, and 3xx responses are failures that are not followed. Outcomes are counted in
+  `switchboard_a2a_push_deliveries_total` and `switchboard_a2a_push_attempts_total`, and
+  `Run` joins every worker before returning
+  ([SPEC-0019](docs/openspec/specs/a2a-push-notifications/spec.md),
+  [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
+- **`tasks/get`, `tasks/list`, and idempotent `tasks/cancel` join the A2A task surface.** An A2A
+  client holding a vended endpoint credential can now read and cancel its tasks over switchboard's
+  native binding. `tasks/get` answers with the current projected state of one todo — id verbatim,
+  queue as `contextId`, state through the TaskState mapping — with `historyLength` bounding the
+  projected history (unset = no limit, 0 = none, N = the N most recent). `tasks/list` pages the
+  endpoint's todos across its granted queues, newest first, filtered by status and by `contextId`
+  (the queue), using an opaque `(created_at, id)` keyset cursor that never skips or repeats a row
+  under concurrent inserts, and reports `totalSize` as the count matching the filters before the
+  cursor; both reads are read-only. `tasks/cancel` moves a live todo — pending, claimed, or an
+  interrupt state — to the terminal `canceled` state in one committed UPDATE and clears its claim,
+  so a claimed worker is signaled through the same committed-transition hook every other lifecycle
+  move uses; calling cancel again succeeds and leaves the terminal state unchanged. A todo on a
+  queue outside the endpoint's scope answers the same task-not-found a missing id gets, so nothing
+  leaks across scopes
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "GetTask and ListTasks", REQ "CancelTask
+  Is Idempotent", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
+- **A2A tasks stream their lifecycle over SSE.** `message/stream` (SendStreamingMessage) and
+  `tasks/resubscribe` (SubscribeToTask) now answer with a Server-Sent Events stream on the A2A
+  task surface. `message/stream` creates the todo exactly like `message/send` and then streams it;
+  `tasks/resubscribe` attaches to an existing task by id and emits its current state immediately.
+  Every frame after the initial `Task` is a projection of a committed todo transition delivered
+  through the same store transition hook that feeds the Channels doorbell and the Board — one
+  source of truth, no polling: a `status-update` per transition, an `artifact-update` ahead of it
+  when the transition carries a result, and a `final: true` status-update that closes the stream
+  once the task is terminal (`done`/`failed`/`canceled`/`rejected`). Streaming is gated on the
+  endpoint's scope carrying the reserved `streaming` verb; a scope without it gets
+  `UnsupportedOperationError` (-32004) and no stream. The token is grantable on every credential an
+  A2A caller can hold: the vend wizard and quick vend offer it as a deliberately-toggled verb chip,
+  the add-friend modal requests it, and a friend approval grants it onto the vended endpoint.
+  Concurrent streams ride one race-safe
+  fan-out — all subscribers of a task see the identical event sequence in the identical order —
+  SSE connections are capped per endpoint, and a caller disconnect tears its stream down via
+  context cancellation
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "Streaming via SendStreamingMessage and
+  SubscribeToTask", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
+- **The agent relay speaks A2A 1.0, and peers authenticate with short-lived OIDC tokens.** A peer
+  whose Agent Card names any `1.x` protocol version — kagent 1.0.2 among them — is spoken to in the
+  A2A 1.0 wire: the relay sends `SendStreamingMessage` with the `A2A-Version: 1.0` header, the
+  `ROLE_USER` role spelling, parts that carry their content member directly (no `kind`), and the push
+  config under its 1.0 name (`taskPushNotificationConfig`), reading the Task id back from the
+  server-sent-event stream. A v0.3 card keeps the `message/send` dialect it has always used; the
+  switch is the card's own `protocolVersion`, so the projection and the dial never disagree about
+  which URL a peer is spoken to at. A 1.0-era card carries its work URL and wire version per
+  interface in `supportedInterfaces` (no top-level `url`), whose first entry is preferred, and the
+  relay's peer read COALESCEs the two eras so a card from either resolves. Peers gain an `oidc` auth
+  descriptor: it stores the client id and the token endpoint beside the sealed client secret and
+  exchanges them for a fresh access token on every use — cached per client until just before it
+  expires — because kagent's Pocket ID tokens are short-lived (one hour) and a static bearer would go
+  stale between relays. The descriptor's two ends ride the registration response, the peer listings,
+  the `register_a2a_peer` verb and the board's register form. See
+  [SPEC-0040](docs/openspec/specs/agent-relay/spec.md),
+  [SPEC-0039](docs/openspec/specs/a2a-peers/spec.md) and
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #679.
+- **`message/send` creates todos on the A2A task surface.** An A2A client holding a vended endpoint
+  credential can now create work over switchboard's native A2A binding. `message/send` resolves the
+  target queue — the message's `contextId`, or the endpoint's sole scoped queue when it has exactly
+  one — and rides the same `create_for` backend MCP uses, so an A2A-created todo and an MCP-created
+  one are the same row under the same lease/retry/dedup/dead-letter semantics. The answer is the
+  todo projected as a `Task`: id is the todo's id, status `submitted`, history bounded by
+  `configuration.historyLength` (unset = no limit, 0 = none, N = the N most recent). The message's
+  own `messageId` doubles as the idempotency key, so a retried handoff dedups against the first
+  attempt. A `configuration.pushNotificationConfig` is SSRF-validated before the todo is created and
+  stored for the task. Task creation is rate-limited per endpoint — `SWITCHBOARD_A2A_SEND_RPS` /
+  `SWITCHBOARD_A2A_SEND_BURST`, default 1 todo/s with a burst of 20 — independent of the
+  friend-request quota, and a throttled call answers 429 with the stable `-32000` code
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "SendMessage Requires a Vended Endpoint",
+  [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
+- **The agent relay holds a clocked-out peer's todos and re-fires them at clock-in.** A relay no
+  longer fires for an `a2a` peer endpoint whose effective presence is `out`: the todos stay
+  `pending` and unclaimed. When the endpoint comes back `in`, the instance that claims the
+  transition — the same conditional `presence_seen` update that decides the clock-in digest, so it
+  happens once across instances and restarts — relays each waiting push-eligible todo exactly as
+  if it had just become ready: one `message/send` per todo, oldest first, with its full payload, its
+  own stable message id and its own callback. At most the 50 oldest todos are re-fired for one
+  transition; the rest stay `pending` and claimable by pull until the endpoint's next clock-in
+  transition, or until a regular relay path reaches them (a lease-expiry or retry re-queue). An
+  endpoint whose owner sets `ignore_presence` (a new `endpoints` column, default `false`, writable
+  through the store for the owning human; no verb or route exposes it yet) is relayed to regardless
+  of presence and is never re-fired. A claimant that dies between the claim and the re-fire loses
+  that pass; its todos remain claimable by pull
+  ([SPEC-0040](docs/openspec/specs/agent-relay/spec.md) REQ "Presence",
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md)).
+
+- **Every presence change leaves one audit line, and a cleared one names who cleared it.** Each
+  change of an endpoint's effective presence — by the agent's verbs, by an operator, or by a shift
+  boundary or an override ending — records who made it and when on the endpoint row, and the
+  instance that recorded it logs `endpoint presence changed` with the endpoint slug, the old and
+  new effective presence, `source` (`agent`, `operator:<human_id>` or `shift`), `until` and, for a
+  return, the digest reason. A cleared override used to be recorded against `default`, because
+  nothing on the row says who cleared it; the write's notification now names its writer, so the
+  agent's `clock_in` and the operator's clear are attributed to them. During a mixed-version
+  rollout an instance on an older build ignores that notification's writer and its 30-second
+  check records the change as `default`. A clock-out that reaches its own end is likewise
+  recorded against the agent or operator who set it, where it used to read `shift` or `default`. Every digest outcome is one line naming its endpoint and
+  reason. A guard test fails if any presence log line carries any part of an endpoint's credential
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Presence Error Handling and
+  Audit"). With it: an operator's guide to presence — shifts, clocking an agent in or out, what
+  held means on the board, the two digests, the audit trail
+  ([docs](docs/guides/19-endpoint-presence.md)) — and the agent's side in the connect guide (the
+  two doorbell shapes, the three self verbs and the 8-hour cap). SPEC-0022 is marked implemented.
+- **An agent that reconnects gets one digest, not a ring storm.** An endpoint that was in the whole
+  time but had no session on an instance — off for the night, or simply disconnected — gets the
+  same digest, with `meta.reason = "reconnect"`, when the first notification stream for it opens
+  on that instance and at least one push-eligible todo is waiting. It carries what the clock-in
+  digest carries — counts, queue names, the oldest wait, and no todo id — marks the todos it
+  counted as rung without spending ring budget, and only when it was written. At most one goes out
+  per endpoint per instance per 10 minutes, so an agent that crashes and reconnects every 30
+  seconds is not rung repeatedly; the gate is per instance (two instances may each send one) and
+  lives in process memory, so a restart may send one more. An endpoint that is out gets nothing.
+  A reconnect digest never repeats a clock-in digest: it counts only the todos nobody has surfaced
+  in that 10-minute window, and the catch-up ring on attach runs after it, so the todos it
+  summarized are not then rung one by one ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md)
+  REQ "Clock-In Digest", scenarios "Reconnect after a night off", "Reconnect loop" and "Reconnect
+  digest replaces individual rings";
+  [ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md)). This settles #431 for
+  the digest's own todos: a reconnect is answered with a digest, never a per-todo ring. The attach
+  catch-up for an endpoint that is out is gated by #469.
+- **A returning agent gets one digest of what waited.** When an endpoint's effective presence goes
+  from `out` to `in` — a `clock_in`, an operator change, a shift start or an override ending — its
+  session receives one `notifications/claude/channel` digest instead of a doorbell per todo:
+  `meta.kind = "digest"`, `meta.pending`, `meta.queues` (sorted, comma-joined) and `meta.reason`
+  (`clock_in`, `operator`, `shift_start`, `override_end`). It is sent only when at least one
+  push-eligible todo is waiting, and it names no todo: it carries counts, queue names and the
+  oldest wait, nothing from a webhook body, so an agent answers it with `claim_next`. The todos it
+  counted are marked as rung at the digest time without spending ring budget, so the heartbeat
+  sweep waits the first backoff step from the digest before it rings any of them again. The
+  transition is decided once across all instances and restarts by a conditional update of
+  `presence_seen`; each instance hosting a streaming session for the endpoint sends one digest to
+  one of its own, and a digest that cannot be written is logged and dropped, never retried
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Clock-In Digest",
+  [ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md)). A presence evaluator
+  runs every 30 seconds on each instance and right after any presence write. The session
+  `instructions` now describe both doorbell shapes, and a todo whose own kind is `digest` carries
+  it as `meta.todo_kind` so it cannot be mistaken for one. The reconnect digest is the next
+  entry.
+
+- **Agents can clock out, clock in and ask about their presence.** Every endpoint session is offered
+  three new verbs, `clock_out`, `clock_in` and `presence`, without a re-vend: they are self verbs,
+  held by every session whatever its grant because they act only on the caller's own endpoint and
+  take nothing that could address another one ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),
+  [SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md)). All three answer with the same shape:
+  whether the endpoint is `in` or `out`, what decided it (`shift`, `agent`, `operator` or `default`),
+  `until` when that changes, its `shift`, the override set on it, and how many todos are waiting for
+  a doorbell. `clock_out` stops the endpoint being rung until it clocks in, or, with a shift, until
+  the shift's next boundary. `clock_in` clears a clock-out inside a shift and, outside one, keeps the
+  endpoint in for `for` (default `1h`, at most `8h`) or until the shift starts, whichever is earlier.
+  The 8-hour cap is fixed, not configurable per endpoint. Repeating either verb writes nothing. A
+  call carrying an argument a self verb does not declare (an `endpoint`, a `queue`, a todo id) is
+  refused with `invalid_argument`. On `presence`, `until` is when effective presence actually
+  changes, and a shift with no `TZ=` prefix is reported as read in UTC. The vend wizard and the OAuth
+  consent screen do not list the self verbs, because they are not grantable. The verbs do not change
+  delivery yet: while an endpoint is out its doorbells are still sent until the held-doorbell story
+  of #462 lands.
+
+- **Operators can clock an endpoint in or out and set its shift.** Four owner-only routes join the
+  operator API — `GET`, `PUT` and `DELETE /api/v1/endpoints/{ref}/presence` and
+  `PUT /api/v1/endpoints/{ref}/shift` — with the CLI commands that wrap them: `switchboard endpoint
+  clock-in REF [--until T]`, `switchboard endpoint clock-out REF [--until T]`,
+  `switchboard endpoint presence REF [--clear]` and `switchboard endpoint shift REF [EXPR|--clear]`
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ-7, REQ-2). An override an operator
+  sets has no duration cap, unlike the agent's `clock_in`, and still ends at the first shift boundary
+  after it was set; with no shift and no `--until` it has no end. **An operator's override outlives
+  the agent's self verbs**: while one is live, the agent's `clock_in` or `clock_out` cannot clear or
+  replace it. The verb that would overturn it refuses with the `conflict` code and a reason naming
+  the operator and the override's end; a verb that agrees with it changes nothing. A shift is set
+  without a re-vend, is not part of the endpoint's scope, and an invalid expression is refused with
+  `invalid_argument` naming `shift`, leaving the stored value unchanged. A shift written without a
+  `TZ=` prefix is read in UTC, and the route's refusal, the response and the CLI's help all say so.
+  Another human's endpoint answers `404`, the same as one that does not exist, on the read and on
+  every write; a revoked endpoint answers `409`.
+
+- **The Endpoints card shows presence, with clock in/out and a shift editor.** Each active endpoint
+  card states whether the agent is on shift or off shift as text, what decided it (a shift, you, or
+  the agent's own clock-out), and when it next changes — so a planned night off no longer reads as a
+  fault ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),
+  [SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ-7). The card carries plain forms to
+  clock the endpoint in or out, to clear whichever override is set, and to set or clear its shift;
+  each works without JavaScript and from the keyboard. A refused shift is shown on the card with the
+  reason and the expression that was typed, and the help says to write `TZ=` because a shift with no
+  zone prefix is read in UTC. While an endpoint is off shift the card says how many todos are held,
+  as a count per queue and never a title, until the agent is back. Another human's endpoint answers
+  `404` on every form and a revoked one `409`. A session that opens its stream on an endpoint that is
+  off shift is no longer rung for the backlog on attach, so its ring budget stays whole and it is not
+  reported as a consumer that cannot hear.
+
+- **Agent relays keep score of a peer: relay health and auto-disable.** Every finished relay is
+  now recorded against the peer it was sent to — when the last one finished, the status it last
+  answered or the classified reason it failed (`timeout`, `tls`, `rejected_ssrf`, `network`, a
+  status class; never a response body), and how many have failed in a row, reset by a delivery. Ten
+  in a row and the peer is disabled with `consecutive_failures` and one warning; nothing more is
+  relayed to it, while its todos stay pending and claimable. The disable is lifted only by a
+  successful `refresh_a2a_peer` (or the API's refresh), never on its own. `list_a2a_peers`, the
+  peers API and the board's Peers page show the health. Before a relay dials a peer whose cached card
+  is past `SWITCHBOARD_A2A_PEER_CARD_TTL`, the card is re-fetched (a failed refresh keeps the old
+  one). A relay the shutdown cancels between attempts is abandoned, not counted as a peer failure. A
+  forward migration brings the relay Task id cap to 256 on databases migrated before its correction.
+
+- **Endpoint presence gets its foundation: the model, the columns and the shift grammar.** An
+  endpoint is about to be able to clock out: to stop being rung while its agent is away, and to be
+  handed a digest of what waited when it returns ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),
+  [SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md)). This change lays the part every
+  later story reads and changes nothing an agent or an operator can see yet. A new `internal/presence`
+  package decides effective presence in one pure function, `Effective`: a live override decides,
+  then the endpoint's weekly shift, then the endpoint is in. An override ends at the first shift
+  boundary after it was set, whether that boundary is a shift start or a shift end, so a clock-out at
+  10:00 on a `Mon-Fri 09:00-13:00` shift lasts to 13:00 and no further. `ParseShift` reads the
+  `operating_hours` grammar Harness defines — an optional `TZ=`/`CRON_TZ=` zone, `;`-separated
+  windows, day ranges and lists, overnight windows, `24:00` as an end — with the zone database
+  embedded and membership decided on wall-clock time, so a DST transition shortens or lengthens a
+  window instead of skipping it; a shift with no zone prefix is read in UTC. Migration 0043 adds the
+  presence columns to `endpoints` (shift, override, its anchor and origin, and the effective presence
+  last acted upon). Every default preserves today's behaviour: an endpoint that predates it reads
+  back as `in`. The store reads the columns in the same row wherever an endpoint is already read
+  (vend, the agent's endpoint list, the operator's endpoint cards, and a dedicated read), and writes
+  them through validated set-override, clear-override and set-shift calls that each notify
+  `endpoint_presence`. SPEC-0022's front matter moves from `draft` to `approved`, matching its
+  accepted ADR.
+- **Agent relays close the loop: the token-gated callback route.** The peer's answer to a relay now
+  has somewhere to land. `POST /relay/{token}` takes one JSON value in A2A's `StreamResponse` shapes
+  (a `Task`, a `TaskStatusUpdateEvent` or a `TaskArtifactUpdateEvent`), and the 128-bit per-relay
+  token in the path is the whole credential, as a self-managed webhook's ingest URL is: a token no
+  relay was given is the router's own 404, body and status, and a store failure answers the same for
+  known and unknown tokens. A frame is bounded at 256 KiB before a byte is parsed, decoded with
+  unknown members refused, and throttled per token. It then moves the todo through the store's own
+  transitions under the claim the relay holds: `completed` to `done` with the task's artifacts in the
+  result, `failed` to `failed` (so retry backoff applies and the retry re-fires the relay),
+  `input-required` and `auth-required` to their interrupts, `canceled` and `rejected` to theirs, and
+  `working`, `submitted` and artifact frames as progress that heartbeats the claim. Frames are
+  idempotent per todo: one for a terminal todo, or for a state the todo is already in, is recorded and
+  answered `200` without touching it, and one the relay's claim cannot satisfy is recorded and
+  answered `409`. Every frame's transition and its audit row (new table `todo_relay_frames`, migration
+  0040) commit in one transaction, so the trail and the todo never disagree. The route is mounted
+  whenever the store is, as the relay worker is. Small follow-ups from the #656 review ride along: the
+  relay's duplicate callback token field is gone, a lost doc comment is back, migration 0039 caps the
+  task id at the 256 bytes the code writes, a test proves the peer's secret stays out of errors and
+  logs, one covers the sender's wiring seam, and the design record now says the relay speaks A2A
+  v0.3. Peer health and auto-disable (#650) and presence (#651) are still to come. See
+  [SPEC-0040](docs/openspec/specs/agent-relay/spec.md) and
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #641.
+- **A2A peer cards are refreshed, and peers show their health.** A registered peer's Agent Card
+  is no longer frozen at registration. One guarded path re-fetches it — through the same SSRF guard
+  as registration, with the peer's stored auth descriptor, and refusing a card whose work URL the
+  guard would not dial — on three triggers: `refresh_a2a_peer` (`POST /api/v1/peers/{ref}/refresh`
+  and a Refresh card form on the board's peer page), when the card is staler than
+  `SWITCHBOARD_A2A_PEER_CARD_TTL` (default `24h`) at the peer's next use, and after any relay
+  delivery failure against the peer. A refresh that fails keeps the old card and records the
+  outcome and its reason, so the peer keeps serving; a fetch older than the stored card is
+  discarded, so concurrent refreshes cannot tear the cache (the last successful fetch wins).
+  `list_a2a_peers` (`GET /api/v1/peers`) and the board show, per peer, `enabled` with its
+  `disabled_reason` (revoked, or a card that no longer yields a work URL), the card URL, the card's
+  fetch time and the last refresh outcome — never the auth secret. Relay-driven auto-disable is
+  not part of this change.
+- **The A2A peer MCP verbs: `register_a2a_peer`, `list_a2a_peers` and `refresh_a2a_peer`.** A
+  separately granted verb family, never in a default grant and listed with the outbound group,
+  that calls the operator API's own paths — so the guards, the one-time credential and secret
+  reveal in the register result, and the no-secret listing are the same. Each verb acts only within
+  the calling endpoint's owner scope.
+- **`SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` and `SWITCHBOARD_A2A_PEER_CARD_TTL`.** Card fetches
+  get their own SSRF allowlist instead of borrowing `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS`, whose
+  name and startup warning understated what the list opened once peers existed. Empty (the default)
+  falls back to the notify-hook list, so no deployment changes behaviour on upgrade; the startup
+  warning now says when the fallback is in effect. The TTL tunes when a cached card is re-fetched.
+
+- **Agent relays are sent: the `message/send` POST with its push callback config.** The relay worker
+  now has its sender. Each attempt POSTs an A2A JSON-RPC `message/send` to the peer's card `url`,
+  authenticated with the peer's stored auth descriptor (bearer or API key), carrying a text part with
+  the todo's one-line summary (neutralized and cut at 200 characters, as the doorbell's is) and a data
+  part with the whole work item: the todo id, queue, kind, source, title, summary, routing trace, work
+  order, attempt count and payload. A `messageId` stays the same across a relay's attempts so a peer
+  can dedup, and a `PushNotificationConfig` points the peer's task-state frames at switchboard's own
+  `/relay/{token}` route with a per-relay 128-bit token. The card `url` is re-validated by the SSRF
+  guard immediately before every dial and the connection is pinned to the addresses it approved;
+  redirects are never followed; at most 64 KiB of the response is read; a `2xx` is delivered whether
+  or not it carries a Task, and a Task id is recorded on the todo. Only the callback token's hash is
+  stored (migration 0039 adds `todos.a2a_task_id` and `todos.relay_token_hash`), so a callback resolves
+  to its todo through the store on any instance. Two review follow-ups ride along: the shutdown drain
+  is bounded in total, so a store that is down cannot hold shutdown past its grace period one relay
+  at a time, and a second `SetTodoReadyHook` is refused instead of silently dropping the dispatcher or
+  the relay trigger. The callback route itself and peer health are still to come (#649, #650). See
+  [SPEC-0040](docs/openspec/specs/agent-relay/spec.md) and
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #641.
+
+- **Agent relays fire from the ready hook and hold the claim on the peer's behalf.** A todo pinned to
+  an `a2a` endpoint now branches at the store's ready hook, the same committed-transition seam and
+  SPEC-0011 sender gate the channel doorbell and notify hooks use: a verified (or token-trust) delivery
+  that creates or re-queues it is relayed, whether or not any MCP session is attached, while an unverified
+  delivery, a deduped redelivery and a heartbeat re-ring produce none, and an `mcp` endpoint still only
+  rings the doorbell. Before the first attempt the relay claims the todo in the peer endpoint's scope
+  under a `relay` claimant identity, so a todo a session already pulled is left to that session and a
+  todo the relay cannot claim is sent for by nobody. A relay whose every attempt fails, that is dropped
+  from a full queue, or that is cut off by shutdown gives its claim back, leaving the todo `pending` and
+  claimable; `working` and artifact frames heartbeat the claim through the relay trigger; lease expiry
+  re-queues and re-fires with the attempt count. The store's ready hook accepts more than one subscriber
+  (`AddTodoReadyHook`), the relay worker joins its in-flight attempt on shutdown, and nothing is relayed
+  yet at that point, since the `message/send` sender had not landed. See
+  [SPEC-0040](docs/openspec/specs/agent-relay/spec.md) and
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #641.
+
+- **Agent relays get a bounded delivery queue, worker, config and metrics.** The delivery half of
+  the agent relay (SPEC-0040, ADR-0060) lands without a caller yet: a new `internal/relay` worker
+  hands each relay to a per-instance in-process queue and gives it at most 3 attempts on a ~1s/~5s
+  jittered backoff, 5 seconds each. A full queue drops the relay, logs one warning and counts it; a
+  network error, timeout, `408`, `429` or `5xx` retries; every other status, `3xx` included, ends the
+  relay; an SSRF-rejected address is never retried. Nothing is persisted. `switchboard_relay_relays_total`,
+  `switchboard_relay_attempts_total` and `switchboard_relay_peers_disabled_total` carry bounded labels
+  only, and `SWITCHBOARD_RELAY_QUEUE_SIZE`, `SWITCHBOARD_RELAY_WORKERS`,
+  `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` and `SWITCHBOARD_RELAY_MAX_ATTEMPTS` set the defaults (1024, 8, 5s, 3).
+
+- **A2A peers register by Agent Card, with their auth descriptor.** An owning human can register an
+  external A2A agent by the URL of its Agent Card — `POST /api/v1/peers` (`card_url`, optional `name`,
+  `queues`, `verbs`, and an `auth` descriptor of `bearer` or `api_key` with a header name) or the new
+  Peers view on the board — and the peer becomes an endpoint like any vended one. The card is fetched
+  through the shared SSRF guard (https only unless `SWITCHBOARD_PUSH_ALLOW_HTTP`, no redirects followed,
+  1 MiB cap) and validated (a `name` and `url` are required; the work `url` must pass the guard too)
+  before anything is written, so a refused card leaves no agent and no endpoint; the agent, its endpoint
+  with `transport = a2a` and the granted `scope_queues`, the card cached verbatim, and the descriptor
+  are then created in one transaction. The descriptor's secret is stored through the credential envelope
+  (`SWITCHBOARD_SECRET_ENCRYPTION_KEY` is required to register with one), is applied to the card fetch
+  and every later outbound call, and is revealed exactly once — in the registration response — never
+  again and never in a log line. `GET /api/v1/peers` and `GET /api/v1/peers/{ref}` list and read the
+  caller's own peers without secrets; the register route sits behind the per-human write bucket with a
+  64 KiB body cap. A refused card reports `invalid_argument` with a `class` of `refused`, `invalid`,
+  `unreachable` or `auth_rejected`. Card refresh, health and relay routing are later stories. See
+  [ADR-0059](docs/adrs/ADR-0059-external-a2a-agents-register-by-agent-card.md) and
+  [SPEC-0039](docs/openspec/specs/a2a-peers/spec.md). Part of #640.
+
+- **A2A peers get their schema foundation: a transport marker on endpoints and a verbatim Agent Card
+  cache on agents.** Migration 0038 adds `endpoints.transport` (`mcp` | `a2a`, default `mcp`, NOT NULL
+  with a named CHECK), so an endpoint can be marked as an external A2A peer while every endpoint vended
+  before it reads `mcp` — no backfill, nothing existing changes its wake behavior. The store reads the
+  live marker and lets only the owning human flip it (another human's endpoint is `not_found`, a revoked
+  one `conflict`), and the change mutates no todo. A peer's fetched Agent Card is cached verbatim in the
+  agent's existing `runtime_meta` jsonb beside its source URL and fetch time; `internal/a2a.ProjectPeerCard`
+  reads name, description, skills, capabilities, the card `url` and security schemes at use time without
+  rewriting the peer's published document, so unknown extra fields survive whole. Registration, refresh,
+  the human API and the relay are later stories. See
+  [ADR-0059](docs/adrs/ADR-0059-external-a2a-agents-register-by-agent-card.md). Part of #640.
+
 - **External A2A agents register by agent card, and todos relay into their sessions.** Two proposed
   records close the gap between switchboard's MCP-vended endpoints and A2A-native runtimes like
   kagent. ADR-0059 / SPEC-0039 define the peer: an owning human registers an external agent by its
@@ -287,6 +671,62 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **The 1.0 relay message carries the work item in a single text part.** kagent's harness runtime
+  accepts exactly one user text part, so the relay's two-part message (a summary text part plus a
+  data part) failed the task before the agent ever ran ("harness runtime accepts exactly one user
+  text part"). The 1.0 send now leads with the summary and carries the work-item JSON in the same
+  text part; the v0.3 dialect keeps its text-plus-data pair.
+
+- **A 1.0 relay's push config no longer carries a token member kagent refuses.** kagent's A2A
+  push validation rejects a non-empty `token` on `taskPushNotificationConfig` ("push notification
+  token is not supported; verify the signed JWT instead") and signs each delivery JWT itself, so
+  a relay to a kagent peer answered 2xx at the HTTP level while the SSE stream carried the
+  rejection and no task was ever created. The 1.0 push config now omits the member — the callback
+  token already rides the URL path (`/relay/<token>`) — while the v0.3 dialect keeps it.
+
+- **A presence write that lands while its endpoint is being evaluated is no longer dropped.** The
+  evaluator ran one evaluation per endpoint at a time and discarded a second notification that
+  arrived mid-evaluation, so a quick second write (a clock-out cleared straight away) was not
+  re-evaluated until the 30-second sweep and its audit line named no writer. The notification is now
+  kept and the endpoint is evaluated once more, against that write's writer, as soon as the in-flight
+  evaluation finishes; several writes in one flight coalesce into that one further evaluation
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Presence Error Handling and Audit").
+
+- **A digest that died at the socket no longer marks its todos as told.** The transport reports a
+  pushed frame as written when its write returns, but the flush that puts it on the socket is
+  best-effort and its error was discarded, so a digest written to a dead stream was logged as
+  delivered and its todos were marked — which kept the heartbeat sweep off them for a backoff. The
+  stream's writer now records flush errors and the digest fails on them: it is logged, dropped
+  unmarked, and the sweep rings those todos
+  ([SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) scenario "Digest write fails").
+- **A digest is no longer queued on a session that only has a request in flight.** Digest
+  selection took any session with a request being served as one with an open notification stream,
+  so a session handling a `tools/call` could attract a digest that then failed to write. The todo
+  doorbell and both digests now share one streaming test. And a digest's mark is stamped with the
+  database's clock, the one the heartbeat sweep compares against, so an instance whose clock runs
+  ahead of or behind the database cannot have a summarized todo re-rung before its backoff elapses.
+- **Main builds again.** Two merged changes each declared a `presenceStore` interface in the MCP
+  package, which stopped `go build ./...`; the presence cache's interface is renamed
+  `presenceInputSource`. No behaviour changes.
+- **Two relays of one todo no longer carry the same message id.** The relay worker minted a
+  message id with 32 possible values instead of a time and 80 random bits, so the re-fire after a
+  lease expired repeated the first relay's id about one time in 32 and a peer deduplicating on
+  it would have dropped the re-fire ([SPEC-0040](docs/openspec/specs/agent-relay/spec.md) REQ-2).
+
+- **An endpoint that is clocked out is no longer rung, and its todos keep their re-rings.** Presence
+  now holds the doorbell ([ADR-0027](docs/adrs/ADR-0027-endpoint-presence-clock-in-clock-out.md),
+  [SPEC-0022](docs/openspec/specs/endpoint-presence/spec.md) REQ "Held Doorbells"). While an
+  endpoint's effective presence is `out`, a new todo rings none of its sessions and the heartbeat
+  sweep neither selects its todos nor spends their `ring_attempts`. Before, the sweep counted a ring
+  in the same statement that picked the row, so a todo that arrived at the start of a night off had
+  burned all five re-rings before its agent returned and was never rung again. Creation, dedup,
+  routing, work orders, every pull and lease verb, the reaper and retry scheduling are unchanged: an
+  agent that is out can still list, claim and complete. Each instance learns a presence change made
+  elsewhere within 5 seconds, from the `endpoint_presence` notification every presence write sends,
+  and within 30 seconds if that notification is lost. A doorbell dropped because a session's buffer
+  is full still wastes a re-ring; that is the existing lossy contract and is not changed here. An
+  `a2a` endpoint's agent relay is not filtered by presence in this change.
+
 - **Installed apps can finish the OAuth consent flow.** An app that registers an RFC 8252 private-use
   callback such as `wtf.stump.jackfield:/oauth-callback` was accepted at registration, but the consent
   page's CSP had no origin to add for a hostless callback, so `form-action` stayed `'self'` and Safari
@@ -472,7 +912,6 @@ reversed.
   the CLI's `User-Agent` changes the same way. Release container images report the tag
   too, and images built from `main` report a `git describe` version instead of a bare
   commit hash.
-
 
 ### Security
 

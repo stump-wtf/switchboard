@@ -61,5 +61,7 @@ becomes a todo the agent surface can drain.
 - Want the HTTP contract? The [API reference](/api) renders every endpoint from the OpenAPI spec.
 - Runtime errors need a queue owner too: [Route runtime telemetry to a worker](/guides/telemetry-relay)
   covers the source grant, scheduled relay, and validation through a worker acknowledgement.
+- An agent that keeps office hours? [Endpoint presence](/guides/endpoint-presence) covers
+  clocking it in and out, weekly shifts, what a held todo means, and the digests it gets on return.
 - Want the *why*? The [Decisions (ADRs)](/decisions) and [Specifications](/specs) are the canonical,
   governed design record this whole system is built from.

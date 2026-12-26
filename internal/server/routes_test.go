@@ -135,6 +135,10 @@ var sessionRoutes = map[string]bool{
 	"POST /endpoints/{id}/revoke": true,
 	"POST /endpoints/{id}/delete": true, // permanently delete a revoked endpoint (SPEC-0007)
 	"POST /endpoints/{id}/lease":  true, // edit the default claim lease in place (ADR-0043)
+	// The endpoint card's presence controls (SPEC-0022 REQ-7), owner-scoped in the store write.
+	"POST /endpoints/{id}/presence":       true,
+	"POST /endpoints/{id}/presence/clear": true,
+	"POST /endpoints/{id}/shift":          true,
 	// The endpoint card's notify-hook controls (SPEC-0024 REQ-10), owner-scoped in the store.
 	"POST /endpoints/{id}/hooks/{hookID}/disable": true,
 	"POST /endpoints/{id}/hooks/{hookID}/enable":  true,
@@ -163,7 +167,13 @@ var sessionRoutes = map[string]bool{
 	"POST /personas":                true, // direct single-form create persona
 	"POST /personas/{id}":           true, // update persona (incl. publish toggle)
 	"POST /personas/{id}/delete":    true, // delete persona
-	"POST /logout":                  true,
+	// A2A peers (SPEC-0039): the Peers view, the register form and the per-peer page.
+	"GET /peers":  true,
+	"POST /peers": true,
+	// The peer page's refresh form (SPEC-0039 REQ "Card Cache and Refresh"): session + CSRF.
+	"POST /peers/{id}/refresh": true,
+	"GET /peers/{id}":          true,
+	"POST /logout":             true,
 }
 
 // publicRoutes are the routes deliberately reachable without a session or bearer credential, each
@@ -193,6 +203,11 @@ var publicRoutes = map[string]bool{
 	// verified per-provider (HMAC/token; SPEC-0001); an unknown token 404s, so it is deliberately
 	// session-free.
 	"POST /webhooks/w/{token}": true,
+	// The agent relay's callback (ADR-0060; SPEC-0040 REQ-3): the peer's task-state frames close
+	// a relayed todo here. The unguessable 128-bit per-relay token in the path both routes and
+	// authenticates, the same pattern as the webhook above; an unknown token is the router's own
+	// 404, bodies are bounded at 256 KiB with unknown members refused, and each token is throttled.
+	"POST /relay/{token}": true,
 	// OAuth AS surface (ADR-0019; SPEC-0016): discovery documents are how an unauthenticated MCP
 	// client learns to authorize at all, and RFC 7591 dynamic registration is anonymous by design
 	// (public clients + PKCE) — the flow's human gate is the session-guarded consent screen, not

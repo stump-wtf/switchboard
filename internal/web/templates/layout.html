@@ -92,6 +92,8 @@
     {{/* Friends: revealed only when the friending capability is enabled (SPEC-0013 hidden-not-broken);
          the pending-incoming badge shows only when nonzero. */}}
     {{if .Shell.FriendsEnabled}}<li><a class="sb-rail__item" data-sb-nav="f" href="/friends"{{if eq .Shell.Active "friends"}} aria-current="page"{{end}}><span class="sb-rail__dot" aria-hidden="true"></span><span class="sb-rail__label">Friends</span>{{template "friend_badge" dict "Count" .Shell.FriendsIncoming}}</a></li>{{end}}
+    {{/* A2A peers (SPEC-0039): external agents registered by agent card. */}}
+    <li><a class="sb-rail__item" data-sb-nav="a" href="/peers"{{if eq .Shell.Active "peers"}} aria-current="page"{{end}}><span class="sb-rail__dot" aria-hidden="true"></span><span class="sb-rail__label">Peers</span></a></li>
   </ul>
   <p class="sb-rail__foot sb-conn{{if not .Shell.DBConnected}} sb-conn--down{{end}}"><span class="sb-conn__dot" aria-hidden="true"></span><span class="sb-conn__label">postgres · {{if .Shell.DBConnected}}connected{{else}}disconnected{{end}}</span></p>
 </nav>

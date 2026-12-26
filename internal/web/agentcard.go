@@ -43,17 +43,6 @@ func deriveSkills(verbSubset []string) []agentSkill {
 	return out
 }
 
-// agentCardCapabilities is the A2A `capabilities` object. Switchboard advertises ONLY discovery: no
-// streaming, no push notifications, no state-transition history, and — by omission of any JSON-RPC
-// interface — no direct task delegation. Work never flows through the card URL; it arrives as todos
-// (ADR-0010). Governing: SPEC-0009 REQ "Agent Card Mapping" (scenario "Card does not advertise
-// delegation intake").
-type agentCardCapabilities struct {
-	Streaming              bool `json:"streaming"`
-	PushNotifications      bool `json:"pushNotifications"`
-	StateTransitionHistory bool `json:"stateTransitionHistory"`
-}
-
 // agentCardProvider ties a card to the owning human's identity chain. It carries only the owner's
 // display name and the switchboard base URL — never owner PII (email, OIDC subject).
 // Governing: SPEC-0009 REQ "Agent Card Mapping" (scenario "Card provider ties to the owning human").
@@ -64,19 +53,26 @@ type agentCardProvider struct {
 
 // agentCard is a schema-shaped A2A Agent Card. Only outward-facing, owner-approved discovery metadata
 // appears: persona name/description, the discovery URL, owner provenance, derived skills, and the
-// discovery-only capabilities. No secret, credential, verb_subset, queue, or owner PII is projected.
-// Governing: SPEC-0009 REQ "Agent Card Mapping", REQ "Well-Known Card Endpoint".
+// derived capabilities. No secret, credential, verb_subset, queue, or owner PII is projected.
+//
+// The `capabilities` object is persona.Capabilities (internal/persona/capabilities.go): the shared
+// derivation the well-known card AND the A2A push-config capability gate both read, so a published
+// card and the gate consulting it can never disagree. Today the derivation is discovery-only — no
+// streaming, no push notifications, no state-transition history — because the delivery worker behind
+// push notifications is not operational yet; it flips as the backing stories land (ADR-0021).
+// Governing: SPEC-0009 REQ "Agent Card Mapping" (scenario "Card does not advertise delegation
+// intake"), REQ "Well-Known Card Endpoint", SPEC-0019 REQ "Capability Gate".
 type agentCard struct {
-	ProtocolVersion   string                `json:"protocolVersion"`
-	Name              string                `json:"name"`
-	Description       string                `json:"description"`
-	URL               string                `json:"url"`
-	Provider          agentCardProvider     `json:"provider"`
-	Version           string                `json:"version"`
-	Capabilities      agentCardCapabilities `json:"capabilities"`
-	DefaultInputModes []string              `json:"defaultInputModes"`
-	DefaultOutputMode []string              `json:"defaultOutputModes"`
-	Skills            []agentSkill          `json:"skills"`
+	ProtocolVersion   string               `json:"protocolVersion"`
+	Name              string               `json:"name"`
+	Description       string               `json:"description"`
+	URL               string               `json:"url"`
+	Provider          agentCardProvider    `json:"provider"`
+	Version           string               `json:"version"`
+	Capabilities      persona.Capabilities `json:"capabilities"`
+	DefaultInputModes []string             `json:"defaultInputModes"`
+	DefaultOutputMode []string             `json:"defaultOutputModes"`
+	Skills            []agentSkill         `json:"skills"`
 }
 
 // cardVersion is the persona-card schema version switchboard stamps on every card. Personas do not
@@ -131,7 +127,7 @@ func personaCard(baseURL string, p store.DiscoverablePersona) agentCard {
 		URL:               base + "/a/" + p.ID + "/",
 		Provider:          agentCardProvider{Organization: org, URL: base},
 		Version:           cardVersion,
-		Capabilities:      agentCardCapabilities{}, // discovery-only: all false
+		Capabilities:      persona.DeriveCapabilities(p.VerbSubset), // shared with the A2A push-config gate
 		DefaultInputModes: []string{"application/json"},
 		DefaultOutputMode: []string{"application/json"},
 		Skills:            deriveSkills(p.VerbSubset),

@@ -71,6 +71,18 @@ const (
 	NotifyDropped          = "dropped"
 	NotifyDisabledFailed   = "consecutive_failures"
 	NotifyDisabledByOp     = "operator"
+
+	// SPEC-0040 REQ-7 agent-relay label values.
+	RelayDelivered      = "delivered"
+	RelayFailed         = "failed"
+	RelayDropped        = "dropped"
+	RelayDisabledFailed = "consecutive_failures"
+	RelayDisabledByOp   = "operator"
+
+	// SPEC-0019 A2A push-notification label values.
+	A2APushDelivered = "delivered"
+	A2APushFailed    = "failed"
+	A2APushDropped   = "dropped"
 )
 
 // attemptOutcomes is the SPEC-0034 REQ-3 outcome set, the only values the attempts-closed counter's
@@ -79,6 +91,12 @@ var attemptOutcomes = []string{"completed", "failed", "released", "lease_expired
 
 // notifyAttemptResults is the bounded result label of switchboard_notify_hook_attempts_total.
 var notifyAttemptResults = []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"}
+
+// relayAttemptResults is the bounded result label of switchboard_relay_attempts_total.
+var relayAttemptResults = []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"}
+
+// a2aPushAttemptResults is the bounded result label of switchboard_a2a_push_attempts_total.
+var a2aPushAttemptResults = []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"}
 
 var (
 	// tokenLabel is the last-resort bound on free-ish label values (source, provider, trust_mode,
@@ -138,6 +156,15 @@ type Metrics struct {
 	notifyNotifications *prometheus.CounterVec
 	notifyAttempts      *prometheus.CounterVec
 	notifyDisabled      *prometheus.CounterVec
+
+	// SPEC-0040 REQ-7 agent-relay counters. No peer id, URL or host label, ever.
+	relayRelays        *prometheus.CounterVec
+	relayAttempts      *prometheus.CounterVec
+	relayPeersDisabled *prometheus.CounterVec
+
+	// SPEC-0019 A2A push-notification counters. No config id, task id, URL or host label, ever.
+	a2aPushDeliveries *prometheus.CounterVec
+	a2aPushAttempts   *prometheus.CounterVec
 
 	// REQ-6: a collector that could not compute its families says so here.
 	collectionErrors *prometheus.CounterVec
@@ -226,6 +253,26 @@ func New(opts Options) *Metrics {
 			Name: "switchboard_notify_hooks_disabled_total",
 			Help: "Notify hooks disabled, by reason (consecutive_failures|operator).",
 		}, []string{"reason"}),
+		relayRelays: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_relay_relays_total",
+			Help: "Agent relays (one message/send per todo transition), by outcome (delivered|failed|dropped). dropped counts a relay shed by a full delivery queue before any attempt.",
+		}, []string{"outcome"}),
+		relayAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_relay_attempts_total",
+			Help: "Outbound agent-relay attempts, by result (2xx|3xx|4xx|5xx|timeout|network|tls|rejected_ssrf).",
+		}, []string{"result"}),
+		relayPeersDisabled: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_relay_peers_disabled_total",
+			Help: "A2A peers whose relay was disabled, by reason (consecutive_failures|operator).",
+		}, []string{"reason"}),
+		a2aPushDeliveries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_a2a_push_deliveries_total",
+			Help: "A2A push-notification deliveries (one config's webhook POST sequence per task transition), by outcome (delivered|failed|dropped). dropped counts a delivery shed by a full queue or the per-host rate limit before any attempt.",
+		}, []string{"outcome"}),
+		a2aPushAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_a2a_push_attempts_total",
+			Help: "Outbound A2A push attempts, by result (2xx|3xx|4xx|5xx|timeout|network|tls|rejected_ssrf).",
+		}, []string{"result"}),
 
 		collectionErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "switchboard_metrics_collection_errors_total",
@@ -240,6 +287,8 @@ func New(opts Options) *Metrics {
 		m.quarantineItems, m.quarantineResolved,
 		m.collectionErrors,
 		m.notifyNotifications, m.notifyAttempts, m.notifyDisabled,
+		m.relayRelays, m.relayAttempts, m.relayPeersDisabled,
+		m.a2aPushDeliveries, m.a2aPushAttempts,
 		newRejectCollector(m.preIntakeRejects),
 	)
 	// Every bounded fault cause starts at zero, so the documented increase() alert has a baseline
@@ -505,6 +554,84 @@ func (m *Metrics) InitNotifyHookSeries() {
 	for _, reason := range []string{NotifyDisabledFailed, NotifyDisabledByOp} {
 		m.notifyDisabled.WithLabelValues(reason)
 	}
+}
+
+// InitRelaySeries pre-creates every agent-relay series at zero, on the same baseline reasoning as
+// InitNotifyHookSeries. Call it once where the relay worker is wired; a registry with no worker
+// stays honestly empty. Governing: SPEC-0040 REQ-7.
+func (m *Metrics) InitRelaySeries() {
+	if m == nil {
+		return
+	}
+	for _, outcome := range []string{RelayDelivered, RelayFailed, RelayDropped} {
+		m.relayRelays.WithLabelValues(outcome)
+	}
+	for _, r := range relayAttemptResults {
+		m.relayAttempts.WithLabelValues(r)
+	}
+	for _, reason := range []string{RelayDisabledFailed, RelayDisabledByOp} {
+		m.relayPeersDisabled.WithLabelValues(reason)
+	}
+}
+
+// RelayRelay counts one relay's final outcome: RelayDelivered, RelayFailed (after its attempts) or
+// RelayDropped (the delivery queue was full). Governing: SPEC-0040 REQ-4, REQ-7.
+func (m *Metrics) RelayRelay(outcome string) {
+	if m == nil {
+		return
+	}
+	m.relayRelays.WithLabelValues(oneOf(outcome, RelayDelivered, RelayFailed, RelayDropped)).Inc()
+}
+
+// RelayAttempt counts one outbound relay attempt by its bounded result. Governing: SPEC-0040 REQ-7.
+func (m *Metrics) RelayAttempt(result string) {
+	if m == nil {
+		return
+	}
+	m.relayAttempts.WithLabelValues(oneOf(result, relayAttemptResults...)).Inc()
+}
+
+// RelayPeerDisabled counts an A2A peer whose relay was disabled, automatically or by its human.
+// Governing: SPEC-0040 REQ-5, REQ-7.
+func (m *Metrics) RelayPeerDisabled(reason string) {
+	if m == nil {
+		return
+	}
+	m.relayPeersDisabled.WithLabelValues(oneOf(reason, RelayDisabledFailed, RelayDisabledByOp)).Inc()
+}
+
+// InitA2APushSeries pre-creates every A2A push-notification series at zero, on the same baseline
+// reasoning as InitRelaySeries. Call it once where the push dispatcher is wired; a registry with
+// no dispatcher leaves them honestly absent.
+func (m *Metrics) InitA2APushSeries() {
+	if m == nil {
+		return
+	}
+	for _, outcome := range []string{A2APushDelivered, A2APushFailed, A2APushDropped} {
+		m.a2aPushDeliveries.WithLabelValues(outcome)
+	}
+	for _, r := range a2aPushAttemptResults {
+		m.a2aPushAttempts.WithLabelValues(r)
+	}
+}
+
+// PushDelivery counts one push delivery's final outcome: delivered, failed (after its attempts)
+// or dropped (shed before any attempt). The unit is one config's delivery for one transition, so
+// a task with three registered configs counts up to three. Governing: SPEC-0019 REQ
+// "Authenticated, Retried Delivery", REQ "Delivery Deduplication".
+func (m *Metrics) PushDelivery(outcome string) {
+	if m == nil {
+		return
+	}
+	m.a2aPushDeliveries.WithLabelValues(oneOf(outcome, A2APushDelivered, A2APushFailed, A2APushDropped)).Inc()
+}
+
+// PushAttempt counts one outbound push attempt by its bounded result. Governing: SPEC-0019.
+func (m *Metrics) PushAttempt(result string) {
+	if m == nil {
+		return
+	}
+	m.a2aPushAttempts.WithLabelValues(oneOf(result, a2aPushAttemptResults...)).Inc()
 }
 
 // NotifyHookNotification counts one notification's final outcome: NotifyDelivered, NotifyFailed

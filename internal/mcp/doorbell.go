@@ -51,7 +51,7 @@ const (
 // invocations to do one todo's work, and N-1 of those found the row already claimed. Unicast makes
 // the herd a dispatch decision instead of a billing one.
 //
-// Selection prefers sessions that can actually receive. inflight > 0 means an open notification
+// Selection prefers sessions that can actually receive. streaming() means an open notification
 // stream (the hanging GET), which is exactly the condition under which pump's write succeeds; a
 // session without one has its doorbell dropped at the transport. Ringing a streamless session
 // while a streaming sibling sat idle would be a silent loss, so streaming candidates are tried
@@ -70,6 +70,16 @@ func (h *Handler) PublishTodoReady(t store.Todo) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	// Held doorbell (SPEC-0022 REQ-5): while the owning endpoint is out, none of its sessions is
+	// rung — the todo stays pending and keeps its whole re-ring budget for the agent's return.
+	// Evaluated once per todo, from the cache, under the same mutex the refreshes write under.
+	// This is the tenant check's other half: the todo is this endpoint's, and this endpoint is not
+	// here. An endpoint with no cached entry is not held (presence_cache.go).
+	// Governing: ADR-0027; SPEC-0011 REQ "Scope-Filtered Fan-Out" (presence filter).
+	if h.heldLocked(t.EndpointID, time.Now()) {
+		return
+	}
+
 	var streaming, idle []*mcpSession
 	for _, s := range h.sessions {
 		// Tenant boundary (ADR-0022): a session only ever receives doorbells for todos pinned to
@@ -82,7 +92,7 @@ func (h *Handler) PublishTodoReady(t store.Todo) {
 		if !s.queues[t.Queue] {
 			continue
 		}
-		if s.inflight.Load() > 0 {
+		if s.streaming() {
 			streaming = append(streaming, s)
 		} else {
 			idle = append(idle, s)
@@ -120,29 +130,17 @@ func (h *Handler) PublishTodoReady(t store.Todo) {
 }
 
 // AttachedEndpoints lists every endpoint that has at least one live session in this process,
-// deduplicated and sorted. The heartbeat sweep asks for it so it charges only the rows a ring can
-// actually land on: a todo rung while nothing is attached was marked as rung anyway, and those spent
-// re-rings are exactly what its consumer needs when it comes back (SPEC-0011 REQ "Doorbell
-// Heartbeat"). "Attached" is the same bar delivery already uses — a session whether or not its
-// notification stream is currently open — because PublishTodoReady falls back to a streamless
-// session, and a narrower list would leave such an endpoint's todos rung by nothing at all.
+// deduplicated and sorted — the session registry's view, presence aside. "Attached" is a session
+// whether or not its notification stream is currently open, because PublishTodoReady falls back to
+// a streamless session.
+//
+// The heartbeat sweep does NOT use this list: it asks Receivers (presence_cache.go), which is this
+// list narrowed to the endpoints that are effectively in. Passing the unfiltered list would charge
+// an out endpoint's todos for rings PublishTodoReady then drops (SPEC-0022 REQ-5 "Held Doorbells").
 func (h *Handler) AttachedEndpoints() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	seen := make(map[string]struct{}, len(h.sessions))
-	out := make([]string, 0, len(h.sessions))
-	for _, s := range h.sessions {
-		if s.endpointID == "" {
-			continue // a session on no endpoint owns no todos and matches no uuid
-		}
-		if _, dup := seen[s.endpointID]; dup {
-			continue
-		}
-		seen[s.endpointID] = struct{}{}
-		out = append(out, s.endpointID)
-	}
-	sort.Strings(out)
-	return out
+	return h.attachedEndpointsLocked()
 }
 
 // attachRingTimeout bounds the catch-up query. The stream is already open; a slow store must not
@@ -162,7 +160,18 @@ const attachRingTimeout = 5 * time.Second
 //
 // @justinabrahms 09/13/2026 - Added: a restarted worker waited out the sweep's first backoff for
 // work that had landed while it was down, and never heard of rows whose ring budget was spent.
+//
+// An endpoint that is out is not rung here either (SPEC-0022 REQ-5 "Held Doorbells"): its work
+// stays pending with its whole ring budget until it is back in. Ringing it would spend that budget
+// on a session that is winding down, and each failed write would count toward the deaf-consumer
+// warning in pump — reading a planned night off as a fault. ADR-0027 names that confusion as the
+// failure presence exists to remove.
+//
+// @joestump-agent 12/20/2026 - Added the presence gate (#469).
 func (h *Handler) ringOnAttach(s *mcpSession) {
+	if h.heldEndpoint(s.endpointID) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), attachRingTimeout)
 	defer cancel()
 	queues := make([]string, 0, len(s.queues))
@@ -205,35 +214,72 @@ func (h *Handler) ringOnAttach(s *mcpSession) {
 // stream is open the write is rejected and the doorbell is dropped with a log line — never
 // retried into a blocking path (SPEC-0011 REQ "Error Handling Standards"). The pump exits when
 // reapOnClose closes the buffer after the session ends.
+//
+// The clock-in digest rides the same pump (digest.go), because it is the one goroutine that
+// writes this session's stream. A digest carries its own reply: its todos are marked only if the
+// write succeeded, so unlike a todo doorbell the caller has to be told the outcome.
 func (h *Handler) pump(s *mcpSession) {
 	defer h.wg.Done()
-	for t := range s.doorbells {
-		msg, err := channelNotification(t)
-		if err != nil {
-			h.log.Error("mcp doorbell encode", "slug", s.slug, "todo_id", t.ID, "err", err)
-			continue
-		}
-		if err := s.conn.Write(context.Background(), msg); err != nil {
-			// Expected whenever the agent holds no open notification stream: the push is only a
-			// hint, so it is logged and dropped, and the todo stays pending for the pull loop.
-			h.log.Debug("mcp doorbell dropped", "slug", s.slug, "todo_id", t.ID, "err", err)
-			// One failure is routine. A session that has failed every push in a row is a deaf
-			// consumer — attached, initialized, and receiving nothing — which is the failure this
-			// warning exists to make visible. Emitted once per failure run, not once per push, so a
-			// busy queue cannot turn it into a flood.
-			if n := s.doorbellFails.Add(1); n >= doorbellDeafThreshold && s.doorbellWarned.CompareAndSwap(false, true) {
-				h.log.Warn("mcp doorbell undeliverable — consumer attached but receiving nothing",
-					"slug", s.slug, "session", s.id, "consecutive_failures", n, "err", err)
+	for {
+		select {
+		case t, ok := <-s.doorbells:
+			if !ok {
+				h.failQueuedDigests(s)
+				return
 			}
-		} else {
-			h.log.Debug("mcp doorbell delivered", "slug", s.slug, "todo_id", t.ID, "queue", t.Queue)
-			// Recovered: reset the run so a later outage warns again rather than staying silent
-			// because it already warned once in this session's lifetime.
-			if s.doorbellFails.Swap(0) >= doorbellDeafThreshold {
-				h.log.Info("mcp doorbell recovered", "slug", s.slug, "session", s.id)
-			}
-			s.doorbellWarned.Store(false)
+			h.writeTodoDoorbell(s, t)
+		case d := <-s.digests:
+			d.reply <- h.writeDigestFrame(s, d.msg)
 		}
+	}
+}
+
+// failQueuedDigests answers every digest still queued behind a session that has ended, so no
+// caller waits out its timeout for a write that will never happen, and marks the session closed
+// so none is queued on it afterwards. Both under h.mu, the lock queueDigest enqueues under, so
+// a digest is either drained here or refused there — never left on a dead session's queue.
+// Nothing is marked.
+func (h *Handler) failQueuedDigests(s *mcpSession) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s.digestsClosed = true
+	for {
+		select {
+		case d := <-s.digests:
+			d.reply <- errDigestSessionClosed
+		default:
+			return
+		}
+	}
+}
+
+// writeTodoDoorbell encodes and writes one todo doorbell, and keeps the deaf-consumer accounting.
+func (h *Handler) writeTodoDoorbell(s *mcpSession, t store.Todo) {
+	msg, err := channelNotification(t)
+	if err != nil {
+		h.log.Error("mcp doorbell encode", "slug", s.slug, "todo_id", t.ID, "err", err)
+		return
+	}
+	if err := s.conn.Write(context.Background(), msg); err != nil {
+		// Expected whenever the agent holds no open notification stream: the push is only a
+		// hint, so it is logged and dropped, and the todo stays pending for the pull loop.
+		h.log.Debug("mcp doorbell dropped", "slug", s.slug, "todo_id", t.ID, "err", err)
+		// One failure is routine. A session that has failed every push in a row is a deaf
+		// consumer — attached, initialized, and receiving nothing — which is the failure this
+		// warning exists to make visible. Emitted once per failure run, not once per push, so a
+		// busy queue cannot turn it into a flood.
+		if n := s.doorbellFails.Add(1); n >= doorbellDeafThreshold && s.doorbellWarned.CompareAndSwap(false, true) {
+			h.log.Warn("mcp doorbell undeliverable — consumer attached but receiving nothing",
+				"slug", s.slug, "session", s.id, "consecutive_failures", n, "err", err)
+		}
+	} else {
+		h.log.Debug("mcp doorbell delivered", "slug", s.slug, "todo_id", t.ID, "queue", t.Queue)
+		// Recovered: reset the run so a later outage warns again rather than staying silent
+		// because it already warned once in this session's lifetime.
+		if s.doorbellFails.Swap(0) >= doorbellDeafThreshold {
+			h.log.Info("mcp doorbell recovered", "slug", s.slug, "session", s.id)
+		}
+		s.doorbellWarned.Store(false)
 	}
 }
 
@@ -311,7 +357,12 @@ func channelNotification(t store.Todo) (*jsonrpc.Request, error) {
 		"todo_id": neutralize(t.ID),
 		"queue":   neutralize(t.Queue),
 	}
-	if t.Kind != "" {
+	// A todo whose own kind is "digest" is not announced as one: `kind = digest` with no
+	// `todo_id` is how a consumer tells the clock-in digest from a todo doorbell (SPEC-0011 REQ
+	// "Push Notification Shape"), so the todo's kind moves to its own key when it would collide.
+	if t.Kind == digestKind {
+		meta["todo_kind"] = neutralize(t.Kind)
+	} else if t.Kind != "" {
 		meta["kind"] = neutralize(t.Kind)
 	}
 	if t.Source != "" {

@@ -40,14 +40,20 @@ Everything comes from the environment; `serve` takes no flags.
 | `SWITCHBOARD_GITHUB_CLIENT_ID` | — | Optional second login provider (GitHub OAuth, ADR-0026). When set with its secret, the login page gains "Log in with GitHub". |
 | `SWITCHBOARD_GITHUB_CLIENT_SECRET` | — | |
 | `SWITCHBOARD_GITHUB_REDIRECT_URL` | `<base>/auth/callback` | Override only if your proxy rewrites paths. |
-| `SWITCHBOARD_SECRET_ENCRYPTION_KEY` | — | Recommended. Encrypts webhook signing secrets at rest. 32 bytes, base64 or hex. **Empty stores them in plaintext**; see [Secrets at rest](/guides/security-model#secrets-at-rest). |
+| `SWITCHBOARD_SECRET_ENCRYPTION_KEY` | — | Recommended. Encrypts webhook signing secrets at rest; required to store the auth descriptor (bearer token or API key) of a registered A2A peer — without it, registering a peer with a descriptor answers 503, and one without still registers. 32 bytes, base64 or hex. **Empty stores them in plaintext**; see [Secrets at rest](/guides/security-model#secrets-at-rest). |
 | `SWITCHBOARD_WEBHOOK_ALLOW_SUPPLIED_SECRET` | off | Lets `create_webhook` accept a `signing_secret` for a source Switchboard normally mints secrets for (GitHub, Gitea, Cairn). Off, such a call is refused with `invalid_argument`, because a secret you pasted is one more secret to track and rotate. Provider-issued secrets — Stripe's and Slack's — are always accepted, are never stored in plaintext (they need `SWITCHBOARD_SECRET_ENCRYPTION_KEY`), and are recorded in `webhook_secret_audit` with a fingerprint of who wrote which. Such a webhook reports `secret_supplied: true`, and `rotate_webhook` replaces its secret with a minted one. |
 | `SWITCHBOARD_DEV_LOGIN` | off | Unauthenticated local login. Never in production. |
 | `SWITCHBOARD_WEBHOOK_RATE_RPS` | `10` | Per-client-IP refill rate (requests/second) of the inbound webhook throttle. Raise it if a producer's bursts outrun the bucket: a sender that never retries a `429` — Gitea deliveries among them — loses every event the limiter rejects. Per-webhook bucketing after signature verification is a tracked follow-up. Must be a positive integer. |
 | `SWITCHBOARD_WEBHOOK_BURST` | `20` | Per-client-IP bucket capacity of the same throttle: how many deliveries may arrive at once before throttling starts. Raise it together with the rate for a sender that files batches. Must be a positive integer. |
 | `SWITCHBOARD_NOTIFY_HOOK_MAX` | `5` | Per-endpoint ceiling on outbound notify hooks. `0` turns notify hooks off. Notify hooks also require `SWITCHBOARD_SECRET_ENCRYPTION_KEY`: without it, no hook can be created, because a hook secret is never stored in plaintext. |
-| `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks may target despite the private-address rule. Off by default. **Read the warning below before setting it.** |
-| `SWITCHBOARD_PUSH_ALLOW_HTTP` | off | Allows plain `http://` notify-hook targets. Never in production: notifications then travel unencrypted. |
+| `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks may target despite the private-address rule. Off by default. Until `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` is set, A2A peer card fetches fall back to this list. **Read the warning below before setting it.** |
+| `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` | empty | Comma-separated CIDRs that A2A peer Agent Card fetches (registration and refresh) and the card's work URL may target despite the private-address rule. Off by default. Empty falls back to `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS`, so a deployment that set only the notify-hook list before peers existed keeps working; **the same warning applies**. |
+| `SWITCHBOARD_A2A_PEER_CARD_TTL` | `24h` | How stale a peer's cached Agent Card may be before its next use re-fetches it. A refresh that fails keeps the old card. Must be a positive duration. |
+| `SWITCHBOARD_RELAY_QUEUE_SIZE` | `1024` | Relays the agent-relay delivery queue holds per instance. A relay produced while it is full is dropped and counted; its todo stays pending and claimable. |
+| `SWITCHBOARD_RELAY_WORKERS` | `8` | Relays one instance delivers at once. |
+| `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` | `5s` | How long one relay attempt may take, connection to response headers. A slower peer is a timeout attempt and is retried. |
+| `SWITCHBOARD_RELAY_MAX_ATTEMPTS` | `3` | Attempts one relay gets, 1 to 3. The spec caps it at three. |
+| `SWITCHBOARD_PUSH_ALLOW_HTTP` | off | Allows plain `http://` notify-hook targets and A2A peer Agent Card URLs. Never in production: notifications then travel unencrypted. |
 | `SWITCHBOARD_METRICS_TOKEN` | — | Scrape token for `GET /metrics`. Unset, the endpoint answers `401` to everything. At least 32 bytes. See [Metrics](#metrics). |
 | `SWITCHBOARD_FRIENDING`, `SWITCHBOARD_PERSONAS`, `SWITCHBOARD_A2A`, `SWITCHBOARD_A2UI` | off | Advanced capabilities, hidden until switched on. |
 | `SWITCHBOARD_ATTEMPT_SUMMARY_FROM_RESULT` | off | Set to `true` so a `complete` or `fail` with no `summary` stores the compact JSON of its `result` as the attempt summary. Off because clients written before attempt history never expected anyone else to read `result`: turning it on replays it to every later claimer in `prior_attempts` and `get_todo`. See [Attempt history](/guides/attempt-history#summary-from-result). |
@@ -61,12 +67,18 @@ todos interrupted indefinitely). They are read while
 the service runs, so a change needs no restart. See
 [Attempt history](/guides/attempt-history#retention).
 
-:::danger `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` exposes those ranges to every tenant
-Notify hooks refuse private, loopback, link-local, unique-local, CGNAT and multicast targets, so an
-agent cannot aim Switchboard at your internal network. The allowlist lifts that for the ranges you
-list, **for every endpoint of every human on the instance**, not only yours. Use it only on a
-single-tenant or homelab install, and list the narrowest ranges that work: `127.0.0.1/32` for a
-receiver on the same host, or one LAN host's `/32`.
+:::danger `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` and `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` expose those ranges to every tenant
+Notify hooks and A2A peer card fetches (registering a peer, refreshing its card, and relaying work
+to the card's URL) refuse private, loopback, link-local, unique-local, CGNAT and multicast targets,
+so an agent cannot aim Switchboard at your internal network. Each allowlist lifts that for the
+ranges you list, **for every endpoint of every human on the instance**, not only yours. Use them
+only on a single-tenant or homelab install, and list the narrowest ranges that work: `127.0.0.1/32`
+for a receiver on the same host, or one LAN host's `/32`.
+
+The card-fetch list is its own setting so that opening a range for a LAN notify receiver does not
+silently admit LAN card URLs too. It is empty by default and then falls back to the notify-hook
+list, which is what deployments ran before the setting existed; set it explicitly (even to a
+narrower list) to split the two.
 
 - Loopback and link-local are opened only by an entry that lies wholly inside them, such as
   `127.0.0.1/32`. A broad entry like `0.0.0.0/0` never opens `127.0.0.1` or `169.254.169.254`.
@@ -146,6 +158,7 @@ docker compose logs switchboard
 level=INFO msg="database ready"
 level=INFO msg="switchboard listening" addr=0.0.0.0:8080 base_url=http://127.0.0.1:8080 oidc=false dev_login=false
 level=INFO msg="listening for todo_ready wakeups" channel=todo_ready
+level=INFO msg="listening for notifications" channel=endpoint_presence
 ```
 
 `curl http://127.0.0.1:8080/login` then returns the login page. With no OIDC configured it says
@@ -180,6 +193,7 @@ level=INFO msg="database ready"
 level=INFO msg="webhook signing secrets encrypted at rest"
 level=INFO msg="switchboard listening" addr=127.0.0.1:8080 base_url=https://switchboard.example.com oidc=true dev_login=false
 level=INFO msg="listening for todo_ready wakeups" channel=todo_ready
+level=INFO msg="listening for notifications" channel=endpoint_presence
 ```
 
 Check the `oidc=` and `dev_login=` values on that line: they tell you which login paths are live.
@@ -197,7 +211,10 @@ network, use `sslmode=verify-full`.
 | `config: SWITCHBOARD_METRICS_TOKEN is N bytes; it must be at least 32 …` | The scrape token is too short. It must also be printable ASCII with no spaces. |
 | `config: SWITCHBOARD_NOTIFY_HOOK_MAX="…" must be a non-negative integer` | The notify-hook ceiling is not a whole number. Use `0` to turn notify hooks off. |
 | `config: SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS: … is not a CIDR range or IP address` | An allowlist entry is malformed. Use CIDRs such as `127.0.0.1/32`, separated by commas. |
+| `config: SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS: … is not a CIDR range or IP address` | Same, for the A2A card-fetch allowlist. |
+| `config: SWITCHBOARD_A2A_PEER_CARD_TTL="…" must be a positive duration …` | The card TTL is not a positive duration such as `24h`. Leave it unset for the default. |
 | `config: SWITCHBOARD_WEBHOOK_RATE_RPS="…" must be a positive integer …` | The inbound webhook throttle's refill rate is not a positive whole number. Leave it unset for the default (`10`). |
+| `config: SWITCHBOARD_RELAY_… must be …` | An agent-relay delivery setting is not a positive whole number (`QUEUE_SIZE`, `WORKERS`), a positive duration such as `5s` (`ATTEMPT_TIMEOUT`), or 1 to 3 (`MAX_ATTEMPTS`). Leave it unset for the default. |
 | `config: SWITCHBOARD_WEBHOOK_BURST="…" must be a positive integer …` | The inbound webhook throttle's burst is not a positive whole number. Leave it unset for the default (`20`). |
 
 Each of these exits immediately and says which one it is.
@@ -249,6 +266,26 @@ These rules matter more than the rest:
 
 Switchboard is a complete OIDC relying party with its own login, so don't put forward-auth in front
 of it.
+
+## Presence: no settings, three things to know
+
+Endpoint presence ([guide](/guides/endpoint-presence)) adds no environment variable and no flag.
+An endpoint with no shift and no override behaves exactly as it did before presence existed. Three
+things matter when you run it:
+
+- **Every instance listens on `endpoint_presence`.** It is the same kind of dedicated LISTEN
+  connection as `todo_ready`, and it is what makes a clock-out on one instance hold doorbells on
+  the others within seconds. A periodic check every 30 seconds is the fallback, so a blocked or
+  dropped notification costs at most 30 seconds of extra rings, never a lost one.
+- **A digest is one frame on the notification stream.** It goes through the same long-lived `GET`
+  as a todo doorbell, so the reverse-proxy rules above apply to it unchanged. If your proxy puts a
+  write timeout on `/mcp/*`, or buffers it, digests fail at the socket; switchboard logs
+  `mcp clock-in digest write failed; dropped, nothing marked` and the sweep rings the todos
+  individually afterwards. It degrades to rings, not to silence.
+- **Nothing to tune, and no metric yet.** The digest's 10-minute reconnect window, the 8-hour cap
+  on an agent's `clock_in`, and the ring budget a digest mark leaves alone are fixed. To see what
+  presence did, read the log: one `endpoint presence changed` line per change, with the endpoint,
+  the old and new presence, who changed it and until when.
 
 ## Sign-in (OIDC)
 

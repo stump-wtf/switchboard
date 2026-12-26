@@ -84,8 +84,9 @@ type Store struct {
 	// doorbellHook mirrors todoHook for push-eligible creations (the MCP channel doorbell).
 	doorbellHook atomic.Pointer[TodoDoorbellHook]
 	// readyHook observes push-eligible transitions into pending — creations AND requeues — for the
-	// SPEC-0024 notify-hook dispatcher (SetTodoReadyHook).
-	readyHook atomic.Pointer[TodoReadyHook]
+	// SPEC-0024 notify-hook dispatcher and the SPEC-0040 agent-relay trigger (SetTodoReadyHook,
+	// AddTodoReadyHook).
+	readyHook atomic.Pointer[[]TodoReadyHook]
 	// deadLetterHook observes the transitions that dead-letter a todo, for the notify-hook
 	// dispatcher (SetTodoDeadLetteredHook, issue #588).
 	deadLetterHook atomic.Pointer[TodoDeadLetteredHook]
@@ -197,14 +198,41 @@ const (
 // Safety".
 type TodoReadyHook func(t Todo, reason string)
 
-// SetTodoReadyHook registers fn (nil clears it). It is separate from the doorbell hook so a
-// subscriber is not subject to the doorbell's re-ring suppression (SPEC-0024 REQ-6).
+// SetTodoReadyHook registers fn as the ready hook's only subscriber, provided none is registered
+// yet; nil clears every subscriber. A second setter is refused: it leaves the subscribers already
+// there (the notify-hook dispatcher, the agent-relay trigger) in place and changes nothing, so no
+// later wiring can silently drop a subscription. To subscribe beside another one use
+// AddTodoReadyHook. It is separate from the doorbell hook so a subscriber is not subject to the
+// doorbell's re-ring suppression (SPEC-0024 REQ-6).
 func (s *Store) SetTodoReadyHook(fn TodoReadyHook) {
 	if fn == nil {
 		s.readyHook.Store(nil)
 		return
 	}
-	s.readyHook.Store(&fn)
+	fns := []TodoReadyHook{fn}
+	s.readyHook.CompareAndSwap(nil, &fns)
+}
+
+// AddTodoReadyHook subscribes fn beside the hook(s) already registered, without replacing them:
+// the notify-hook dispatcher and the agent-relay trigger both branch at this one seam (ADR-0060
+// "One trigger, many wakes"). SetTodoReadyHook(nil) still clears every subscriber. Safe against a
+// concurrent fire; adding after transitions have happened subscribes to the next one only.
+func (s *Store) AddTodoReadyHook(fn TodoReadyHook) {
+	if fn == nil {
+		return
+	}
+	for {
+		old := s.readyHook.Load()
+		var fns []TodoReadyHook
+		if old != nil {
+			fns = append(append([]TodoReadyHook(nil), (*old)...), fn)
+		} else {
+			fns = []TodoReadyHook{fn}
+		}
+		if s.readyHook.CompareAndSwap(old, &fns) {
+			return
+		}
+	}
 }
 
 func (s *Store) fireReady(t Todo, reason string) {
@@ -217,8 +245,8 @@ func (s *Store) fireReady(t Todo, reason string) {
 	if t.Queue == QueueQuarantine || t.State == StateBlocked {
 		return
 	}
-	fn := s.readyHook.Load()
-	if fn == nil {
+	fns := s.readyHook.Load()
+	if fns == nil {
 		return
 	}
 	// A paused queue stays quiet (ADR-0048): intake persists, but no wake reaches a consumer the
@@ -227,7 +255,9 @@ func (s *Store) fireReady(t Todo, reason string) {
 	if s.queuePausedQuiet(t.Queue) {
 		return
 	}
-	(*fn)(t, reason)
+	for _, fn := range *fns {
+		fn(t, reason)
+	}
 }
 
 // Reasons a TodoDeadLetteredHook is told why the todo stopped for want of a person.

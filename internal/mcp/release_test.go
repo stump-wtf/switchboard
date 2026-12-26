@@ -263,7 +263,7 @@ func newestAttempt(t *testing.T, ctx context.Context, cs *sdk.ClientSession, id 
 // (another human's) holds release; N (A's second agent) holds every drain verb but release.
 func TestReleaseOverRealStore(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 

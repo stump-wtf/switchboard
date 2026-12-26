@@ -33,6 +33,7 @@ import (
 	"github.com/stump-wtf/switchboard/internal/buildinfo"
 	"github.com/stump-wtf/switchboard/internal/cred"
 	"github.com/stump-wtf/switchboard/internal/oauthsrv"
+	"github.com/stump-wtf/switchboard/internal/presence"
 	"github.com/stump-wtf/switchboard/internal/routing"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
@@ -80,6 +81,11 @@ func instructionsFor(def *int) string {
 	return `Todos routed to you arrive as <channel source="switchboard"> doorbell events ` +
 		`(notifications/claude/channel) on this session's notification stream. The durable todo ` +
 		`queue is the record: a doorbell is only a hint, and a missed push is never a lost todo.` + "\n" +
+		`A doorbell with meta.kind "digest" and no meta.todo_id is a summary of the work that waited ` +
+		`while this endpoint was out or had no session: how many todos, on which queues. It names ` +
+		`no todo. Answer it ` +
+		`with claim_next, once per turn, until there is none left.` + "\n" +
+		`Every other doorbell names one todo in meta.todo_id: claim that id, then do the work.` + "\n" +
 		`Take work with claim_next, or with claim for a specific todo id. list_todos, where this ` +
 		`endpoint grants it, shows waiting work; you do not need it to work the queue.` + "\n" +
 		`Every claim holds a lease for ` + seconds + ` seconds (` + whose + `) unless you pass ` +
@@ -258,8 +264,15 @@ type Handler struct {
 	// notifyHooks carries the SPEC-0024 notify-hook verbs' store, SSRF validator and ceiling
 	// (SetNotifyHooks). Nil until wired: a granted notify-hook verb then answers unavailable.
 	notifyHooks atomic.Pointer[NotifyHookConfig]
+	// peerManager carries the SPEC-0039 A2A peer surface (SetPeerManager): the operator API's own
+	// register, list and refresh paths. Nil until wired: a granted peer verb then answers unavailable.
+	peerManager atomic.Pointer[PeerManager]
 
 	idleTimeout time.Duration
+
+	// now is the clock the presence self verbs decide with (presence_verbs.go); tests replace it.
+	// Nil reads as time.Now.
+	now func() time.Time
 
 	// streamKeepAlive overrides defaultStreamKeepAlive: the gap between keep-alive comments on an
 	// idle standalone notification stream (keepalive.go). Nil reads as the default, and it is read
@@ -272,10 +285,35 @@ type Handler struct {
 	sessions map[string]*mcpSession
 	closed   bool
 
+	// streamOpenHook, when set, runs after a freshly opened stream's onStreamOpen work (the
+	// reconnect digest and catch-up ring) has finished, with that session. It is a test seam: the
+	// digest tests wait on it so a test's backlog is set only after the reconnect digest has run
+	// (#677). Nil outside tests, and guarded by mu.
+	streamOpenHook func(*mcpSession)
+
 	// doorbellRR is the per-endpoint round-robin cursor for unicast doorbell delivery, guarded by
 	// mu alongside sessions. Keyed by endpoint id; entries are dropped when an endpoint's last
 	// session goes away, so the map tracks live endpoints rather than growing forever.
 	doorbellRR map[string]uint64
+
+	// presence caches each attached endpoint's presence inputs by endpoint id (presence_cache.go):
+	// heldLocked answers from it on the doorbell hot path with no query. Loaded on session
+	// creation, refreshed by RefreshPresence. Entries leave with the endpoint's last session.
+	// Governing: ADR-0027, SPEC-0022 REQ-5 "Held Doorbells".
+	presence map[string]presence.Inputs
+
+	// digestSeen is, per endpoint with a session here, the transition this instance last sent a
+	// digest for (digest.go). A claimant delivers on claiming AND hears its own broadcast, so this
+	// is what keeps that to one digest. Entries leave with the endpoint's last session.
+	digestSeen map[string]string
+
+	// reconnectRung is, per endpoint, when this instance last sent a reconnect digest (digest.go,
+	// onStreamOpen). It is the reconnect digest's rate limit — one per endpoint per instance per
+	// reconnectDigestTTL, so a crashing and reconnecting agent is not rung repeatedly — and it is
+	// process state on purpose: each instance gates only itself, and a restart may send one more.
+	// Pruned of expired entries on use, so it never grows past the live endpoints.
+	// Governing: ADR-0027; SPEC-0022 REQ "Clock-In Digest" scenario "Reconnect loop".
+	reconnectRung map[string]time.Time
 
 	wg        sync.WaitGroup
 	done      chan struct{}
@@ -297,12 +335,15 @@ func New(st ToolStore, log *slog.Logger) *Handler {
 		rl:    newRateLimiter(20, 40),
 		// Replay is bounded well under the read budget (5 rps / 20 burst vs. 20 / 40): enough for
 		// interactive local-consumer testing, far too little for amplification or SSRF sweeps.
-		replayRL:    newRateLimiter(5, 20),
-		replayGuard: newReplayGuard(nil),
-		idleTimeout: sessionIdleTimeout,
-		sessions:    map[string]*mcpSession{},
-		doorbellRR:  map[string]uint64{},
-		done:        make(chan struct{}),
+		replayRL:      newRateLimiter(5, 20),
+		replayGuard:   newReplayGuard(nil),
+		idleTimeout:   sessionIdleTimeout,
+		sessions:      map[string]*mcpSession{},
+		doorbellRR:    map[string]uint64{},
+		presence:      map[string]presence.Inputs{},
+		digestSeen:    map[string]string{},
+		reconnectRung: map[string]time.Time{},
+		done:          make(chan struct{}),
 	}
 	if sb, err := routing.NewSandbox(""); err == nil {
 		h.SetRouter(sb)
@@ -555,6 +596,9 @@ func (h *Handler) newServer(ep store.AuthEndpoint) *sdk.Server {
 	h.registerTrustedActorTools(srv, ep)
 	// The SPEC-0024 notify-hook verbs (notify_hooks.go): granted separately, never by default.
 	h.registerNotifyHookTools(srv, ep)
+	// The SPEC-0039 A2A peer verbs (a2a_peers.go): granted separately, never by default, like the
+	// notify-hook verbs — they make Switchboard fetch a tenant-chosen URL.
+	h.registerA2APeerTools(srv, ep)
 	h.registerEventResources(srv, ep)
 	// The #102 A2UI resource surface (a2ui.go): queue and todo detail rendered as
 	// application/a2ui+json for A2UI-capable hosts.

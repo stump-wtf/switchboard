@@ -35,6 +35,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/stump-wtf/switchboard/internal/a2a"
 	"github.com/stump-wtf/switchboard/internal/cred"
 	"github.com/stump-wtf/switchboard/internal/lease"
 	"github.com/stump-wtf/switchboard/internal/manage"
@@ -57,6 +58,17 @@ type apiHandler struct {
 	// guard's defaults, the same rules replay_webhook_event applies. Governing: SPEC-0033 REQ "Owned
 	// Replay Targets".
 	replayGuard *push.Validator
+	// peerGuard is the SSRF guard every peer card fetch and the card's work url go through
+	// (api_a2a_peers.go): the operator's scheme opt-in, CIDR allowlist and listen addresses. Nil
+	// is the guard's https-only defaults.
+	peerGuard *push.Validator
+	// peerFetch overrides the card fetcher's dial step, so a DB suite can reach a local listener
+	// after the guard has approved a public address. Nil is the production fetcher.
+	peerFetch *a2a.CardFetcher
+	// peerRefresh re-fetches a peer's cached card: on request, when staler than the TTL at next use,
+	// and after a delivery failure (api_a2a_peers.go). Nil leaves refresh answering unavailable and
+	// the TTL check off.
+	peerRefresh *a2a.Refresher
 	// rules is the rule-management code the MCP rule verbs also run (internal/manage), driven here by
 	// the calling human (api_webhooks.go). Its Router is the MCP handler's sandbox when one is wired
 	// (newRouter), and unavailable otherwise. Governing: SPEC-0035 REQ "Shared Implementation With MCP".
@@ -141,21 +153,36 @@ func (a *apiHandler) Routes() chi.Router {
 		r.Get("/endpoints", a.ListEndpoints)
 		r.Post("/endpoints/{ref}/revoke", a.RevokeEndpoint)
 		r.Get("/endpoints/{ref}/scope/widenings", a.ListEndpointScopeWidenings)
+		// An endpoint's presence and shift are owner-only reads: ownedEndpoint answers 404 for
+		// another human's endpoint. Governing: SPEC-0022 REQ-7 "Operator Presence Controls".
+		r.Get("/endpoints/{ref}/presence", a.GetEndpointPresence)
 		r.Post("/endpoints/{ref}/todos", a.PushTodo)
 		r.Get("/agents", a.ListAgents)
 		r.Get("/queues", a.ListQueues) // ADR-0048
+		r.Get("/peers", a.ListPeers)
+		r.Get("/peers/{ref}", a.GetPeer)
 	})
 	// Editing an endpoint's settings draws from the per-human write bucket, like the other SPEC-0035
 	// writes. Governing: ADR-0043, SPEC-0035 "Rate Limiting".
 	r.Group(func(r chi.Router) {
 		r.Use(maxBytes(64<<10), a.perHuman(a.writeRL))
 		r.Patch("/endpoints/{ref}", a.EditEndpoint)
+		// Clocking an endpoint in or out and setting its shift are operator writes on an endpoint
+		// the caller owns: the edit route's bucket, the same ownership check and 409 on a revoked
+		// endpoint. Governing: SPEC-0022 REQ-7, REQ-2 "Shift Schedule".
+		r.Put("/endpoints/{ref}/presence", a.SetEndpointPresence)
+		r.Delete("/endpoints/{ref}/presence", a.ClearEndpointPresence)
+		r.Put("/endpoints/{ref}/shift", a.SetEndpointShift)
 		// A widen changes an endpoint's grant, so it shares the edit route's write bucket.
 		// Governing: ADR-0049 (proposed).
 		r.Post("/endpoints/{ref}/scope/widen", a.WidenEndpointScope)
 		// Pausing a queue is an operator write (ADR-0048): same bucket as the others.
 		r.Post("/queues/{queue}/pause", a.PauseQueue)
 		r.Post("/queues/{queue}/resume", a.ResumeQueue)
+		// Registering a peer is an operator write that makes switchboard an outbound HTTP client:
+		// same write bucket, same 64 KiB cap (SPEC-0039 "Rate Limiting", "Request Body Size Limits").
+		r.Post("/peers", a.RegisterPeer)
+		r.Post("/peers/{ref}/refresh", a.RefreshPeer)
 	})
 	a.webhookRoutes(r)
 	return r

@@ -12,9 +12,11 @@ package server
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -254,4 +256,64 @@ func TestReaperSweepsStalledQueuesEveryTick(t *testing.T) {
 	waitFor(t, func() bool { return strings.Contains(buf.String(), "queue stall nudge") }, "the failed stall sweep was not logged")
 	cancel()
 	<-done
+}
+
+// tallyReapStore counts the reaper's receiver-blind sweeps: lease recovery and retry scheduling.
+type tallyReapStore struct {
+	fakeReapStore
+	reaps, retries atomic.Int64
+}
+
+func (f *tallyReapStore) ReapExpired(context.Context) (int64, error) {
+	f.reaps.Add(1)
+	return 0, nil
+}
+
+func (f *tallyReapStore) RequeueDueRetries(context.Context) (int64, error) {
+	f.retries.Add(1)
+	return 0, nil
+}
+
+// TestReaperNarrowReceiversNarrowsOnlyTheDoorbell: the receiver list is the DOORBELL sweep's filter
+// and nothing else's (SPEC-0022 REQ-5 "Held Doorbells": "the reaper and retry scheduling MUST be
+// unchanged"). With one endpoint a receiver and another clocked out, every tick still reaps expired
+// leases, schedules due retries and nudges stalled queues for the whole database, exactly as before;
+// only RingUnclaimed is handed the list. Would fail if the receivers predicate leaked into a sweep
+// that takes no list, or if an empty list skipped the tick.
+func TestReaperNarrowReceiversNarrowsOnlyTheDoorbell(t *testing.T) {
+	for name, receivers := range map[string][]string{"one receiver": {"ep-in"}, "none": nil} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			st := &tallyReapStore{}
+			done := startReaper(ctx, st, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil,
+				func() []string { return receivers }, 5*time.Millisecond)
+			// Wait for two full ticks. The stall nudge runs AFTER the doorbell sweep on a tick, so
+			// counting it means both sweeps above it have run for that tick.
+			deadline := time.After(5 * time.Second)
+			for st.stallCount() < 2 {
+				select {
+				case <-deadline:
+					t.Fatal("the reaper did not tick")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			cancel() // stop ticking before the tallies are read
+			<-done
+			cancel()
+			<-done
+			reaps, retries, rings, nudges := st.reaps.Load(), st.retries.Load(), int64(len(st.receiverSets())), int64(st.stallCount())
+			if reaps < 2 || reaps != retries || rings != nudges {
+				t.Fatalf("reaps = %d, retries = %d, doorbell sweeps = %d, stall nudges = %d; reaps and retries ride every tick together, and the doorbell sweep and the nudge ride it after them", reaps, retries, rings, nudges)
+			}
+			// Re-read after the loop stopped: nothing moved underneath the tally.
+			if st.reaps.Load() != reaps || int64(st.stallCount()) != nudges {
+				t.Fatal("sweeps ran after cancel")
+			}
+			for _, set := range st.receiverSets() {
+				if strings.Join(set, ",") != strings.Join(receivers, ",") {
+					t.Fatalf("RingUnclaimed was handed %v, want the receiver list %v verbatim", set, receivers)
+				}
+			}
+		})
+	}
 }

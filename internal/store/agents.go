@@ -1,9 +1,14 @@
 package store
 
+// @joestump 12/21/2026 - The PeerAuthDescriptor carries the oidc scheme's two ends (#679): the
+//   client id of the client-credentials grant and the token endpoint it is exchanged at.
+
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -44,6 +49,15 @@ type Endpoint struct {
 	// names no lease_ttl_seconds; nil = the server default (lease.DefaultTTL). It is not scope, so
 	// its human edits it in place. Governing: ADR-0043, SPEC-0007 REQ "Endpoint Default Lease".
 	DefaultLeaseTTLSeconds *int
+	// Transport is the wake-path marker: mcp rings the Channels doorbell, a2a is relayed to over the
+	// peer's card URL. Every endpoint vended before A2A peers reads mcp (the column default).
+	// Governing: ADR-0059, SPEC-0039 REQ "Transport Marker".
+	Transport string
+	// Presence is the endpoint's stored presence state — its shift, override and the effective
+	// presence last acted upon — read in the same row, with no join. Effective presence is
+	// derived from it, never stored as a decision: Presence.Effective(now). Governing: ADR-0027,
+	// SPEC-0022 REQ-1 "Presence Model".
+	Presence EndpointPresence
 }
 
 // AuthEndpoint is the minimal view resolved from a presented credential to authorize an agent call.
@@ -70,6 +84,11 @@ type AuthEndpoint struct {
 	// (EndpointDefaultLease), so an edit applies to the next claim, not the next session.
 	// Governing: ADR-0043.
 	DefaultLeaseTTLSeconds *int
+	// PersonaID is the persona the endpoint is scoped to ("" = an agent-level endpoint). It lets a
+	// call resolve the persona whose Agent Card answers for the endpoint — the card projection the
+	// A2A push-config capability gate reads (SPEC-0019 REQ "Capability Gate") — without a second
+	// lookup by join.
+	PersonaID string
 }
 
 // CreateAgent registers an agent owned by a human.
@@ -130,6 +149,260 @@ func (s *Store) AgentNameByID(ctx context.Context, id string) (string, error) {
 		return "", fmt.Errorf("agent name by id: %w", err)
 	}
 	return name, nil
+}
+
+// AgentCardCache is an external A2A peer's Agent Card cached on its backing agent, with the
+// provenance of the fetch. It lives in agents.runtime_meta under the "a2a" key — the jsonb column
+// exists for exactly this kind of runtime-specific payload (ADR-0059), so a peer grows no parallel
+// table and no card columns. The card itself is stored VERBATIM: switchboard projects what it needs
+// at use time (internal/a2a.ProjectPeerCard) and never rewrites the peer's published document, so an
+// upstream card-schema change is a re-fetch, not a migration.
+//
+// SourceURL is where the card DOCUMENT was fetched from; it is distinct from the card's own `url`
+// member, which for a peer is the work intake the relay POSTs to (ADR-0059, "Card URL is the work
+// endpoint"). FetchedAt is when the cached document was fetched — the staleness clock the refresh
+// story (#643 onward) reads. Governing: SPEC-0039 REQ "Card Cache and Refresh".
+type AgentCardCache struct {
+	// Card is the peer's published Agent Card document, kept whole — unknown members included.
+	Card json.RawMessage `json:"card"`
+	// SourceURL is the card URL the document was fetched from.
+	SourceURL string `json:"card_url"`
+	// FetchedAt is when the cached document was fetched.
+	FetchedAt time.Time `json:"fetched_at"`
+	// Auth is the peer's auth descriptor, when the human supplied one: the scheme, its header,
+	// and the secret SEALED through the internal/cred envelope (a2a_peers.go). Nil = no
+	// descriptor. It rides the cache because it is the peer's own runtime state; a replace that
+	// carries none keeps the descriptor already on the agent (a refresh never drops the
+	// descriptor). Governing: SPEC-0039 REQ "Peer Auth Descriptor".
+	Auth *PeerAuthDescriptor `json:"auth,omitempty"`
+	// Refresh records how the LAST refresh of this card went (SPEC-0039 REQ "Card Cache and
+	// Refresh"). It rides inside the envelope a successful refresh writes; a failed refresh writes
+	// it on its own, under the "a2a" key's "refresh" member, leaving the card untouched. Nil on a
+	// peer registered but never refreshed.
+	Refresh *CardRefresh `json:"refresh,omitempty"`
+}
+
+// CardRefresh is the outcome of one card refresh, as the peer listings show it. It never carries
+// a card URL, a response body or a secret: Error is the fetcher's caller-safe reason.
+type CardRefresh struct {
+	// At is when the refresh finished. A write older than the stored card's fetch time or the
+	// stored refresh is discarded, so concurrent refreshes cannot move the cache backwards.
+	At      time.Time `json:"at"`
+	Outcome string    `json:"outcome"` // CardRefreshOK | CardRefreshFailed
+	Error   string    `json:"error,omitempty"`
+}
+
+// The refresh outcomes. CardRefreshOK replaced the card; CardRefreshFailed kept the old one.
+const (
+	CardRefreshOK     = "ok"
+	CardRefreshFailed = "failed"
+)
+
+// ErrCardCacheStale is returned when a card-cache write carries a fetch OLDER than the card already
+// stored: the result is discarded, nothing is written, and the newer card stays. It is what makes
+// concurrent refreshes safe (SPEC-0039 REQ "Concurrency Safety"): the last successful fetch wins.
+var ErrCardCacheStale = errors.New("store: stale A2A card cache write discarded")
+
+// PeerAuthDescriptor is a peer's auth descriptor as it is held at rest: the scheme switchboard
+// applies outbound (a2a.PeerAuthBearer, a2a.PeerAuthAPIKey or a2a.PeerAuthOIDC), the api_key header
+// name, and the secret in sealedSecret form (internal/cred). Secret is ciphertext here and nothing
+// in this package hands the plaintext back through a struct that is ever marshalled — OpenPeerAuth
+// returns it as its own type. ClientID and TokenURL are the oidc scheme's two ends (#679): the
+// client id of the client-credentials grant and the token endpoint it is exchanged at, empty for
+// the other schemes.
+type PeerAuthDescriptor struct {
+	Scheme   string `json:"scheme"`
+	Header   string `json:"header,omitempty"`
+	Secret   string `json:"secret"`
+	ClientID string `json:"client_id,omitempty"`
+	TokenURL string `json:"token_url,omitempty"`
+}
+
+// ErrInvalidCardCache is returned when a card-cache write is missing something the cache MUST
+// record (SPEC-0039 REQ "Card Cache and Refresh"): a card document that is not a JSON object, an
+// empty source URL, or an absent fetch time. It is wrapped with the rejected condition.
+var ErrInvalidCardCache = errors.New("store: invalid A2A card cache")
+
+// GetAgentCardCache returns the A2A Agent Card cached on an agent the human owns. An agent that is
+// unknown, owned by another human, or has no card cached is ErrNotFound — the same answer in every
+// case, so a probe learns nothing about another human's agents. The card comes back exactly as it
+// was stored (jsonb preserves every member and value; it does not preserve byte formatting).
+func (s *Store) GetAgentCardCache(ctx context.Context, agentID, ownerHumanID string) (AgentCardCache, error) {
+	var raw []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT runtime_meta->'a2a' FROM agents WHERE id = $1 AND owner_human_id = $2`,
+		agentID, ownerHumanID,
+	).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AgentCardCache{}, ErrNotFound
+	}
+	if err != nil {
+		return AgentCardCache{}, fmt.Errorf("store: get agent card cache: %w", err)
+	}
+	if raw == nil {
+		// The agent exists and is owned, but nothing has cached a card on it yet.
+		return AgentCardCache{}, ErrNotFound
+	}
+	var cache AgentCardCache
+	if err := json.Unmarshal(raw, &cache); err != nil {
+		return AgentCardCache{}, fmt.Errorf("store: decode agent card cache: %w", err)
+	}
+	return cache, nil
+}
+
+// ReplaceAgentCardCache replaces the cached card on an agent the human owns, wholesale: the new
+// document, source URL and fetch time become the cache, and nothing of the previous card survives
+// a replace (a refresh is a re-fetch, not a merge) — except the auth descriptor: a replace that
+// names none keeps the one already on the agent (a2a_peers.go). The write is a single UPDATE that sets only the
+// "a2a" subtree of runtime_meta, so any other runtime payload on the agent is untouched. The write
+// carries its fetch time as a predicate: a result fetched before the stored card was is discarded
+// with ErrCardCacheStale, so concurrent replaces are last-SUCCESSFUL-fetch-wins on a whole
+// document rather than last-write-wins, and no reader ever sees a torn card.
+//
+// An agent that is unknown or owned by another human is ErrNotFound and nothing is written. A cache
+// missing its card, source URL or fetch time is ErrInvalidCardCache naming the condition. Card
+// SHAPE validation (name and url required) happens at fetch time in the registration story; this
+// method only insists the document is a JSON object, because a non-object can never be projected.
+// Governing: SPEC-0039 REQ "Card Cache and Refresh", REQ "Concurrency Safety", REQ "Database
+// Operation Standards".
+func (s *Store) ReplaceAgentCardCache(ctx context.Context, agentID, ownerHumanID string, cache AgentCardCache) error {
+	return s.writeAgentCardCache(ctx, cache, `ag.id = $1 AND ag.owner_human_id = $2`, agentID, ownerHumanID)
+}
+
+// StoreA2APeerCard is ReplaceAgentCardCache keyed by the peer's ENDPOINT id and with no owner
+// predicate: the write the refresh story uses, from surfaces that hold only the endpoint (the relay
+// after a delivery failure, a verb scoped by its own lookup). Only an endpoint whose transport is
+// a2a can receive a card. An unknown endpoint is ErrNotFound.
+func (s *Store) StoreA2APeerCard(ctx context.Context, endpointID string, cache AgentCardCache) error {
+	return s.writeAgentCardCache(ctx, cache,
+		`EXISTS (SELECT 1 FROM endpoints e WHERE e.id = $1 AND e.agent_id = ag.id AND e.transport = 'a2a')`, endpointID)
+}
+
+const cardCacheWriteSQL = `
+	UPDATE agents ag
+	SET runtime_meta = jsonb_set(COALESCE(ag.runtime_meta, '{}'::jsonb), '{a2a}',
+		-- A replace that names no descriptor keeps the one already on the agent.
+		CASE WHEN ag.runtime_meta->'a2a'->'auth' IS NULL THEN '{}'::jsonb
+		     ELSE jsonb_build_object('auth', ag.runtime_meta->'a2a'->'auth') END || $N::jsonb, true)
+	WHERE (SELPRED)
+		-- A fetch older than the stored card is discarded: last successful fetch wins. The same
+		-- instant (cut to microseconds above) is a legitimate replace, not an older fetch.
+		AND (ag.runtime_meta->'a2a'->>'fetched_at' IS NULL
+			OR (ag.runtime_meta->'a2a'->>'fetched_at')::timestamptz <= $T::timestamptz)`
+
+// writeAgentCardCache validates and writes one card envelope to the one agent selPred selects
+// (a predicate on the alias `ag`), refusing a fetch older than that agent's stored card.
+func (s *Store) writeAgentCardCache(ctx context.Context, cache AgentCardCache, selPred string, args ...any) error {
+	if err := validateAgentCardCache(cache); err != nil {
+		return err
+	}
+	// Postgres keeps microseconds. The fetch time travels twice — as jsonb text inside the envelope
+	// and as the comparison's parameter — so it is cut to microseconds HERE: text with nanoseconds
+	// is rounded on the way in while the parameter is truncated, and the same instant would read as
+	// "older than itself" and be discarded.
+	cache.FetchedAt = cache.FetchedAt.Truncate(time.Microsecond)
+	envelope, err := json.Marshal(cache)
+	if err != nil {
+		return fmt.Errorf("store: encode agent card cache: %w", err)
+	}
+	args = append(args, envelope, cache.FetchedAt)
+	ct, err := s.pool.Exec(ctx,
+		strings.NewReplacer("(SELPRED)", "("+selPred+")", "$N", fmt.Sprintf("$%d", len(args)-1), "$T", fmt.Sprintf("$%d", len(args))).
+			Replace(cardCacheWriteSQL), args...)
+	if err != nil {
+		return fmt.Errorf("store: write agent card cache: %w", err)
+	}
+	if ct.RowsAffected() > 0 {
+		return nil
+	}
+	// Nothing written: the agent is not this caller's, or the fetch is older than the stored card.
+	exists, err := s.peerRowExists(ctx, selPred, args[:len(args)-2]...)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNotFound
+	}
+	return fmt.Errorf("%w: fetched at %s", ErrCardCacheStale, cache.FetchedAt.Format(time.RFC3339))
+}
+
+// peerRowExists reports whether the agent selPred selects (on the alias `ag`) exists.
+func (s *Store) peerRowExists(ctx context.Context, selPred string, args ...any) (bool, error) {
+	var exists bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents ag WHERE (`+selPred+`))`, args...).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("store: read agent card cache: %w", err)
+	}
+	return exists, nil
+}
+
+// RecordA2APeerCardRefreshFailure records a refresh that FAILED: the outcome and its caller-safe
+// reason, and nothing else — the card, its source URL and its fetch time stay as they were, so
+// the peer keeps serving on the old card (SPEC-0039 REQ "Card Cache and Refresh"). Keyed by the
+// endpoint id; only an a2a endpoint has a card to fail refreshing. An outcome older than the
+// stored one is not written, so a late failure cannot overwrite a newer refresh's result.
+func (s *Store) RecordA2APeerCardRefreshFailure(ctx context.Context, endpointID string, refresh CardRefresh) error {
+	if refresh.At.IsZero() {
+		return fmt.Errorf("%w: refresh time is required", ErrInvalidCardCache)
+	}
+	// Cut to microseconds for the same reason the card write is (writeAgentCardCache): the time
+	// travels as jsonb text and as the comparison's parameter, and Postgres rounds the one and
+	// truncates the other.
+	refresh.At = refresh.At.UTC().Truncate(time.Microsecond)
+	state, err := json.Marshal(refresh)
+	if err != nil {
+		return fmt.Errorf("store: encode card refresh: %w", err)
+	}
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE agents ag
+		SET runtime_meta = jsonb_set(COALESCE(ag.runtime_meta, '{}'::jsonb), '{a2a,refresh}', $2::jsonb, true)
+		WHERE EXISTS (SELECT 1 FROM endpoints e WHERE e.id = $1 AND e.agent_id = ag.id AND e.transport = 'a2a')
+			AND (ag.runtime_meta->'a2a'->'refresh'->>'at' IS NULL
+				OR (ag.runtime_meta->'a2a'->'refresh'->>'at')::timestamptz <= $3::timestamptz)`,
+		endpointID, state, refresh.At)
+	if err != nil {
+		return fmt.Errorf("store: record a2a peer card refresh failure: %w", err)
+	}
+	if ct.RowsAffected() == 0 {
+		// Nothing written: either there is no such peer, or a newer refresh's outcome is already
+		// recorded and this older one must not overwrite it. Only the first is an error.
+		exists, err := s.peerRowExists(ctx, `EXISTS (SELECT 1 FROM endpoints e WHERE e.id = $1 AND e.agent_id = ag.id AND e.transport = 'a2a')`, endpointID)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+	}
+	return nil
+}
+
+// validateAgentCardCache refuses a cache write that would leave the peer without the provenance the
+// spec requires, before anything reaches the database.
+func validateAgentCardCache(cache AgentCardCache) error {
+	card := bytes.TrimSpace(cache.Card)
+	if len(card) == 0 {
+		return fmt.Errorf("%w: card document is required", ErrInvalidCardCache)
+	}
+	if !json.Valid(card) {
+		return fmt.Errorf("%w: card document is not valid JSON", ErrInvalidCardCache)
+	}
+	if card[0] != '{' {
+		return fmt.Errorf("%w: card document is not a JSON object", ErrInvalidCardCache)
+	}
+	if cache.SourceURL == "" {
+		return fmt.Errorf("%w: source URL is required", ErrInvalidCardCache)
+	}
+	if cache.FetchedAt.IsZero() {
+		return fmt.Errorf("%w: fetch time is required", ErrInvalidCardCache)
+	}
+	if cache.Auth != nil {
+		if cache.Auth.Scheme == "" || cache.Auth.Secret == "" ||
+			!strings.HasPrefix(cache.Auth.Secret, sealedSecretPrefix) {
+			return fmt.Errorf("%w: descriptor must name a scheme and carry a sealed secret", ErrInvalidCardCache)
+		}
+	}
+	return nil
 }
 
 // MintSlug derives an endpoint's public URL slug from its agent's name plus a short random suffix
@@ -197,9 +470,12 @@ func createEndpoint(ctx context.Context, q querier, agentID, credHash, credPrefi
 	err := q.QueryRow(ctx, `
 		INSERT INTO endpoints (agent_id, credential_hash, credential_prefix, slug, scope_queues, scope_verbs, persona_id, expires_at, webhook_max, webhook_source_types, webhook_queues)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING id::text, agent_id::text, slug, credential_prefix, scope_queues, scope_verbs, mutability, state, created_at, expires_at`,
+		RETURNING id::text, agent_id::text, slug, credential_prefix, scope_queues, scope_verbs, mutability, state, created_at, expires_at, transport,`+
+		endpointPresenceColumns,
 		agentID, credHash, credPrefix, slug, queues, verbs, personaID, expiresAt, webhookMax, webhookSourceTypes, webhookQueues,
-	).Scan(&e.ID, &e.AgentID, &e.Slug, &e.CredentialPrefix, &e.ScopeQueues, &e.ScopeVerbs, &e.Mutability, &e.State, &e.CreatedAt, &e.ExpiresAt)
+	).Scan(&e.ID, &e.AgentID, &e.Slug, &e.CredentialPrefix, &e.ScopeQueues, &e.ScopeVerbs, &e.Mutability, &e.State, &e.CreatedAt, &e.ExpiresAt, &e.Transport,
+		&e.Presence.Shift, &e.Presence.Override, &e.Presence.OverrideUntil, &e.Presence.OverrideSetAt, &e.Presence.OverrideBy,
+		&e.Presence.Seen, &e.Presence.ChangedAt, &e.Presence.ChangedBy)
 	return e, err
 }
 
@@ -328,7 +604,7 @@ func (s *Store) VendAgentEndpoint(ctx context.Context, p VendParams) (VendResult
 func (s *Store) ListEndpoints(ctx context.Context, agentID string) ([]Endpoint, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id::text, agent_id::text, slug, credential_prefix, scope_queues, scope_verbs, mutability, state, created_at, last_seen_at, expires_at,
-		       default_lease_ttl_seconds
+		       default_lease_ttl_seconds, transport, `+endpointPresenceColumns+`
 		FROM endpoints WHERE agent_id = $1 ORDER BY created_at DESC`, agentID)
 	if err != nil {
 		return nil, err
@@ -338,7 +614,9 @@ func (s *Store) ListEndpoints(ctx context.Context, agentID string) ([]Endpoint, 
 	for rows.Next() {
 		var e Endpoint
 		if err := rows.Scan(&e.ID, &e.AgentID, &e.Slug, &e.CredentialPrefix, &e.ScopeQueues, &e.ScopeVerbs, &e.Mutability, &e.State, &e.CreatedAt, &e.LastSeenAt, &e.ExpiresAt,
-			&e.DefaultLeaseTTLSeconds); err != nil {
+			&e.DefaultLeaseTTLSeconds, &e.Transport, &e.Presence.Shift, &e.Presence.Override,
+			&e.Presence.OverrideUntil, &e.Presence.OverrideSetAt, &e.Presence.OverrideBy, &e.Presence.Seen,
+			&e.Presence.ChangedAt, &e.Presence.ChangedBy); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -373,6 +651,9 @@ type EndpointCard struct {
 	// DefaultLeaseTTLSeconds is the endpoint's default claim lease; nil = the server default.
 	// Governing: ADR-0043, SPEC-0007 REQ "Endpoint Default Lease".
 	DefaultLeaseTTLSeconds *int
+	// Presence is the stored presence state read in the same row as the card, for the board's
+	// presence display (SPEC-0022 REQ "Operator Presence Controls"). Governing: ADR-0027.
+	Presence EndpointPresence
 }
 
 // ListEndpointCards returns every endpoint owned by a human (via its agents), enriched with the
@@ -385,7 +666,9 @@ func (s *Store) ListEndpointCards(ctx context.Context, ownerHumanID string) ([]E
 		SELECT e.id::text, e.agent_id::text, ag.name, COALESCE(p.id::text, ''), COALESCE(p.name, ''),
 		       e.slug, e.credential_prefix, e.scope_queues, e.scope_verbs,
 		       e.state, e.created_at, e.revoked_at, e.last_seen_at, e.expires_at, e.replay_targets,
-		       e.default_lease_ttl_seconds
+		       e.default_lease_ttl_seconds, e.shift, COALESCE(e.presence_override, ''), e.override_until,
+		       e.override_set_at, COALESCE(e.override_by, ''), e.presence_seen, e.presence_changed_at,
+		       COALESCE(e.presence_changed_by, '')
 		FROM endpoints e
 		JOIN agents ag ON ag.id = e.agent_id
 		LEFT JOIN personas p ON p.id = e.persona_id
@@ -400,7 +683,9 @@ func (s *Store) ListEndpointCards(ctx context.Context, ownerHumanID string) ([]E
 		var c EndpointCard
 		if err := rows.Scan(&c.ID, &c.AgentID, &c.AgentName, &c.PersonaID, &c.PersonaName, &c.Slug,
 			&c.CredentialPrefix, &c.ScopeQueues, &c.ScopeVerbs, &c.State, &c.CreatedAt,
-			&c.RevokedAt, &c.LastSeenAt, &c.ExpiresAt, &c.ReplayTargets, &c.DefaultLeaseTTLSeconds); err != nil {
+			&c.RevokedAt, &c.LastSeenAt, &c.ExpiresAt, &c.ReplayTargets, &c.DefaultLeaseTTLSeconds, &c.Presence.Shift,
+			&c.Presence.Override, &c.Presence.OverrideUntil, &c.Presence.OverrideSetAt, &c.Presence.OverrideBy,
+			&c.Presence.Seen, &c.Presence.ChangedAt, &c.Presence.ChangedBy); err != nil {
 			return nil, fmt.Errorf("store: scan endpoint card: %w", err)
 		}
 		out = append(out, c)
@@ -548,13 +833,14 @@ func (s *Store) EndpointByCredHash(ctx context.Context, credHash string) (AuthEn
 	var a AuthEndpoint
 	err := s.pool.QueryRow(ctx, `
 		SELECT e.id::text, e.agent_id::text, ag.name, ag.owner_human_id::text, e.slug, e.scope_queues, e.scope_verbs,
-		       e.webhook_max, e.webhook_source_types, e.webhook_queues, e.default_lease_ttl_seconds
+		       e.webhook_max, e.webhook_source_types, e.webhook_queues, e.default_lease_ttl_seconds,
+		       COALESCE(e.persona_id::text, '')
 		FROM endpoints e JOIN agents ag ON ag.id = e.agent_id
 		WHERE e.credential_hash = $1 AND e.state = 'active'
 		  AND (e.expires_at IS NULL OR e.expires_at > now())`,
 		credHash,
 	).Scan(&a.ID, &a.AgentID, &a.AgentName, &a.OwnerHumanID, &a.Slug, &a.ScopeQueues, &a.ScopeVerbs,
-		&a.WebhookMax, &a.WebhookSourceTypes, &a.WebhookQueues, &a.DefaultLeaseTTLSeconds)
+		&a.WebhookMax, &a.WebhookSourceTypes, &a.WebhookQueues, &a.DefaultLeaseTTLSeconds, &a.PersonaID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AuthEndpoint{}, ErrNotFound
 	}

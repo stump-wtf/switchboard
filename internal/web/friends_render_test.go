@@ -311,6 +311,7 @@ func TestAddFriendModalRenders(t *testing.T) {
 		// work-handoff intent pre-checked for the no-JS form.
 		"sb-chip--toggle",
 		"name=\"intents\" value=\"create_for\" checked",
+		"name=\"intents\" value=\"streaming\"", // the SPEC-0018 token the A2A streaming gate reads
 		"name=\"intents\" value=\"list_todos\"",
 		"name=\"reason\"",                            // message to their operator
 		"mutual and non-transitive",                  // states the mutual + non-transitive contract
