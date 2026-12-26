@@ -296,19 +296,26 @@ func TestFriendIntakeReservedQueueRejected(t *testing.T) {
 	}
 }
 
-// F3: a friend edge can only grant create_for and the drain verbs. Other requested verbs are dropped
-// before the request is stored, and a request asking only for them asks for nothing grantable (400).
-// Governing: ADR-0038, SPEC-0033 REQ "Closing the Audited Surfaces" (F3).
+// F3: a friend edge can only grant create_for, the reserved SPEC-0018 streaming token, and the
+// drain verbs. Other requested verbs are dropped before the request is stored, and a request asking
+// only for them asks for nothing grantable (400). Governing: ADR-0038, SPEC-0033 REQ "Closing the
+// Audited Surfaces" (F3).
+//
+// @joestump-agent 12/21/2026 - The streaming token joins the pin with the #681 fix: an A2A caller's
+// endpoint is a friend endpoint, so the token must survive intake or the streaming gate is
+// unreachable for every real caller.
 func TestFriendIntakeDropsVerbsAFriendCannotHold(t *testing.T) {
 	fs := okStore()
 	r := friendRouter(t, fs, fakeVerifier{subject: "pocket|alice"})
 	body := `{"to_persona":"11111111-1111-1111-1111-111111111111","from_persona":"peer://a",` +
-		`"requested_verbs":["set_webhook_rules","create_for","list_webhook_events","claim"],"reason":"x","provenance":"tok"}`
+		`"requested_verbs":["set_webhook_rules","create_for","list_webhook_events","claim","streaming"],"reason":"x","provenance":"tok"}`
 	if rec := postIntake(t, r, body); rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want 202; body=%s", rec.Code, rec.Body.String())
 	}
-	if fs.created == nil || strings.Join(fs.created.RequestedVerbs, ",") != "create_for,claim" {
-		t.Fatalf("stored requested verbs = %+v, want [create_for claim]", fs.created)
+	// FriendGrantable keeps the grantable verbs in their original requested order: create_for,
+	// claim, and the streaming token all survive; the webhook verbs are dropped.
+	if fs.created == nil || strings.Join(fs.created.RequestedVerbs, ",") != "create_for,claim,streaming" {
+		t.Fatalf("stored requested verbs = %+v, want [create_for claim streaming]", fs.created)
 	}
 
 	fs = okStore()

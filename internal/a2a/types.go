@@ -6,6 +6,10 @@
 // Task-shaped wire vocabulary, and TaskStateFromTodo maps the todo state machine onto A2A's
 // TaskState enum. "Task" is A2A's boundary vocabulary for the same object the rest of switchboard
 // calls a Todo — see SPEC-0018 "Keep 'Todo' as the internal name; 'Task' only at the A2A boundary".
+//
+// @joestump 12/21/2026 - Added the A2A 1.0 role spellings (#679); Part.Kind is omitted when a 1.0
+//
+//	sender leaves it empty, since 1.0 parts carry their content member instead.
 package a2a
 
 import (
@@ -70,14 +74,20 @@ type Role string
 const (
 	RoleUser  Role = "user"
 	RoleAgent Role = "agent"
+	// RoleUserV10 and RoleAgentV10 are the A2A 1.0 spellings of the same two roles (#679): the
+	// proto enums serialize as ROLE_USER / ROLE_AGENT on the wire.
+	RoleUserV10  Role = "ROLE_USER"
+	RoleAgentV10 Role = "ROLE_AGENT"
 )
 
 // Part is one piece of an A2A Message's content (https://a2a-protocol.org/latest/specification/#part).
 // switchboard's todo payload is opaque JSON, so it projects as a single DataPart; the Kind field
-// discriminates the A2A part union ("text", "data", "file"). Text is populated for text parts; Data
+// discriminates the A2A part union ("text", "data", "file") on the v0.3 wire. A2A 1.0 dropped the
+// discriminator: its parts carry the content member itself and omit `kind`, so Kind is omitted
+// from the wire when a sender leaves it empty (#679). Text is populated for text parts; Data
 // carries the decoded JSON payload for data parts.
 type Part struct {
-	Kind string          `json:"kind"`
+	Kind string          `json:"kind,omitempty"`
 	Text string          `json:"text,omitempty"`
 	Data json.RawMessage `json:"data,omitempty"`
 }
@@ -132,7 +142,8 @@ type Artifact struct {
 // (https://a2a-protocol.org/latest/specification/#taskstatusupdateevent): the task's status at a
 // point in its lifecycle, projected from the todo's current State and its most recent lifecycle
 // timestamp. Final marks the last event for the task — the stream closes after delivering it
-// (SPEC-0018 scenario "Stream closes on terminal state").
+// (SPEC-0018 scenario "Stream closes on terminal state"), and the same event shape rides the
+// push-notification deliveries (SPEC-0019 REQ "Authenticated, Retried Delivery").
 type TaskStatusUpdateEvent struct {
 	Kind      string     `json:"kind"` // always "status-update"
 	TaskID    string     `json:"taskId"`

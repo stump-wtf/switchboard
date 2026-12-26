@@ -1,5 +1,8 @@
 package store
 
+// @joestump 12/21/2026 - The PeerAuthDescriptor carries the oidc scheme's two ends (#679): the
+//   client id of the client-credentials grant and the token endpoint it is exchanged at.
+
 import (
 	"bytes"
 	"context"
@@ -81,10 +84,10 @@ type AuthEndpoint struct {
 	// (EndpointDefaultLease), so an edit applies to the next claim, not the next session.
 	// Governing: ADR-0043.
 	DefaultLeaseTTLSeconds *int
-	// PersonaID is the persona the endpoint is scoped to ("" = an agent-level endpoint). A
-	// persona-scoped endpoint was vended on the persona's own backing agent, so the binding is
-	// authoritative: a handler can resolve the persona card the endpoint serves without
-	// re-deriving it. Governing: ADR-0009, SPEC-0013 REQ "Endpoints View and Vend Modal".
+	// PersonaID is the persona the endpoint is scoped to ("" = an agent-level endpoint). It lets a
+	// call resolve the persona whose Agent Card answers for the endpoint — the card projection the
+	// A2A push-config capability gate reads (SPEC-0019 REQ "Capability Gate") — without a second
+	// lookup by join.
 	PersonaID string
 }
 
@@ -201,14 +204,18 @@ const (
 var ErrCardCacheStale = errors.New("store: stale A2A card cache write discarded")
 
 // PeerAuthDescriptor is a peer's auth descriptor as it is held at rest: the scheme switchboard
-// applies outbound (a2a.PeerAuthBearer or a2a.PeerAuthAPIKey), the api_key header name, and the
-// secret in sealedSecret form (internal/cred). Secret is ciphertext here and nothing in this
-// package hands the plaintext back through a struct that is ever marshalled — OpenPeerAuth
-// returns it as its own type.
+// applies outbound (a2a.PeerAuthBearer, a2a.PeerAuthAPIKey or a2a.PeerAuthOIDC), the api_key header
+// name, and the secret in sealedSecret form (internal/cred). Secret is ciphertext here and nothing
+// in this package hands the plaintext back through a struct that is ever marshalled — OpenPeerAuth
+// returns it as its own type. ClientID and TokenURL are the oidc scheme's two ends (#679): the
+// client id of the client-credentials grant and the token endpoint it is exchanged at, empty for
+// the other schemes.
 type PeerAuthDescriptor struct {
-	Scheme string `json:"scheme"`
-	Header string `json:"header,omitempty"`
-	Secret string `json:"secret"`
+	Scheme   string `json:"scheme"`
+	Header   string `json:"header,omitempty"`
+	Secret   string `json:"secret"`
+	ClientID string `json:"client_id,omitempty"`
+	TokenURL string `json:"token_url,omitempty"`
 }
 
 // ErrInvalidCardCache is returned when a card-cache write is missing something the cache MUST

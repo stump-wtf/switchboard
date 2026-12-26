@@ -40,9 +40,9 @@ import (
 
 // Method name constants for the two streaming methods, mirroring MethodSendMessage in send.go.
 const (
-	// MethodSendStreamingMessage is A2A's streaming intake: one message in, an SSE stream of the
+	// MethodMessageStream is A2A's streaming intake: one message in, an SSE stream of the
 	// task it creates out.
-	MethodSendStreamingMessage = "message/stream"
+	MethodMessageStream = "message/stream"
 	// MethodSubscribeToTask attaches an SSE stream to an existing task.
 	MethodSubscribeToTask = "tasks/resubscribe"
 )
@@ -73,7 +73,7 @@ const (
 // message/send); GetTodo is the tasks/resubscribe attach path (endpoint-scoped, ADR-0022).
 type StreamStore interface {
 	CreateForFriend(ctx context.Context, p store.CreateForFriendParams) (store.Todo, bool, error)
-	CreatePushConfig(ctx context.Context, taskID, url, token string, auth []byte) (store.PushConfig, error)
+	CreatePushConfig(ctx context.Context, endpointID, taskID, url, token string, auth []byte) (store.PushConfig, error)
 	GetTodo(ctx context.Context, endpointID, id string) (store.Todo, error)
 }
 
@@ -316,7 +316,7 @@ func NewSendStreamingHandler(st StreamStore, log *slog.Logger, guard *push.Valid
 			return nil, mapSendStoreErr(err)
 		}
 		if pushCfg != nil {
-			if _, err := st.CreatePushConfig(r.Context(), todo.ID, pushCfg.URL, pushCfg.Token, pushCfg.Authentication); err != nil {
+			if _, err := st.CreatePushConfig(r.Context(), ep.ID, todo.ID, pushCfg.URL, pushCfg.Token, pushCfg.Authentication); err != nil {
 				return nil, fmt.Errorf("message/stream: store push config: %w", err)
 			}
 		}

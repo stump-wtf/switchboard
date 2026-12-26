@@ -40,15 +40,23 @@ type sendFake struct {
 	calls  []store.CreateForFriendParams
 	pushes []storedPush
 	byKey  map[string]store.Todo
-	byID   map[string]store.Todo // every todo minted, keyed by id — the GetTodo ledger
 	seq    int
+
+	// Push-config CRUD ledger (SPEC-0019): todos keyed by id for the endpoint-scoped GetTodo,
+	// configs in registration order (ListPushConfigs reverses them newest-first, matching the
+	// store), and the personas the capability gate resolves.
+	todos    map[string]store.Todo
+	configs  []store.PushConfig
+	personas map[string]store.Persona
+	cfgSeq   int
 }
 
 type storedPush struct {
-	TaskID string
-	URL    string
-	Token  string
-	Auth   []byte
+	EndpointID string
+	TaskID     string
+	URL        string
+	Token      string
+	Auth       []byte
 }
 
 func newSendFake() *sendFake {
@@ -56,7 +64,8 @@ func newSendFake() *sendFake {
 		byHash:      map[string]store.AuthEndpoint{},
 		byOAuthHash: map[string]store.AuthEndpoint{},
 		byKey:       map[string]store.Todo{},
-		byID:        map[string]store.Todo{},
+		todos:       map[string]store.Todo{},
+		personas:    map[string]store.Persona{},
 	}
 }
 
@@ -107,60 +116,96 @@ func (f *sendFake) CreateForFriend(_ context.Context, p store.CreateForFriendPar
 		State:      "pending",
 		CreatedAt:  time.Now().UTC(),
 	}
+	f.todos[t.ID] = t
 	if p.IdempotencyKey != "" {
 		f.byKey[p.IdempotencyKey] = t
 	}
-	f.byID[t.ID] = t
 	return t, true, nil
 }
 
-func (f *sendFake) CreatePushConfig(_ context.Context, taskID, url, token string, auth []byte) (store.PushConfig, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.pushes = append(f.pushes, storedPush{TaskID: taskID, URL: url, Token: token, Auth: auth})
-	return store.PushConfig{
-		ID: fmt.Sprintf("pc-%d", len(f.pushes)), TaskID: taskID, URL: url,
-		CreatedAt: time.Now().UTC(),
-	}, nil
-}
-
-// GetTodo mirrors the store's endpoint-scoped read (ADR-0022): a todo resolves only within the
-// endpoint that owns it, and a missing id is store.ErrNotFound — the exact sentinel the
-// tasks/resubscribe handler maps to the A2A task-not-found error.
+// GetTodo mirrors the store's endpoint scoping: a todo is returned only when it exists AND is
+// pinned to the calling endpoint, so a todo under another endpoint is ErrNotFound — the
+// indistinguishable miss the real store produces.
 func (f *sendFake) GetTodo(_ context.Context, endpointID, id string) (store.Todo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	t, ok := f.byID[id]
+	t, ok := f.todos[id]
 	if !ok || t.EndpointID != endpointID {
 		return store.Todo{}, store.ErrNotFound
 	}
 	return t, nil
 }
 
-// Transition moves a todo to a new state (and optionally a result), mirroring the payload the
-// store's committed-transition hook delivers. It updates the GetTodo ledger so a later
-// tasks/resubscribe reads the advanced state, and returns the updated todo for the test to hand to
-// the StreamHub. Timestamps follow the store's convention so statusTimestamp projects deterministically.
-func (f *sendFake) Transition(id, state string, result []byte) store.Todo {
+func (f *sendFake) CreatePushConfig(_ context.Context, endpointID, taskID, url, token string, auth []byte) (store.PushConfig, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	t, ok := f.byID[id]
-	if !ok {
-		return store.Todo{}
+	f.cfgSeq++
+	c := store.PushConfig{
+		ID:             fmt.Sprintf("pc-%d", f.cfgSeq),
+		TaskID:         taskID,
+		URL:            url,
+		Authentication: auth,
+		CreatedAt:      time.Now().UTC(),
 	}
-	t.State = state
-	if result != nil {
-		t.Result = result
+	if token != "" {
+		c.Token = &token
 	}
-	now := time.Now().UTC()
-	switch state {
-	case "claimed":
-		t.ClaimedAt = &now
-	case "done":
-		t.CompletedAt = &now
+	f.configs = append(f.configs, c)
+	f.pushes = append(f.pushes, storedPush{EndpointID: endpointID, TaskID: taskID, URL: url, Token: token, Auth: auth})
+	return c, nil
+}
+
+// GetPushConfig mirrors the store's id+task scoping: a config is returned only when it exists AND
+// belongs to the named task.
+func (f *sendFake) GetPushConfig(_ context.Context, id, taskID string) (store.PushConfig, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.configs {
+		if c.ID == id && c.TaskID == taskID {
+			return c, nil
+		}
 	}
-	f.byID[id] = t
-	return t
+	return store.PushConfig{}, store.ErrNotFound
+}
+
+// ListPushConfigs mirrors the store's newest-first ordering: configs are kept in registration
+// order, so the list walks them backwards.
+func (f *sendFake) ListPushConfigs(_ context.Context, taskID string) ([]store.PushConfig, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]store.PushConfig, 0, len(f.configs))
+	for i := len(f.configs) - 1; i >= 0; i-- {
+		if f.configs[i].TaskID == taskID {
+			out = append(out, f.configs[i])
+		}
+	}
+	return out, nil
+}
+
+// DeletePushConfig mirrors the store's idempotent delete: an id that matches no row is a no-op
+// success, not an error.
+func (f *sendFake) DeletePushConfig(_ context.Context, _, id, taskID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, c := range f.configs {
+		if c.ID == id && c.TaskID == taskID {
+			f.configs = append(f.configs[:i], f.configs[i+1:]...)
+			return nil
+		}
+	}
+	return nil
+}
+
+// GetPersona mirrors the store's owner scoping: a persona is returned only when it exists AND is
+// owned by the calling human.
+func (f *sendFake) GetPersona(_ context.Context, id, ownerHumanID string) (store.Persona, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.personas[id]
+	if !ok || p.OwnerHumanID != ownerHumanID {
+		return store.Persona{}, store.ErrNotFound
+	}
+	return p, nil
 }
 
 // vendSend mints a static sbk_ credential bound to a slug/scope, mirroring the foundation test's
@@ -587,4 +632,27 @@ func TestSendMessageHistoryLengthBoundsResponse(t *testing.T) {
 	if resp.Error == nil || resp.Error.Code != CodeInvalidParams {
 		t.Fatalf("error = %+v, want invalid params for a negative historyLength", resp.Error)
 	}
+}
+
+// Transition moves a todo to state, the store hook the streaming hub fans out from.
+func (f *sendFake) Transition(id, state string, result []byte) store.Todo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.todos[id]
+	if !ok {
+		return store.Todo{}
+	}
+	t.State = state
+	if result != nil {
+		t.Result = result
+	}
+	now := time.Now().UTC()
+	switch state {
+	case "claimed":
+		t.ClaimedAt = &now
+	case "done":
+		t.CompletedAt = &now
+	}
+	f.todos[id] = t
+	return t
 }

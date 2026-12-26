@@ -21,7 +21,7 @@
     <dt class="sb-microlabel">Agent</dt><dd class="sb-mono">{{$d.Peer.Name}}</dd>
     <dt class="sb-microlabel">Endpoint</dt><dd class="sb-mono">{{$d.Peer.ID}}</dd>
     <dt class="sb-microlabel">Credential</dt><dd class="sb-mono"><code>{{$d.Peer.CredentialPrefix}}…</code> · revealed once at registration</dd>
-    <dt class="sb-microlabel">Auth descriptor</dt><dd class="sb-mono"><code>{{$d.Peer.AuthScheme}}</code>{{if and $d.Peer.AuthHeader (ne $d.Peer.AuthScheme "none")}} · header <code>{{$d.Peer.AuthHeader}}</code>{{end}} · secret never shown</dd>
+    <dt class="sb-microlabel">Auth descriptor</dt><dd class="sb-mono"><code>{{$d.Peer.AuthScheme}}</code>{{if and $d.Peer.AuthHeader (ne $d.Peer.AuthScheme "none")}} · header <code>{{$d.Peer.AuthHeader}}</code>{{end}}{{if $d.Peer.AuthClientID}} · client <code>{{$d.Peer.AuthClientID}}</code> · token endpoint <code>{{$d.Peer.AuthTokenURL}}</code>{{end}} · secret never shown</dd>
     <dt class="sb-microlabel">Health</dt><dd>{{if $d.Peer.Enabled}}<span class="sb-chip sb-chip--hook-on" data-sb-peer-health="enabled">enabled</span>{{else}}<span class="sb-chip sb-chip--hook-off" data-sb-peer-health="disabled">disabled · {{$d.Peer.DisabledReason}}</span>{{end}}</dd>
   </dl>
 </section>

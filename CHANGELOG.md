@@ -27,6 +27,65 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   `capabilities.streaming: true`, backed by the real SSE surface.
   ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "GetExtendedAgentCard", REQ "Agent Card
   Advertises Streaming", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+- **A2A push-notification configs are manageable over the task surface.** The four
+  `tasks/pushNotificationConfig` methods — `set`, `get`, `list`, and `delete` — now run over the
+  per-endpoint A2A JSON-RPC surface. `set` registers the webhook switchboard POSTs task updates to
+  for a task: the URL passes the same SSRF guard the notify hooks and the agent relay ride before it
+  is persisted, an optional correlation `token` and an optional JSON `authentication` descriptor ride
+  along, and the config id is assigned server-side. `get` reads one config back by id — or the task's
+  current one when no id is given — `list` returns every config a task carries newest-first, and
+  `delete` is idempotent: the second call for the same config id succeeds. Every operation resolves
+  the referenced task through the endpoint-scoped todo lookup and enforces the endpoint's queue scope
+  the way `message/send` does, so a task the endpoint does not own is indistinguishable from one that
+  does not exist, and each write commits with its audit row naming the acting endpoint and the
+  webhook target exactly as written. `set` is rate-limited per endpoint under the same
+  `SWITCHBOARD_A2A_SEND_RPS` / `SWITCHBOARD_A2A_SEND_BURST` knobs that size the task-creation
+  bucket, and every params member is decoded under the stricter 8 KiB body bound these methods carry.
+  The capability gate reads exactly what the persona's Agent Card advertises: a persona whose card
+  does not advertise `capabilities.pushNotifications` is answered with
+  `PushNotificationNotSupportedError` (-32003) on all four methods until the delivery worker is
+  wired, at which point the shared derivation flips the flag and the gate opens
+  ([SPEC-0019](docs/openspec/specs/a2a-push-notifications/spec.md) REQ "PushNotificationConfig
+  CRUD", REQ "Capability Gate", REQ "Database Operation Standards",
+  [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+- **A2A task updates are delivered to push-notification webhooks, authenticated, retried, and
+  deduplicated.** Every committed todo transition on a task with an active
+  `configuration.pushNotificationConfig` now POSTs a StreamResponse-shaped body (`Task`,
+  `TaskStatusUpdateEvent`, or `TaskArtifactUpdateEvent`) to the config's URL: the stored
+  authentication descriptor is applied as the outbound headers and the caller's token is echoed.
+  Delivery is triggered off the store's committed-transition hook — the same transition-detection
+  path the web SSE hub rides — so one committed transition feeds both consumers with no polling.
+  Each attempt is bounded by `SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT` (default 5s) and retried with
+  bounded exponential backoff up to `SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS` (default 5), after which
+  the failure is recorded and logged with its config id, task id, attempt number, and reason. Each
+  task carries a monotonic sequence number minted race-safely, and retries carry the same seq after
+  an ambiguous failure so the receiver can dedup; slow receivers are isolated across a pool of
+  `SWITCHBOARD_A2A_PUSH_WORKERS` (default 8) workers over `SWITCHBOARD_A2A_PUSH_QUEUE_SIZE`-deep
+  queues (default 1024), and outbound attempts are rate-limited per destination host with
+  `SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE` (default 120). The SSRF guard re-validates before every
+  attempt: a resolver outage is a retryable network error, an address-policy refusal fails closed
+  without connecting, and 3xx responses are failures that are not followed. Outcomes are counted in
+  `switchboard_a2a_push_deliveries_total` and `switchboard_a2a_push_attempts_total`, and
+  `Run` joins every worker before returning
+  ([SPEC-0019](docs/openspec/specs/a2a-push-notifications/spec.md),
+  [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
+- **`tasks/get`, `tasks/list`, and idempotent `tasks/cancel` join the A2A task surface.** An A2A
+  client holding a vended endpoint credential can now read and cancel its tasks over switchboard's
+  native binding. `tasks/get` answers with the current projected state of one todo — id verbatim,
+  queue as `contextId`, state through the TaskState mapping — with `historyLength` bounding the
+  projected history (unset = no limit, 0 = none, N = the N most recent). `tasks/list` pages the
+  endpoint's todos across its granted queues, newest first, filtered by status and by `contextId`
+  (the queue), using an opaque `(created_at, id)` keyset cursor that never skips or repeats a row
+  under concurrent inserts, and reports `totalSize` as the count matching the filters before the
+  cursor; both reads are read-only. `tasks/cancel` moves a live todo — pending, claimed, or an
+  interrupt state — to the terminal `canceled` state in one committed UPDATE and clears its claim,
+  so a claimed worker is signaled through the same committed-transition hook every other lifecycle
+  move uses; calling cancel again succeeds and leaves the terminal state unchanged. A todo on a
+  queue outside the endpoint's scope answers the same task-not-found a missing id gets, so nothing
+  leaks across scopes
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "GetTask and ListTasks", REQ "CancelTask
+  Is Idempotent", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
 
 - **A2A tasks stream their lifecycle over SSE.** `message/stream` (SendStreamingMessage) and
   `tasks/resubscribe` (SubscribeToTask) now answer with a Server-Sent Events stream on the A2A
@@ -38,13 +97,34 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   when the transition carries a result, and a `final: true` status-update that closes the stream
   once the task is terminal (`done`/`failed`/`canceled`/`rejected`). Streaming is gated on the
   endpoint's scope carrying the reserved `streaming` verb; a scope without it gets
-  `UnsupportedOperationError` (-32004) and no stream. Concurrent streams ride one race-safe
+  `UnsupportedOperationError` (-32004) and no stream. The token is grantable on every credential an
+  A2A caller can hold: the vend wizard and quick vend offer it as a deliberately-toggled verb chip,
+  the add-friend modal requests it, and a friend approval grants it onto the vended endpoint.
+  Concurrent streams ride one race-safe
   fan-out — all subscribers of a task see the identical event sequence in the identical order —
   SSE connections are capped per endpoint, and a caller disconnect tears its stream down via
   context cancellation
   ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "Streaming via SendStreamingMessage and
   SubscribeToTask", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
 
+- **The agent relay speaks A2A 1.0, and peers authenticate with short-lived OIDC tokens.** A peer
+  whose Agent Card names any `1.x` protocol version — kagent 1.0.2 among them — is spoken to in the
+  A2A 1.0 wire: the relay sends `SendStreamingMessage` with the `A2A-Version: 1.0` header, the
+  `ROLE_USER` role spelling, parts that carry their content member directly (no `kind`), and the push
+  config under its 1.0 name (`taskPushNotificationConfig`), reading the Task id back from the
+  server-sent-event stream. A v0.3 card keeps the `message/send` dialect it has always used; the
+  switch is the card's own `protocolVersion`, so the projection and the dial never disagree about
+  which URL a peer is spoken to at. A 1.0-era card carries its work URL and wire version per
+  interface in `supportedInterfaces` (no top-level `url`), whose first entry is preferred, and the
+  relay's peer read COALESCEs the two eras so a card from either resolves. Peers gain an `oidc` auth
+  descriptor: it stores the client id and the token endpoint beside the sealed client secret and
+  exchanges them for a fresh access token on every use — cached per client until just before it
+  expires — because kagent's Pocket ID tokens are short-lived (one hour) and a static bearer would go
+  stale between relays. The descriptor's two ends ride the registration response, the peer listings,
+  the `register_a2a_peer` verb and the board's register form. See
+  [SPEC-0040](docs/openspec/specs/agent-relay/spec.md),
+  [SPEC-0039](docs/openspec/specs/a2a-peers/spec.md) and
+  [ADR-0060](docs/adrs/ADR-0060-agent-relay-server-push-to-agents.md). Part of #679.
 - **`message/send` creates todos on the A2A task surface.** An A2A client holding a vended endpoint
   credential can now create work over switchboard's native A2A binding. `message/send` resolves the
   target queue — the message's `contextId`, or the endpoint's sole scoped queue when it has exactly
@@ -588,6 +668,19 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **The 1.0 relay message carries the work item in a single text part.** kagent's harness runtime
+  accepts exactly one user text part, so the relay's two-part message (a summary text part plus a
+  data part) failed the task before the agent ever ran ("harness runtime accepts exactly one user
+  text part"). The 1.0 send now leads with the summary and carries the work-item JSON in the same
+  text part; the v0.3 dialect keeps its text-plus-data pair.
+
+- **A 1.0 relay's push config no longer carries a token member kagent refuses.** kagent's A2A
+  push validation rejects a non-empty `token` on `taskPushNotificationConfig` ("push notification
+  token is not supported; verify the signed JWT instead") and signs each delivery JWT itself, so
+  a relay to a kagent peer answered 2xx at the HTTP level while the SSE stream carried the
+  rejection and no task was ever created. The 1.0 push config now omits the member — the callback
+  token already rides the URL path (`/relay/<token>`) — while the v0.3 dialect keeps it.
+
 - **A presence write that lands while its endpoint is being evaluated is no longer dropped.** The
   evaluator ran one evaluation per endpoint at a time and discarded a second notification that
   arrived mid-evaluation, so a quick second write (a clock-out cleared straight away) was not
@@ -816,7 +909,6 @@ reversed.
   the CLI's `User-Agent` changes the same way. Release container images report the tag
   too, and images built from `main` report a `git describe` version instead of a bare
   commit hash.
-
 
 ### Security
 

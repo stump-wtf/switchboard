@@ -211,11 +211,20 @@ func TestReconnectDigestAfterANightOff(t *testing.T) {
 	// The catch-up ring follows the digest and finds the three todos already marked. (The fake
 	// hands attach rings out regardless; the store's own cooldown is what skips a marked row,
 	// asserted in store.TestMarkDigestRungKeepsTheAttachRingQuiet.)
+	//
+	// The ring is also this test's synchronization point: it runs on the stream-open goroutine
+	// after the digest has marked, so waiting on it retires the race between the frame reaching
+	// this goroutine and MarkDigestRung landing on that one. Under a contended runner the two
+	// can land in either order, and checking marks without the wait reads an empty slice off a
+	// scheduling coin flip.
 	f.mu.Lock()
+	attachRung := make(chan struct{})
+	var attachOnce sync.Once
 	f.onAttach = func() {
 		if f.markCount() != 1 {
 			t.Errorf("the catch-up ring ran before the digest marked its todos (%d marks)", f.markCount())
 		}
+		attachOnce.Do(func() { close(attachRung) })
 	}
 	f.mu.Unlock()
 
@@ -235,6 +244,11 @@ func TestReconnectDigestAfterANightOff(t *testing.T) {
 		if strings.Contains(n.Params.Content, td.ID) {
 			t.Fatalf("the digest content names todo %s", td.ID)
 		}
+	}
+	select {
+	case <-attachRung:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the catch-up ring never ran")
 	}
 	if f.markCount() != 1 || len(f.marks[0]) != 3 || !f.markAt[0].Equal(nightOff) {
 		t.Fatalf("marks = %v at %v, want the three counted ids at the injected time", f.marks, f.markAt)

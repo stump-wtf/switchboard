@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -322,5 +323,197 @@ func TestA2ATransitionsFireHookAfterCommit(t *testing.T) {
 	}
 	if len(verbs) != 1 || verbs[0] != "canceled" {
 		t.Fatalf("cancel hook = %v, want [canceled]", verbs)
+	}
+}
+
+// Governing: SPEC-0018 REQ "GetTask and ListTasks" — ListTodosA2A is the read backend for
+// ListTasks: newest-first (created_at DESC, id DESC) over the endpoint's granted queues, an
+// optional state filter, and a (created_at, id) keyset cursor that never skips or repeats a row
+// across pages, including when a todo is inserted mid-walk or rows share created_at.
+func TestListTodosA2ACursorPagination(t *testing.T) {
+	s, ctx := testStore(t)
+	ep := seedEndpoint(t, s, ctx, "a2a-list", "q1", "q2")
+
+	base := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	mk := func(i int, queue, state string, at time.Time, key string) Todo {
+		td, _, err := s.CreateTodo(ctx, CreateTodoParams{
+			EndpointID: ep, Queue: queue, Title: "t" + key, IdempotencyKey: key,
+		})
+		if err != nil {
+			t.Fatalf("create %s: %v", key, err)
+		}
+		if _, err := s.pool.Exec(ctx,
+			`UPDATE todos SET created_at = $2, state = $3 WHERE id = $1`, td.ID, at, state); err != nil {
+			t.Fatalf("set created_at %s: %v", key, err)
+		}
+		td.CreatedAt = at
+		td.State = state
+		return td
+	}
+	// Five todos, one hour apart, newest last; two of them share a queue.
+	t1 := mk(1, "q1", StatePending, base, "l1")
+	t2 := mk(2, "q2", StateClaimed, base.Add(time.Hour), "l2")
+	t3 := mk(3, "q1", StatePending, base.Add(2*time.Hour), "l3")
+	t4 := mk(4, "q2", StateDone, base.Add(3*time.Hour), "l4")
+	t5 := mk(5, "q1", StateClaimed, base.Add(4*time.Hour), "l5")
+
+	// Page 1: the two newest.
+	page1, total, err := s.ListTodosA2A(ctx, ep, []string{"q1", "q2"}, "", nil, 2)
+	if err != nil {
+		t.Fatalf("page1: %v", err)
+	}
+	if total != 5 {
+		t.Fatalf("total = %d, want 5", total)
+	}
+	if len(page1) != 2 || page1[0].ID != t5.ID || page1[1].ID != t4.ID {
+		t.Fatalf("page1 = %v, want [%s %s]", page1IDs(page1), t5.ID, t4.ID)
+	}
+
+	// Mid-walk inserts: one sorting between the served pages, one sharing t3's created_at so the
+	// id tiebreak decides its place.
+	mid := mk(6, "q1", StatePending, base.Add(2*time.Hour+30*time.Minute), "l6")
+	shared := mk(7, "q2", StatePending, base.Add(2*time.Hour), "l7")
+
+	// Continue the walk with the page-1 cursor; page size 2.
+	cursor := &TodoCursor{CreatedAt: page1[1].CreatedAt, ID: page1[1].ID}
+	seen := map[string]bool{t5.ID: true, t4.ID: true}
+	seenOrder := []string{t5.ID, t4.ID}
+	for page := 0; page < 10; page++ {
+		rows, _, err := s.ListTodosA2A(ctx, ep, []string{"q1", "q2"}, "", cursor, 2)
+		if err != nil {
+			t.Fatalf("page %d: %v", page, err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, row := range rows {
+			if seen[row.ID] {
+				t.Fatalf("todo %s repeated across pages", row.ID)
+			}
+			seen[row.ID] = true
+			seenOrder = append(seenOrder, row.ID)
+		}
+		last := rows[len(rows)-1]
+		cursor = &TodoCursor{CreatedAt: last.CreatedAt, ID: last.ID}
+	}
+	// Every todo must appear exactly once, in created_at DESC order (id only breaks ties).
+	for _, td := range []Todo{t1, t2, t3, t4, t5, mid, shared} {
+		if !seen[td.ID] {
+			t.Fatalf("todo %s missing from the walk: %v", td.ID, seenOrder)
+		}
+	}
+	// created_at DESC order holds: t6 (2.5h) must precede t3 and t7 (both 2h), which must
+	// precede t2 (1h), which must precede t1 (0h).
+	pos := map[string]int{}
+	for i, id := range seenOrder {
+		pos[id] = i
+	}
+	descHolds := pos[mid.ID] < pos[t3.ID] && pos[mid.ID] < pos[shared.ID] &&
+		pos[t3.ID] < pos[t2.ID] && pos[t2.ID] < pos[t1.ID]
+	if !descHolds {
+		t.Fatalf("walk order = %v, want created_at DESC with t6 between t4 and the 2h rows", seenOrder)
+	}
+	// The id tiebreak orders the two rows sharing t3's created_at deterministically (DESC).
+	if pos[t3.ID] == pos[shared.ID] {
+		t.Fatalf("rows sharing created_at collapsed: %v", seenOrder)
+	}
+	if (t3.ID > shared.ID) != (pos[t3.ID] < pos[shared.ID]) {
+		t.Fatalf("created_at tie not ordered by id DESC: t3=%s shared=%s order=%v", t3.ID, shared.ID, seenOrder)
+	}
+
+	// The state filter narrows the listing and the total with it.
+	claimed, totalClaimed, err := s.ListTodosA2A(ctx, ep, []string{"q1", "q2"}, StateClaimed, nil, 10)
+	if err != nil {
+		t.Fatalf("claimed: %v", err)
+	}
+	if totalClaimed != 2 || len(claimed) != 2 {
+		t.Fatalf("claimed listing = %d rows (total %d), want 2", len(claimed), totalClaimed)
+	}
+	for _, row := range claimed {
+		if row.State != StateClaimed {
+			t.Fatalf("claimed row %s has state %s", row.ID, row.State)
+		}
+	}
+
+	// Endpoint scoping: a stranger on the same queue names sees nothing, and a todo of another
+	// endpoint never leaks in.
+	stranger := seedEndpoint(t, s, ctx, "a2a-list-stranger", "q1")
+	if rows, total, err := s.ListTodosA2A(ctx, stranger, []string{"q1"}, "", nil, 10); err != nil || len(rows) != 0 || total != 0 {
+		t.Fatalf("stranger listing = %v (total %d, err %v), want none", rows, total, err)
+	}
+
+	// A malformed or absent endpoint scope owns nothing — an empty page, not an error.
+	if rows, total, err := s.ListTodosA2A(ctx, "", []string{"q1"}, "", nil, 10); err != nil || len(rows) != 0 || total != 0 {
+		t.Fatalf("empty-scope listing = %v (total %d, err %v), want an empty page", rows, total, err)
+	}
+}
+
+func page1IDs(rows []Todo) []string {
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.ID)
+	}
+	return out
+}
+
+// Governing: SPEC-0018 REQ "CancelTask Is Idempotent" — canceling a todo a worker holds claimed
+// clears the claim and fires the committed-transition hook with 'canceled', the same doorbell path
+// every other lifecycle move uses, so the worker learns of the cancel through the store's hook.
+func TestCancelTodoClaimedSignalsHook(t *testing.T) {
+	s, ctx := testStore(t)
+	ep := seedEndpoint(t, s, ctx, "a2a-cancel-hook", "q")
+
+	td, _, err := s.CreateTodo(ctx, CreateTodoParams{EndpointID: ep, Queue: "q", Title: "t", IdempotencyKey: "can-hook"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	claimed, err := s.ClaimTodo(ctx, ep, td.ID, "worker-1", time.Hour)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if claimed.Owner != "worker-1" || claimed.LeaseExpiresAt == nil {
+		t.Fatalf("post-claim: owner=%q lease=%v; want an owned lease", claimed.Owner, claimed.LeaseExpiresAt)
+	}
+
+	var verbs []string
+	var got Todo
+	s.SetTodoTransitionHook(func(verb string, td Todo) {
+		verbs = append(verbs, verb)
+		got = td
+	})
+	defer s.SetTodoTransitionHook(nil)
+
+	c, err := s.CancelTodo(ctx, td.ID, []byte(`{"reason":"caller canceled"}`))
+	if err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if c.State != StateCanceled {
+		t.Fatalf("cancel: state=%s, want canceled", c.State)
+	}
+	if c.Owner != "" || c.LeaseExpiresAt != nil {
+		t.Fatalf("cancel: owner=%q lease=%v; want the claim cleared", c.Owner, c.LeaseExpiresAt)
+	}
+	if len(verbs) != 1 || verbs[0] != "canceled" {
+		t.Fatalf("hook verbs = %v, want exactly [canceled]", verbs)
+	}
+	if got.ID != td.ID || got.State != StateCanceled {
+		t.Fatalf("hook todo = %s/%s, want %s/canceled", got.ID, got.State, td.ID)
+	}
+	// The audit record rides the hook: compare parsed JSON, since jsonb re-serializes spacing.
+	var gotResult, wantResult map[string]string
+	if err := json.Unmarshal(got.Result, &gotResult); err != nil {
+		t.Fatalf("unmarshal hook result %s: %v", got.Result, err)
+	}
+	if err := json.Unmarshal([]byte(`{"reason":"caller canceled"}`), &wantResult); err != nil {
+		t.Fatalf("unmarshal want: %v", err)
+	}
+	if gotResult["reason"] != wantResult["reason"] {
+		t.Fatalf("hook result = %s, want the committed audit record", got.Result)
+	}
+
+	// The idempotent second cancel: the row exists but is no longer cancelable, so the store
+	// reports ErrConflict — the signal the A2A handler turns into a no-op success.
+	if _, err := s.CancelTodo(ctx, td.ID, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second cancel = %v, want ErrConflict", err)
 	}
 }

@@ -12,6 +12,9 @@ package server
 //
 // Governing: ADR-0059, SPEC-0039 REQ "Peer Registration", REQ "Peer Auth Descriptor", REQ "Error
 // Handling Standards"; SPEC-0023 (the operator API's error shape).
+//
+// @joestump 12/21/2026 - Registration and the read surfaces carry the oidc descriptor's two ends
+//   and the card's wire version (#679).
 
 import (
 	"bytes"
@@ -56,9 +59,14 @@ type registerPeerIn struct {
 }
 
 type registerPeerAuthIn struct {
-	Scheme string `json:"scheme"` // none | bearer | api_key
+	Scheme string `json:"scheme"` // none | bearer | api_key | oidc
 	Header string `json:"header,omitempty"`
 	Secret string `json:"secret"`
+	// ClientID and TokenURL are the oidc scheme's two ends (#679): the client id of the
+	// client-credentials grant and the token endpoint it is exchanged at. Empty for the other
+	// schemes; required for oidc.
+	ClientID string `json:"client_id,omitempty"`
+	TokenURL string `json:"token_url,omitempty"`
 }
 
 // registerPeerOut is the one response that carries either secret.
@@ -69,6 +77,9 @@ type registerPeerOut struct {
 	Card peerCardOut `json:"card"`
 	// AuthScheme is the descriptor's scheme.
 	AuthScheme string `json:"auth_scheme"`
+	// ClientID and TokenURL are the oidc scheme's two ends (#679), empty for the other schemes.
+	ClientID string `json:"client_id,omitempty"`
+	TokenURL string `json:"token_url,omitempty"`
 	// AuthSecret is the descriptor's secret, revealed ONCE — in this response, the one that stored
 	// it — and never again on any surface (SPEC-0039 REQ "Peer Auth Descriptor"). Absent when the
 	// peer was registered with no descriptor.
@@ -93,11 +104,14 @@ type peerEndpointOut struct {
 }
 
 type peerCardOut struct {
-	Name         string               `json:"name"`
-	Description  string               `json:"description,omitempty"`
-	URL          string               `json:"url"`
-	Skills       []a2a.PeerSkill      `json:"skills"`
-	Capabilities a2a.PeerCapabilities `json:"capabilities"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	URL         string `json:"url"`
+	// ProtocolVersion is the wire version the card names (#679): its top-level protocolVersion,
+	// or its first supported interface's on a 1.0-era card. "" when the card names none.
+	ProtocolVersion string               `json:"protocol_version,omitempty"`
+	Skills          []a2a.PeerSkill      `json:"skills"`
+	Capabilities    a2a.PeerCapabilities `json:"capabilities"`
 	// SecuritySchemes are the scheme NAMES the card declares, never their contents.
 	SecuritySchemes []string `json:"security_schemes"`
 }
@@ -192,7 +206,7 @@ func (a *apiHandler) registerPeer(ctx context.Context, humanID string, in regist
 
 	auth := a2a.PeerAuth{Scheme: a2a.PeerAuthNone}
 	if in.Auth != nil {
-		auth, err = a2a.NewPeerAuth(in.Auth.Scheme, in.Auth.Header, in.Auth.Secret)
+		auth, err = a2a.NewPeerAuth(in.Auth.Scheme, in.Auth.Header, in.Auth.Secret, in.Auth.ClientID, in.Auth.TokenURL)
 		if err != nil {
 			return registerPeerOut{}, &peerRefusal{msg: err.Error()}
 		}
@@ -226,8 +240,11 @@ func (a *apiHandler) registerPeer(ctx context.Context, humanID string, in regist
 	}
 	res, err := a.st.RegisterA2APeer(ctx, store.RegisterPeerParams{
 		OwnerHumanID: humanID, Name: name, Description: fetched.Card.Description,
-		Card:     store.AgentCardCache{Card: fetched.Raw, SourceURL: fetched.SourceURL, FetchedAt: fetched.FetchedAt},
-		Auth:     store.PeerAuthInput{Scheme: auth.Scheme, Header: auth.Header, Secret: auth.Secret},
+		Card: store.AgentCardCache{Card: fetched.Raw, SourceURL: fetched.SourceURL, FetchedAt: fetched.FetchedAt},
+		Auth: store.PeerAuthInput{
+			Scheme: auth.Scheme, Header: auth.Header, Secret: auth.Secret,
+			ClientID: auth.ClientID, TokenURL: auth.TokenURL,
+		},
 		CredHash: hash, CredPrefix: prefix, Slug: slug, Queues: queues, Verbs: verbs,
 	})
 	if err != nil {
@@ -251,6 +268,7 @@ func (a *apiHandler) registerPeer(ctx context.Context, humanID string, in regist
 		Endpoint:   peerEndpointFrom(ep, mcp.EndpointURL(a.base, ep.Slug)).withToken(token),
 		Card:       peerCardOutFrom(fetched.Card),
 		AuthScheme: auth.SchemeName(), AuthSecret: auth.Secret,
+		ClientID: auth.ClientID, TokenURL: auth.TokenURL,
 	}, nil
 }
 
@@ -266,7 +284,10 @@ func (a *apiHandler) peerManagerFor() mcp.PeerManager { return peerManager{a} }
 func (m peerManager) RegisterPeer(ctx context.Context, humanID string, req mcp.PeerRegistration) (mcp.PeerRegistered, error) {
 	in := registerPeerIn{CardURL: req.CardURL, Name: req.Name, Queues: req.Queues, Verbs: req.Verbs}
 	if req.Scheme != "" && !strings.EqualFold(req.Scheme, a2a.PeerAuthNone) {
-		in.Auth = &registerPeerAuthIn{Scheme: req.Scheme, Header: req.Header, Secret: req.Secret}
+		in.Auth = &registerPeerAuthIn{
+			Scheme: req.Scheme, Header: req.Header, Secret: req.Secret,
+			ClientID: req.ClientID, TokenURL: req.TokenURL,
+		}
 	}
 	out, err := m.a.registerPeer(ctx, humanID, in)
 	if err != nil {
@@ -329,6 +350,7 @@ func peerFromAPI(o peerOut) mcp.Peer {
 	p := mcp.Peer{
 		EndpointID: o.Endpoint.ID, Slug: o.Endpoint.Slug, Name: o.Card.Name, Enabled: o.Enabled,
 		CardURL: o.CardURL, Queues: o.Endpoint.Queues, Verbs: o.Endpoint.Verbs, AuthScheme: o.AuthScheme,
+		ClientID: o.ClientID, TokenURL: o.TokenURL,
 	}
 	if o.Agent.Name != "" {
 		p.Name = o.Agent.Name
@@ -408,6 +430,9 @@ type peerOut struct {
 	Card     *peerCardOut    `json:"card,omitempty"`
 	// AuthScheme is the descriptor's scheme ("none" when the peer has none).
 	AuthScheme string `json:"auth_scheme"`
+	// ClientID and TokenURL are the oidc scheme's two ends (#679), empty for the other schemes.
+	ClientID string `json:"client_id,omitempty"`
+	TokenURL string `json:"token_url,omitempty"`
 	// Enabled: the peer can take delivery — its endpoint is active, its card projects a work
 	// url, and the relay has not disabled it. DisabledReason says why not (SPEC-0039 REQ "Peer
 	// Health and Visibility", SPEC-0040 REQ-5): null when enabled, else "consecutive_failures"
@@ -545,6 +570,8 @@ func peerOutFrom(p store.A2APeer, base string) peerOut {
 		Agent:      agentOut{ID: p.AgentID},
 		Endpoint:   peerListedEndpointFrom(p, mcp.EndpointURL(base, p.Slug)),
 		AuthScheme: p.AuthScheme,
+		ClientID:   p.AuthClientID,
+		TokenURL:   p.AuthTokenURL,
 	}
 	if out.AuthScheme == "" {
 		out.AuthScheme = a2a.PeerAuthNone
@@ -632,7 +659,7 @@ func (e peerEndpointOut) withToken(token string) peerEndpointOut {
 
 func peerCardOutFrom(c a2a.PeerCard) peerCardOut {
 	out := peerCardOut{
-		Name: c.Name, Description: c.Description, URL: c.URL,
+		Name: c.Name, Description: c.Description, URL: c.URL, ProtocolVersion: c.ProtocolVersion,
 		Skills: c.Skills, Capabilities: c.Capabilities,
 	}
 	for name := range c.SecuritySchemes {

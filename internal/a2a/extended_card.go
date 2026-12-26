@@ -51,7 +51,7 @@ type extendedCard struct {
 	URL               string           `json:"url"`
 	Provider          cardProvider     `json:"provider"`
 	Version           string           `json:"version"`
-	Capabilities      cardCapabilities `json:"capabilities"`
+	Capabilities      persona.Capabilities `json:"capabilities"`
 	DefaultInputModes []string         `json:"defaultInputModes"`
 	DefaultOutputMode []string         `json:"defaultOutputModes"`
 	Skills            []cardSkill      `json:"skills"`
@@ -75,16 +75,13 @@ type cardProvider struct {
 	URL          string `json:"url"`
 }
 
-// cardCapabilities is the A2A capabilities object as the extended card projects it. Streaming is
-// real and advertised: the surface serves the SSE streaming methods, so any endpoint holder can
-// call them (SPEC-0018 REQ "Agent Card Advertises Streaming"). Push notifications stay governed by
-// SPEC-0019 — the flag flips only once the push delivery worker is operational. State-transition
-// history is not yet advertised.
-type cardCapabilities struct {
-	Streaming              bool `json:"streaming"`
-	PushNotifications      bool `json:"pushNotifications"`
-	StateTransitionHistory bool `json:"stateTransitionHistory"`
-}
+// The capabilities object is the shared derivation the well-known card and the A2A push-config
+// capability gate both read (persona.DeriveCapabilities, internal/persona/capabilities.go): the
+// extended card is a persona's card plus endpoint specifics, so it must never disagree with the
+// public card — one derivation, both projections. Streaming is real and advertised (the surface
+// serves the SSE streaming methods); push notifications stay governed by SPEC-0019 — the flag
+// flips only once the push delivery worker is operational. State-transition history is not yet
+// advertised.
 
 type cardSkill struct {
 	ID          string   `json:"id"`
@@ -159,11 +156,7 @@ func NewGetExtendedCardHandler(st ExtendedCardStore, baseURL string) methodHandl
 			URL:             url,
 			Provider:        cardProvider{Organization: ep.AgentName, URL: base},
 			Version:         extendedCardVersion,
-			Capabilities: cardCapabilities{
-				Streaming:              true,
-				PushNotifications:      false,
-				StateTransitionHistory: false,
-			},
+			Capabilities:      persona.DeriveCapabilities(verbs),
 			DefaultInputModes: []string{"application/json"},
 			DefaultOutputMode: []string{"application/json"},
 			Skills:            out,
