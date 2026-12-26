@@ -421,16 +421,14 @@ func TestTwoInstancesRaceOneTransitionAndEachSessionGetsOneDigest(t *testing.T) 
 	}
 
 	// Counted, then marked: the digest spent no ring on the three held todos and moved
-	// last_ringed_at on each, so the sweep waits a backoff from the digest.
+	// last_ringed_at on each, so the sweep waits a backoff from the digest. The mark follows the
+	// write on the instance that delivered, so like the frame it is waited for, not read at a
+	// fixed instant: on a loaded runner it had not landed 3s after the frame (train run 23819).
+	//
+	// @joestump-agent 12/25/2026 - Waited for the mark instead of reading it once, 3s after
+	//   the frames.
 	for _, id := range ids {
-		var attempts int
-		var rung *time.Time
-		if err := a.pool.QueryRow(ctx, `SELECT ring_attempts, last_ringed_at FROM todos WHERE id = $1`, id).Scan(&attempts, &rung); err != nil {
-			t.Fatalf("read %s: %v", id, err)
-		}
-		if attempts != 0 || rung == nil {
-			t.Fatalf("%s after the digest: attempts = %d rung = %v, want 0 and the digest time", id, attempts, rung)
-		}
+		waitDigestMarked(t, ctx, a.pool, id)
 	}
 
 	// Decided once: a later evaluation on either instance re-delivers nothing.
@@ -438,6 +436,32 @@ func TestTwoInstancesRaceOneTransitionAndEachSessionGetsOneDigest(t *testing.T) 
 	b.eval.sweep(ctx)
 	expectQuiet(t, "instance A after a sweep", a.frames)
 	expectQuiet(t, "instance B after a sweep", b.frames)
+}
+
+// waitDigestMarked blocks until the digest's mark is on one todo: no ring spent (ring_attempts 0)
+// and last_ringed_at set. A ring spent is final and fails at once. The mark is the instance's last
+// step after the write succeeded, so a todo whose frame arrived can still be unmarked for a
+// moment; that is what is waited for.
+func waitDigestMarked(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id string) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		var attempts int
+		var rung *time.Time
+		err := pool.QueryRow(ctx, `SELECT ring_attempts, last_ringed_at FROM todos WHERE id = $1`, id).Scan(&attempts, &rung)
+		if err == nil {
+			if attempts != 0 {
+				t.Fatalf("%s after the digest: attempts = %d rung = %v, want 0 and the digest time", id, attempts, rung)
+			}
+			if rung != nil {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s after the digest: attempts = %d rung = %v (%v), want 0 and the digest time", id, attempts, rung, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // seedDigestBacklog puts n verified, push-eligible todos on the endpoint's queue, oldest first.

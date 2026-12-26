@@ -110,6 +110,7 @@ func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 		{"code_verifier", maxTokenParamLen},
 		{"client_id", maxTokenParamLen},
 		{"refresh_token", maxTokenParamLen},
+		{"device_code", maxTokenParamLen},
 		{"redirect_uri", maxRedirectLen}, // matches the registration bound
 	} {
 		if len(r.PostForm.Get(p.name)) > p.max {
@@ -122,9 +123,11 @@ func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 		h.exchangeCode(w, r)
 	case "refresh_token":
 		h.refreshGrant(w, r)
+	case DeviceGrantType:
+		h.deviceGrant(w, r)
 	default:
 		writeTokenError(w, http.StatusBadRequest, "unsupported_grant_type",
-			"grant_type must be authorization_code or refresh_token")
+			"grant_type must be authorization_code, refresh_token, or the device-code grant")
 	}
 }
 
