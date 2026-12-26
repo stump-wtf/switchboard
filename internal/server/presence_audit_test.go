@@ -324,12 +324,23 @@ func TestAClearedOverrideIsAuditedAgainstWhoClearedIt(t *testing.T) {
 	assertNoCredential(t, a.logs.String(), f.token)
 
 	// An override that ends on its own: the sweep finds it, and it is still the agent's change.
-	until := time.Now().Add(2 * time.Second).UTC()
-	if _, err := a.st.SetEndpointOverride(ctx, f.ep, store.Override{Presence: presence.Out, By: store.PresenceByAgent, Until: &until}); err != nil {
+	// Its end is not a wall-clock window the evaluator has to beat: a two-second one needed the
+	// NOTIFY's evaluation to land inside it, and on a loaded runner it landed after, found the
+	// override already over, and the endpoint never went out (train run 23819). So the override is
+	// set without an end, its departure is waited for like every other, and only then is its end
+	// written on the row as the instant just after that departure, which is where time passing
+	// would have put it: Reason names override_end only for an end the departure preceded.
+	//
+	// @joestump-agent 12/25/2026 - Ended the timed override on the row after its departure was
+	//   seen, instead of racing a two-second window.
+	if _, err := a.st.SetEndpointOverride(ctx, f.ep, store.Override{Presence: presence.Out, By: store.PresenceByAgent}); err != nil {
 		t.Fatalf("timed clock out: %v", err)
 	}
 	waitSeen(t, ctx, a.st, f.ep, "out")
-	time.Sleep(time.Until(until) + time.Second)
+	a.waitIdle(t)
+	if _, err := a.pool.Exec(ctx, `UPDATE endpoints SET override_until = now() WHERE id = $1`, f.ep); err != nil {
+		t.Fatalf("end the timed clock out: %v", err)
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		a.eval.sweep(ctx)
