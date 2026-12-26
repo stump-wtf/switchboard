@@ -173,6 +173,18 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 		ka.onWriteErr = s.recordStreamErr
 		defer ka.stop()
 		w = &attachHook{ResponseWriter: ka, onHead: func() { go h.runStreamOpen(s) }}
+		// The transport holds the stream until this request's context ends, so that is how a
+		// server shutdown ends it (CloseStreams).
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		go func() {
+			select {
+			case <-h.streamsDone:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		r = r.WithContext(ctx)
 	case http.MethodPost:
 		if s == nil {
 			var err error
@@ -415,6 +427,17 @@ func (h *Handler) CloseEndpointSessions(endpointID string) {
 	for _, s := range doomed {
 		_ = s.session.Close() // releases the hanging GET; reapOnClose unregisters
 	}
+}
+
+// CloseStreams ends every open notification stream, and any opened later, but leaves the sessions
+// up. It is the first half of a server shutdown: http.Server.Shutdown waits for a request without
+// cancelling it, so a hanging GET would hold the shutdown until its limit. Closing the sessions
+// instead would release the streams too, but it also refuses a tool call that has reached this
+// server and not yet its session, so Close waits until every request has been answered. Safe to
+// call more than once.
+// Governing: SPEC-0014 REQ "Concurrency Safety" (clean teardown on server shutdown).
+func (h *Handler) CloseStreams() {
+	h.closeStreamsOnce.Do(func() { close(h.streamsDone) })
 }
 
 // Close shuts the mount down: no new sessions, every live session closed, and all pump/reaper/

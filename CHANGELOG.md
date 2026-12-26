@@ -656,6 +656,15 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **A stop or a deploy no longer cuts off the requests being served.** On SIGTERM the server stopped
+  accepting and exited without waiting for the requests it already held, so each deploy could drop a
+  webhook delivery, an API call or a page mid-answer. It now waits up to 8 seconds for them, inside
+  Docker's default 10-second stop timeout, and closes whatever is still open after that. The
+  long-lived streams (the web UI's `/events`, an MCP session's notification stream and an A2A task
+  stream) are ended cleanly as soon as the stop begins, so an open one does not delay it; clients
+  reconnect as they do after any dropped stream. A deployment that sets its own stop timeout should
+  keep it above 8 seconds.
+
 - **The 1.0 relay message carries the work item in a single text part.** kagent's harness runtime
   accepts exactly one user text part, so the relay's two-part message (a summary text part plus a
   data part) failed the task before the agent ever ran ("harness runtime accepts exactly one user

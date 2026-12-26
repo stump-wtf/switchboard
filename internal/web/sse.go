@@ -55,6 +55,11 @@ type EventHub struct {
 	mu   sync.Mutex
 	subs map[int]*sseSub
 	next int
+
+	// done is closed when the server shuts down: every open stream ends, and one opened after it
+	// ends at once.
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 type sseSub struct {
@@ -63,7 +68,17 @@ type sseSub struct {
 	ch      chan Event
 }
 
-func newEventHub() *EventHub { return &EventHub{subs: map[int]*sseSub{}} }
+func newEventHub() *EventHub {
+	return &EventHub{subs: map[int]*sseSub{}, done: make(chan struct{})}
+}
+
+// CloseStreams ends every open event stream, for good. http.Server.Shutdown waits for a request
+// without cancelling it, so a stream left open would hold the shutdown until its limit; the browser
+// reconnects on its own after the advertised retry interval. Safe to call more than once.
+// Governing: SPEC-0012 REQ "Live Updates via SSE".
+func (h *Handler) CloseStreams() {
+	h.events.closeOnce.Do(func() { close(h.events.done) })
+}
 
 // subscribe registers a stream owned by human, keyed by the caller's session for the
 // maxStreamsPerSession cap. The returned cancel func is idempotent and closes the channel.
@@ -170,6 +185,8 @@ func (h *Handler) Events(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-h.events.done:
+			return // the server is shutting down
 		case <-keepAlive.C:
 			if _, err := fmt.Fprint(w, ": keep-alive\n\n"); err != nil {
 				return
