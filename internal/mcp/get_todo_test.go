@@ -222,6 +222,11 @@ func TestGetTodoNotFoundIsByteIdentical(t *testing.T) {
 }
 
 // getTodoDBSession vends an endpoint on the real store with the given verbs over queue "reviews".
+//
+// @joestump-agent 12/26/2026 - Gave TestGetTodoDeadLetterOverRealStore the 300s budget its
+// multi-round real-store siblings use. At 60s it failed on a loaded runner (#622 run 23816) with
+// the whole budget spent before the first fail answered; nothing in it asserts on the clock, the
+// deadline is only a hang guard, and go test's own -timeout is the real bound.
 func getTodoDBSession(t *testing.T, ctx context.Context, f *routeFixture, agentID, slug string, verbs []string) (string, *sdk.ClientSession) {
 	t.Helper()
 	id, token := mustEndpoint(t, ctx, f.st, agentID, slug, verbs)
@@ -233,7 +238,7 @@ func getTodoDBSession(t *testing.T, ctx context.Context, f *routeFixture, agentI
 // REQ-10 "Foreign todo" repeats against Postgres: B's read of A's todo is a random id's bytes.
 func TestGetTodoDeadLetterOverRealStore(t *testing.T) {
 	pool, ctx := routeTestPool(t)
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Second)
 	defer cancel()
 	f := newRouteFixture(t, ctx, pool)
 

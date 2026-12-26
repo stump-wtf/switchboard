@@ -30,6 +30,21 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   signed-in principal rather than the request: a wrong code matches no row, so counting guesses per
   request would never see the guesses worth stopping. Closes issue #308, requested by harness#423;
   the choices are ADR-0057.
+- **Payload projection: take the fields you need, leave the rest.** A routing rule's action can now
+  carry `payload_fields` — a bounded selector list like
+  `["issue.number", "repository.full_name", "commits[].id"]` — and the todo is stored with just those
+  fields instead of the whole delivery body, which for a Gitea `push` or a GitHub `pull_request` is
+  tens of kilobytes of repository metadata a worker never reads. The same `payload_fields` argument
+  works on `claim`, `claim_next`, `get_todo` and `list_todos` to project on the way out, and
+  `switchboard todo claim|next|get|list --fields a.b,c[]` passes it through. A `[]` walk keeps one
+  slot per element, so `commits[].id` and `commits[].message` come back as one array of
+  `{id, message}` objects, and an empty array stays `[]`. A selector that matches nothing, resolves
+  outside an object, or would grow past 256 KiB is reported on the trace as
+  `projection_cause` and the body is stored whole, so a bad projection costs context, never data — and
+  omitting the argument is the escape hatch. The event keeps the full body either way: projection
+  shrinks what a worker is handed, not what the operator can audit. See
+  [ADR-0062](docs/adrs/ADR-0062-payload-projection-is-a-field-selector.md). Closes #585.
+
 - **A2A push-notification configs are manageable over the task surface.** The four
   `tasks/pushNotificationConfig` methods — `set`, `get`, `list`, and `delete` — now run over the
   per-endpoint A2A JSON-RPC surface. `set` registers the webhook switchboard POSTs task updates to
