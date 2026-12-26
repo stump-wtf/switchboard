@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/stump-wtf/switchboard/internal/store"
@@ -59,9 +60,29 @@ type mcpSession struct {
 	// blocked"): the publisher never blocks on it, and the pump drains it onto the stream.
 	doorbells chan store.Todo
 
+	// digests carries the clock-in digest to the same pump (digest.go): one frame per transition,
+	// with the reply that says whether the stream took it. Separate from doorbells because a digest
+	// is not a todo — there is no todo to put on that buffer — and nil on a session built without
+	// one, which then simply cannot take a digest. digestsClosed is set by the pump on its way
+	// out, under h.mu, after which no digest is queued on the session. Callers hold h.mu.
+	digests       chan digestDelivery
+	digestsClosed bool
+
 	// inflight counts HTTP requests currently being served for this session. An open notification
 	// stream (hanging GET) keeps inflight > 0, so it also keeps the session from idling out.
+	// It counts EVERY request, so it is not "has an open stream": an in-flight tools/call POST
+	// reads the same. Streaming is `streams`, and the push paths ask streaming().
 	inflight atomic.Int64
+	// streams counts the session's open standalone notification streams (the hanging GET). Only
+	// one of them is where the transport routes a pushed frame, so this — not inflight — is what
+	// makes a session able to receive a doorbell or a digest (issue #470, from the #667 review: a
+	// session with an in-flight POST attracted a digest that then failed to write and was dropped).
+	streams atomic.Int64
+	// streamErr is the last error the stream's socket gave a flush or a keep-alive write, or nil
+	// when the stream is healthy. The SDK's Write reports only its own write: the flush that
+	// pushes the frame to the socket is best-effort and its error is dropped there, so a frame
+	// that died at the socket would otherwise read as delivered (mcpSession.writeDigestFrame).
+	streamErr atomic.Pointer[streamError]
 	// lastSeen is the unix-nano timestamp of the last completed request, for idle expiry.
 	lastSeen atomic.Int64
 
@@ -130,11 +151,17 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Bad Request: GET requires an Mcp-Session-Id header", http.StatusBadRequest)
 			return
 		}
+		// From here to the end of this request the session has an open notification stream: the
+		// one place a pushed frame is written (mcpSession.streaming).
+		s.streams.Add(1)
+		defer s.streams.Add(-1)
 		// The standalone notification stream. Once the SDK has registered it — which it does
-		// before committing the response head — ring the work that was waiting for a consumer.
-		// Hooked on the head write rather than fired ahead of ServeHTTP so the catch-up doorbells
-		// can never race the stream they are meant to land on. Governing: SPEC-0011 scenario
-		// "Reconnecting session is rung for waiting work".
+		// before committing the response head — send the reconnect digest, on the endpoint's first
+		// open stream here, and then ring the work that was waiting for a consumer
+		// (digest_reconnect.go onStreamOpen). Hooked on the head write rather than fired ahead of
+		// ServeHTTP so neither can race the stream they are meant to land on. Governing: SPEC-0011
+		// scenario "Reconnecting session is rung for waiting work"; SPEC-0022 REQ "Clock-In Digest"
+		// (the reconnect digest).
 		//
 		// The stream also needs a heartbeat: while the queue is quiet it carries no bytes at all,
 		// and a proxy with an idle timeout (Cloudflare cancels about 125 s after connect) reads
@@ -143,8 +170,9 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 		// stop() runs when this request ends, so the ticker never outlives the stream.
 		// Governing: SPEC-0014 REQ "Channels Push over the HTTP Stream". (#44)
 		ka := newStreamKeepAliveWriter(w, h.streamKeepAliveInterval())
+		ka.onWriteErr = s.recordStreamErr
 		defer ka.stop()
-		w = &attachHook{ResponseWriter: ka, onHead: func() { go h.ringOnAttach(s) }}
+		w = &attachHook{ResponseWriter: ka, onHead: func() { go h.runStreamOpen(s) }}
 	case http.MethodPost:
 		if s == nil {
 			var err error
@@ -170,6 +198,42 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 	}()
 	s.transport.ServeHTTP(w, r)
 }
+
+// errDigestFlush answers a digest the transport accepted but the stream's socket did not take.
+var errDigestFlush = errors.New("mcp: digest dropped")
+
+// streamError is the streamErr payload: a pointer, so atomic.Pointer can hold one concrete type
+// and be cleared with nil.
+type streamError struct{ err error }
+
+// recordStreamErr notes that the stream's socket refused a write or a flush. Called by the
+// stream's response writer, from the goroutine that made the write.
+func (s *mcpSession) recordStreamErr(err error) { s.streamErr.Store(&streamError{err: err}) }
+
+// writeDigestFrame writes one digest to the session's stream and reports whether the stream
+// really took it. The SDK's answer covers its own Write; the flush that follows it is
+// best-effort in the SDK and its error is discarded there, so a frame that reached a dead socket
+// reported success and had its todos marked (issue #470). The stream's writer records every such
+// error on the session, so one raised by the flush inside this write fails the digest too: it is
+// then dropped unmarked, like any other failed write, and the sweep reaches its todos.
+//
+// The error is cleared before the write, under the pump's serial use of this session's digest
+// path, so a stale failure from an earlier frame cannot fail this one — though in practice a
+// stream whose socket refused a write is gone and its next frame fails on its own.
+func (h *Handler) writeDigestFrame(s *mcpSession, msg *jsonrpc.Request) error {
+	s.streamErr.Store(nil)
+	err := s.conn.Write(context.Background(), msg)
+	if failed := s.streamErr.Load(); err == nil && failed != nil {
+		err = fmt.Errorf("%w: the stream's flush failed: %w", errDigestFlush, failed.err)
+	}
+	return err
+}
+
+// streaming reports whether the session has an open standalone notification stream, which is the
+// only request under which the transport takes a pushed frame. It is THE streaming test: the todo
+// doorbell's selection (PublishTodoReady) and both digests (digest.go, digest_reconnect.go) use
+// it, so a digest is never queued on a session the doorbell would not itself call streaming.
+func (s *mcpSession) streaming() bool { return s.streams.Load() > 0 }
 
 // attachHook fires onHead exactly once, and only when the wrapped writer's response head commits
 // with 200 — explicitly via WriteHeader, or implicitly via the first unheaded Write. The SDK
@@ -240,8 +304,14 @@ func (h *Handler) createSession(r *http.Request, ep store.AuthEndpoint) (*mcpSes
 		server:     srv,
 		ep:         ep,
 		doorbells:  make(chan store.Todo, doorbellBuffer),
+		digests:    make(chan digestDelivery, digestBuffer),
 	}
 	s.lastSeen.Store(time.Now().UnixNano())
+
+	// Load this endpoint's presence before the session can be rung (SPEC-0022 REQ-5 "Held
+	// Doorbells"): registered first, a session on an endpoint that is out could take one doorbell
+	// ahead of the filter. One read per endpoint, not per session — later sessions find it cached.
+	h.loadPresence(r.Context(), ep.ID)
 
 	h.mu.Lock()
 	if h.closed {
@@ -293,6 +363,8 @@ func (h *Handler) reapOnClose(s *mcpSession) {
 	}
 	if !stillLive {
 		delete(h.doorbellRR, s.endpointID)
+		delete(h.presence, s.endpointID) // the next session loads it fresh
+		delete(h.digestSeen, s.endpointID)
 	}
 	h.mu.Unlock()
 	if live {

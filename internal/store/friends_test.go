@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -204,6 +205,78 @@ func TestFriendApprovalNarrowOnly(t *testing.T) {
 	}
 	if len(ep.ScopeQueues) != 1 || ep.ScopeQueues[0] != "reviews" || len(ep.ScopeVerbs) != 1 {
 		t.Fatalf("minted endpoint carried un-narrowed scope: %v / %v", ep.ScopeQueues, ep.ScopeVerbs)
+	}
+}
+
+// TestFriendVendCarriesStreamingToken pins the production path the A2A streaming gate rides
+// (#681 review): a friend request naming the reserved SPEC-0018 "streaming" token survives the F3
+// grantable filter, approval mints the endpoint with the token in its scope, and the presented
+// credential resolves to the AuthEndpoint view whose ScopeVerbs internal/a2a streamingAdvertised
+// reads to answer message/stream and tasks/resubscribe with SSE. The fake-backed a2a tests vend the
+// token directly; this pins that a real caller's endpoint can actually hold it, because a friend
+// approval is the only credential an A2A caller holds (CreateForFriend requires an approved edge).
+// Governing: SPEC-0018 REQ "Streaming via SendStreamingMessage and SubscribeToTask",
+// SPEC-0010 REQ "Approval Is the Vend, Narrow-Only".
+//
+// @joestump-agent 12/21/2026 - Added with the #681 fix: without the token in
+// store.friendGrantableVerbs the gate was unreachable for every real caller.
+func TestFriendVendCarriesStreamingToken(t *testing.T) {
+	s, ctx := testStore(t)
+	requester := mustHuman(t, s, ctx, "pocket|stream-req", "Requester")
+	target := mustHuman(t, s, ctx, "pocket|stream-tgt", "Target")
+	vendAgent := mustAgent(t, s, ctx, target.ID, "stream-persona")
+
+	e := mustFriendRequest(t, s, ctx, CreateFriendRequestParams{
+		FromPersona: "a@a", ToPersona: "b@b", FromHuman: requester.ID, ToHuman: target.ID,
+		RequestedQueues: []string{"reviews"}, RequestedVerbs: []string{"create_for", "streaming"},
+	})
+	if !slices.Equal(e.RequestedVerbs, []string{"create_for", "streaming"}) {
+		t.Fatalf("stored requested verbs = %v, want [create_for streaming]", e.RequestedVerbs)
+	}
+
+	slug, _ := MintSlug(vendAgent.Name)
+	approved, ep, err := s.ApproveFriendRequest(ctx, ApproveFriendRequestParams{
+		EdgeID: e.ID, OwnerHumanID: target.ID, AgentID: vendAgent.ID,
+		CredentialHash: "streamhash-1", CredentialPrefix: "sbk_str1", Slug: slug,
+	})
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	// No narrowing: the minted scope equals the requested scope, token included.
+	if !slices.Equal(approved.GrantedVerbs, []string{"create_for", "streaming"}) {
+		t.Fatalf("granted verbs = %v, want [create_for streaming]", approved.GrantedVerbs)
+	}
+	if !slices.Equal(ep.ScopeVerbs, []string{"create_for", "streaming"}) {
+		t.Fatalf("minted scope verbs = %v, want [create_for streaming]", ep.ScopeVerbs)
+	}
+	// The presented credential resolves to the same scope — the AuthEndpoint view the A2A surface
+	// authenticates against, and the one streamingAdvertised reads.
+	auth, err := s.EndpointByCredHash(ctx, "streamhash-1")
+	if err != nil {
+		t.Fatalf("resolve credential: %v", err)
+	}
+	if !slices.Contains(auth.ScopeVerbs, "streaming") {
+		t.Fatalf("resolved endpoint scope verbs = %v, want them to carry streaming", auth.ScopeVerbs)
+	}
+
+	// Narrowing can drop the token: an approver who unchecks it mints an endpoint without it, and
+	// the A2A gate then answers -32004 for that credential. A fresh pending edge (its own pair)
+	// carries the narrowing.
+	narrow := mustFriendRequest(t, s, ctx, CreateFriendRequestParams{
+		FromPersona: "c@c", ToPersona: "b@b", FromHuman: requester.ID, ToHuman: target.ID,
+		RequestedQueues: []string{"reviews"}, RequestedVerbs: []string{"create_for", "streaming"},
+	})
+	narrowSlug, _ := MintSlug(vendAgent.Name + "-n")
+	_, narrowEP, err := s.ApproveFriendRequest(ctx, ApproveFriendRequestParams{
+		EdgeID: narrow.ID, OwnerHumanID: target.ID, AgentID: vendAgent.ID,
+		GrantedQueues: []string{"reviews"}, GrantedVerbs: []string{"create_for"},
+		CredentialHash: "streamhash-2", CredentialPrefix: "sbk_str2", Slug: narrowSlug,
+	})
+	if err != nil {
+		t.Fatalf("narrow approve: %v", err)
+	}
+	if !slices.Equal(narrowEP.ScopeVerbs, []string{"create_for"}) {
+		t.Fatalf("narrowed minted scope verbs = %v, want [create_for]", narrowEP.ScopeVerbs)
 	}
 }
 

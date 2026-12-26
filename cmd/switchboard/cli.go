@@ -133,6 +133,11 @@ func commands() []command {
 				{name: "history", args: "SLUG|ID", summary: "print the scope widenings recorded for an endpoint, newest first", run: cmdEndpointScopeHistory},
 			}},
 			{name: "revoke", args: "SLUG|ID", summary: "kill an endpoint: its credential stops working immediately", run: cmdEndpointRevoke},
+			// Presence and shift (SPEC-0022): the human's half of clock-in and clock-out.
+			{name: "clock-in", args: "SLUG|ID", summary: "clock an endpoint in; the agent's own verbs cannot end it (--until T)", run: cmdEndpointClockIn},
+			{name: "clock-out", args: "SLUG|ID", summary: "clock an endpoint out: no doorbell rings it until you end that (--until T)", run: cmdEndpointClockOut},
+			{name: "presence", args: "SLUG|ID", summary: "show whether an endpoint is in or out, by what, until when (--clear removes the override)", run: cmdEndpointPresence},
+			{name: "shift", args: "SLUG|ID [EXPR]", summary: "set or clear an endpoint's standing weekly shift (--clear)", run: cmdEndpointShift},
 		}},
 		{name: "agent", args: "<verb>", summary: "manage registered agents", subs: []command{
 			{name: "list", summary: "list your registered agents", run: cmdAgents},

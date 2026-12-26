@@ -57,11 +57,18 @@ type Handler struct {
 	methods map[string]methodHandler
 }
 
-// methodHandler handles one A2A JSON-RPC method for an authenticated endpoint. It returns the
-// result value to place in the response envelope, or an error the router maps onto a JSON-RPC error
-// object via ErrorToRPC. The endpoint (identity + immutable scope) is read from ctx via
-// EndpointFromContext; params is the raw JSON-RPC `params` member, decoded per handler.
-type methodHandler func(ctx context.Context, ep store.AuthEndpoint, params json.RawMessage) (any, error)
+// methodHandler handles one A2A JSON-RPC method for an authenticated endpoint. w is the live
+// response writer — a streaming method writes text/event-stream frames directly to it; r carries
+// the request, and its Context drives the SSE lifecycle (cancellation on caller disconnect); ep is
+// the authenticated endpoint (identity + immutable scope); req is the parsed envelope: ID is echoed
+// on every frame, Params decoded per handler. It returns the result value to place in the response
+// envelope, or an error the router maps onto a JSON-RPC error object via ErrorToRPC. A handler that
+// wrote its own response (an SSE stream) returns streamWritten and serve() writes nothing more.
+type methodHandler func(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoint, req rpcRequest) (any, error)
+
+// streamWritten is the result value a method handler returns after writing its own complete HTTP
+// response — the SSE stream of a streaming method: serve() recognizes it and writes nothing more.
+type streamWritten struct{}
 
 // New builds the A2A surface and registers its method handlers. The individual RPC handlers are
 // separate stories; the stubs registered here return ErrUnsupportedOperation so the routing,
@@ -255,7 +262,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, req.ID, &RPCError{Code: CodeMethodNotFound, Message: "method not found: " + req.Method})
 		return
 	}
-	result, err := handler(r.Context(), ep, req.Params)
+	result, err := handler(w, r, ep, req)
 	if err != nil {
 		rpcErr := ErrorToRPC(err)
 		// Structured logging at the dispatch boundary: the endpoint slug, the method, and the wrapped
@@ -270,6 +277,9 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, req.ID, rpcErr)
 		return
 	}
+	if _, streamed := result.(streamWritten); streamed {
+		return // the handler wrote its own complete response (an SSE stream)
+	}
 	h.writeResult(w, req.ID, result)
 }
 
@@ -278,7 +288,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 // invoking a not-yet-built method gets the specific "unsupported operation" error, not a generic
 // failure. Governing: SPEC-0018 REQ "Error Handling Standards".
 func (h *Handler) unimplemented(method string) methodHandler {
-	return func(_ context.Context, _ store.AuthEndpoint, _ json.RawMessage) (any, error) {
+	return func(_ http.ResponseWriter, _ *http.Request, _ store.AuthEndpoint, _ rpcRequest) (any, error) {
 		return nil, fmt.Errorf("%s: %w", method, ErrUnsupportedOperation)
 	}
 }

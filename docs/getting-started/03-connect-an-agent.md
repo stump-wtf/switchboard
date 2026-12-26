@@ -208,22 +208,60 @@ for you should read both before changing anything.
 
 ## Reconnecting
 
-A session that opens its notification stream is rung **at once** for work that was already
-waiting, so a worker that restarts doesn't wait for the next re-ring. The catch-up is bounded:
+A session that opens its notification stream gets, in this order:
 
-- **At most 3 todos per attach**, the **oldest** pending ones in the endpoint's scope. The rest are
+- **One digest, if the endpoint is `in`** and work is waiting that no digest has summarized in the
+  last 10 minutes. It is one doorbell for the whole backlog, not one per todo.
+- **Then a catch-up ring for what the digest did not cover:** at most **3 todos per attach**, the
+  **oldest** pending ones in the endpoint's scope, each rung at most once a minute. The rest are
   reached by the regular re-ring (5 minutes, 20 minutes, 1 hour, 6 hours) or by your agent's own
   `list_todos`/`claim_next`.
-- **Once a minute per todo, at most.** A worker that dies on a doorbell and reconnects isn't rung
-  for the same todo again within a minute.
-- **Charged to the same ring budget** as the re-rings: after the ring when it's created, a todo
-  gets at most 5 more, whichever mechanism sends them. A todo whose budget is spent is still on the
-  queue; it just isn't pushed.
+- **Nothing, if the endpoint is `out`** — see [clock in and clock out](#clock-in-and-clock-out).
 
-So "I reconnected and only three todos rang" is expected. Push is only the doorbell: have the agent
-drain with `claim_next` after it wakes. Endpoint presence
-([ADR-0027](/decisions/ADR-0027-endpoint-presence-clock-in-clock-out)) will replace these
-individual rings with one clock-in digest once it's implemented.
+Rings are **charged to the same ring budget** as the re-rings: after the ring when it's created, a
+todo gets at most 5 more, whichever mechanism sends them. A digest marks the todos it summarized
+instead of ringing them, so it spends none of that budget.
+
+So "I reconnected and got one summary plus three todos" is expected. Push is only the doorbell:
+have the agent drain with `claim_next` after it wakes.
+
+## Two doorbell shapes
+
+Every doorbell arrives as a `notifications/claude/channel` frame with a `meta` object. There are
+two shapes, and an agent that only knows the first will choke on the second:
+
+| `meta` | What it means | What the agent does |
+|---|---|---|
+| `todo_id` (and `queue`, `title`, …) | One todo is ready. | Claim that id (or `claim_next`), then do the work. |
+| `kind: "digest"`, `pending`, `queues`, `reason` — and **no `todo_id`** | A summary of the backlog: how many todos wait, on which queues. It names no todo. | Call `claim_next` once per turn until it returns none. |
+
+A digest has a `reason`: `clock_in`, `operator`, `shift_start` or `override_end` when the endpoint
+was out and came back, and `reconnect` when a session opened after an absence. It is never a work
+item, so nothing should try to claim `meta.todo_id` from it — there isn't one.
+
+## Clock in and clock out
+
+An endpoint has a **presence**: `in` (it takes doorbells) or `out`. Its agent can set it itself
+with three verbs that every endpoint has without being granted — they never appear in a scope, and
+an endpoint vended before they existed has them too:
+
+- `clock_out {}` — "I am stopping." The endpoint is out until its shift's next boundary, or, with
+  no shift, until something clocks it in. Nothing is pushed while it is out.
+- `clock_in {for: "2h"}` — "I am back." `for` defaults to `1h` and is capped at **8 hours**: no
+  single call keeps an endpoint awake past a working day or past a shift boundary.
+- `presence {}` — "am I taking doorbells, until when, and how many todos are waiting?"
+
+Two things an agent should know about them:
+
+- **Being out holds doorbells, not work.** Todos still arrive, and `list_todos`, `claim`,
+  `claim_next`, `heartbeat`, `complete` and `fail` all work exactly as when in. An agent that is
+  out can still pull.
+- **The human's word stands.** If the endpoint's human has clocked it in or out, the agent's
+  `clock_in`/`clock_out` cannot undo that: one that disagrees is refused with the `conflict` code
+  and changes nothing. Ask the human.
+
+The operator side — setting a weekly shift with `TZ=`, clocking an agent in or out yourself, and
+what "held" means on the board — is in [Endpoint presence](/guides/endpoint-presence).
 
 To prove a worker actually heard a doorbell, and not just that switchboard delivered it, send a
 real delivery (see [Receive your first webhook](/getting-started/first-webhook)) and check that

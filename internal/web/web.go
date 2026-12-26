@@ -36,7 +36,7 @@ var tmplFS embed.FS
 // Startup parses every one of them.
 // Governing: SPEC-0012 REQ "Server-Rendered Pages from Embedded Templates", SPEC-0015 REQ
 // "Application Shell And Navigation" (providers joins the IA).
-var pageNames = []string{"home", "login", "board", "todos", "todo", "endpoints", "vend", "quickvend", "revoke", "hook_delete", "personas", "personawiz", "friends", "friend_approve", "friend_revoke", "authorize", "device", "quarantine"}
+var pageNames = []string{"home", "login", "board", "todos", "todo", "endpoints", "vend", "quickvend", "revoke", "hook_delete", "personas", "personawiz", "friends", "friend_approve", "friend_revoke", "authorize", "device", "quarantine", "peers", "peer"}
 
 // operatorLeaseTTL is the visibility lease granted when the operator claims from the Board —
 // the same default agents get (internal/mcp defaultLeaseTTL). Governing: SPEC-0003 lease.
@@ -95,6 +95,13 @@ type Handler struct {
 	// until the server wires the intake service, and every action then answers "unavailable".
 	// Governing: SPEC-0026 REQ-9.
 	quarantine QuarantineService
+
+	// registerPeer is the ONE registration path (the operator API's), handed in by the router
+	// (SetPeerRegistrar). Nil leaves the register form answering "unavailable".
+	registerPeer PeerRegistrar
+	// peerRefresh re-fetches a peer's cached card (peers.go): on the board's request and when the
+	// card is staler than the TTL at a view. Nil until SetPeerRefresher.
+	peerRefresh PeerRefresher
 }
 
 // SetEndpointRevokedHook registers fn to observe successful endpoint revocations. Wire it before
@@ -128,7 +135,7 @@ func New(st *store.Store, cfg config.Config, log *slog.Logger) (*Handler, error)
 
 // templateFuncs is the shared FuncMap wired into every page set and the standalone fragments.
 func templateFuncs() template.FuncMap {
-	return template.FuncMap{"reltime": relTime, "tag": providerTag, "iconpath": providerIconPath, "eventiconpath": eventIconPath, "dict": dict, "lanestate": laneStateLabel, "join": joinScope, "countdown": countdown, "trustdef": trustDef, "leasehelp": func() string { return leaseHelp }}
+	return template.FuncMap{"reltime": relTime, "tag": providerTag, "iconpath": providerIconPath, "eventiconpath": eventIconPath, "dict": dict, "lanestate": laneStateLabel, "join": joinScope, "countdown": countdown, "trustdef": trustDef, "leasehelp": func() string { return leaseHelp }, "shifthelp": func() string { return shiftHelp }}
 }
 
 // parsePages composes layout.html and the per-view fragment files (templates/fragments/*.html)
@@ -245,6 +252,12 @@ type view struct {
 
 	// Quarantine view (SPEC-0026 REQ-9): the held deliveries and the last action's notice.
 	Quarantine *quarantinePanelView
+
+	// Peers view + per-peer page (SPEC-0039 REQ "Peer Registration"): the registered A2A peers,
+	// the register form (with its one-time reveal), and one peer's page.
+	PeersPage  *peersView
+	PeerCards  []peerCardView
+	PeerDetail *peerDetail
 }
 
 // buildShell computes the layout-shell state. Store errors are logged and rendered as the

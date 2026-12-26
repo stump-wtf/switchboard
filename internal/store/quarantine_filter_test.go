@@ -44,6 +44,7 @@ var quarantineAllowlist = map[string]string{
 	"SetTodoDoorbellHook":       "hook registration, no todo access (fireDoorbell refuses quarantine itself)",
 	"SetTodoTransitionHook":     "hook registration, no todo access",
 	"SetTodoReadyHook":          "hook registration, no todo access (fireReady refuses quarantine itself)",
+	"AddTodoReadyHook":          "hook registration, no todo access (fireReady refuses quarantine itself)",
 	"SetTodoRequeuedHook":       "hook registration, no todo access",
 	"SetTodoDeadLetteredHook":   "hook registration, no todo access (fireDeadLettered refuses quarantine itself)",
 	"ListLaneItems":             "the owner's Board lanes",
@@ -64,8 +65,10 @@ func (f heldFixture) seedHeld(t *testing.T, state string) string {
 	evID, out, _, err := f.s.CreateIntakeEventTodos(f.ctx, EventInput{
 		Source: "github", Family: "webhook", EventType: "issues", ExternalID: key, TrustMode: "signed",
 		Verified: true, Payload: []byte(`{}`), Disposition: DispositionQuarantined,
-	}, []string{f.ep}, CreateTodoParams{Source: "github", Kind: "webhook", Title: "held", IdempotencyKey: key,
-		QuarantineReason: "untrusted_actor", QuarantineDetail: []byte(`{}`)})
+	}, []string{f.ep}, CreateTodoParams{
+		Source: "github", Kind: "webhook", Title: "held", IdempotencyKey: key,
+		QuarantineReason: "untrusted_actor", QuarantineDetail: []byte(`{}`),
+	})
 	if err != nil || len(out) != 1 || evID == 0 {
 		t.Fatalf("seed held: %v (%d todos)", err, len(out))
 	}
@@ -306,10 +309,42 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			}
 			return nil
 		},
+		"ListTodosA2A": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			got, total, err := s.ListTodosA2A(ctx, ep, append(q, "q"), "", nil, 200)
+			if err != nil || containsTodo(got, id) {
+				return fmt.Errorf("ListTodosA2A = %v (total %d, %v), listed the held todo", len(got), total, err)
+			}
+			// The totalSize count rides the same read: it must exclude the held row too.
+			if total != 0 {
+				return fmt.Errorf("ListTodosA2A total = %d, want 0: the count counted the held todo", total)
+			}
+			return nil
+		},
 		"GetTodo": func(t *testing.T) error {
 			id := f.seedHeld(t, "pending")
 			if _, err := s.GetTodo(ctx, ep, id); !errors.Is(err, ErrNotFound) {
 				return fmt.Errorf("GetTodo = %v, want not found", err)
+			}
+			return nil
+		},
+		"SetRelayCallback": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			if err := s.SetRelayCallback(ctx, ep, id, "held-hash", "task-x"); err != nil {
+				return fmt.Errorf("SetRelayCallback = %v", err)
+			}
+			if _, err := s.RelayTodoByToken(ctx, "held-hash"); !errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("a held todo took relay state: RelayTodoByToken = %v", err)
+			}
+			return unchanged(t, f, id, "quarantine/pending/")
+		},
+		"RelayTodoByToken": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			if _, err := f.s.pool.Exec(ctx, `UPDATE todos SET relay_token_hash = 'held-lookup' WHERE id = $1`, id); err != nil {
+				return fmt.Errorf("plant hash: %v", err)
+			}
+			if _, err := s.RelayTodoByToken(ctx, "held-lookup"); !errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("RelayTodoByToken = %v, want not found", err)
 			}
 			return nil
 		},
@@ -318,6 +353,68 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			got, err := s.PendingDoorbellTodos(ctx, ep, QueueQuarantine, 200)
 			if err != nil || containsTodo(got, id) {
 				return fmt.Errorf("PendingDoorbellTodos offered the held todo (%v)", err)
+			}
+			return nil
+		},
+		"CountPendingDoorbellTodos": func(t *testing.T) error {
+			f.seedHeld(t, "pending")
+			n, err := s.CountPendingDoorbellTodos(ctx, ep)
+			if err != nil || n != 0 {
+				return fmt.Errorf("CountPendingDoorbellTodos = %d (%v), counted the held todo", n, err)
+			}
+			return nil
+		},
+		"HeldTodosByQueue": func(t *testing.T) error {
+			f.seedHeld(t, "pending")
+			got, err := s.HeldTodosByQueue(ctx, ep)
+			if err != nil || len(got) != 0 {
+				return fmt.Errorf("HeldTodosByQueue = %v (%v), counted the held todo", got, err)
+			}
+			return nil
+		},
+		"PendingDoorbellTodosSummary": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			got, err := s.PendingDoorbellTodosSummary(ctx, ep)
+			if err != nil {
+				return fmt.Errorf("PendingDoorbellTodosSummary: %v", err)
+			}
+			for _, d := range got {
+				if d.ID == id {
+					return fmt.Errorf("PendingDoorbellTodosSummary counted the held todo")
+				}
+			}
+			return nil
+		},
+		"RelayBacklogTodos": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			got, err := s.RelayBacklogTodos(ctx, ep, 50)
+			if err != nil {
+				return fmt.Errorf("RelayBacklogTodos: %v", err)
+			}
+			for _, d := range got {
+				if d.ID == id {
+					return fmt.Errorf("RelayBacklogTodos listed the held todo")
+				}
+			}
+			return nil
+		},
+		"PendingReconnectTodosSummary": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			got, err := s.PendingReconnectTodosSummary(ctx, ep, time.Now().Add(-time.Minute))
+			if err != nil {
+				return fmt.Errorf("PendingReconnectTodosSummary: %v", err)
+			}
+			for _, d := range got {
+				if d.ID == id {
+					return fmt.Errorf("PendingReconnectTodosSummary counted the held todo")
+				}
+			}
+			return nil
+		},
+		"MarkDigestRung": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			if n, err := s.MarkDigestRung(ctx, ep, []string{id}); err != nil || n != 0 {
+				return fmt.Errorf("MarkDigestRung marked %d rows (%v); a held todo is never summarized", n, err)
 			}
 			return nil
 		},
@@ -464,8 +561,10 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 
 	// Reflective coverage: every exported method that returns todos, or names one, is exercised or
 	// allowlisted. The two sweeps return counts, so they are listed explicitly.
-	todoTypes := []reflect.Type{reflect.TypeOf(Todo{}), reflect.TypeOf([]Todo{}), reflect.TypeOf(TodoItem{}),
-		reflect.TypeOf([]TodoItem{}), reflect.TypeOf([]CreatedTodo{}), reflect.TypeOf(TodoCounts{})}
+	todoTypes := []reflect.Type{
+		reflect.TypeOf(Todo{}), reflect.TypeOf([]Todo{}), reflect.TypeOf(TodoItem{}),
+		reflect.TypeOf([]TodoItem{}), reflect.TypeOf([]CreatedTodo{}), reflect.TypeOf(TodoCounts{}),
+	}
 	st := reflect.TypeOf(s)
 	for i := 0; i < st.NumMethod(); i++ {
 		m := st.Method(i)

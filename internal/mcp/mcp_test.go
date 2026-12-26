@@ -50,6 +50,8 @@ type fakeStore struct {
 	// cooldown makes a row ring once per attach — and attachCalls records every call's scope.
 	attachRings []store.Todo
 	attachCalls [][]string
+	// onAttach runs after each RingOnAttach call, once the fake's lock is released.
+	onAttach func()
 	// fences holds the open attempt's lease-token hash by todo id (SPEC-0034 REQ-6); absent is
 	// unfenced.
 	fences map[string][]byte
@@ -77,10 +79,16 @@ type fakeStore struct {
 // that is exercising a failing verb must not turn into a spurious catch-up warning.
 func (f *fakeStore) RingOnAttach(_ context.Context, endpointID string, queues []string) ([]store.Todo, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.attachCalls = append(f.attachCalls, append([]string{endpointID}, queues...))
 	out := f.attachRings
 	f.attachRings = nil
+	hook := f.onAttach
+	f.mu.Unlock()
+	// onAttach, when set, runs after the call is recorded and the lock released, so a test can
+	// observe the store as the catch-up ring finds it (digest_reconnect_test.go).
+	if hook != nil {
+		hook()
+	}
 	return out, nil
 }
 
@@ -740,9 +748,10 @@ func TestHandshake(t *testing.T) {
 		t.Fatal("tools capability not advertised")
 	}
 
-	// tools/list advertises exactly the endpoint's allowlisted verbs (SPEC-0014 REQ "Agent Tool
-	// Surface over MCP") — this endpoint was vended with list_todos + claim only, and list_todos
-	// implies get_todo (SPEC-0034 REQ-8).
+	// tools/list advertises the endpoint's allowlisted verbs (SPEC-0014 REQ "Agent Tool Surface
+	// over MCP") — this endpoint was vended with list_todos + claim only, and list_todos implies
+	// get_todo (SPEC-0034 REQ-8) — plus the three presence self verbs every session holds
+	// whatever its grant (SPEC-0022 REQ "Self Verbs Are Unscoped").
 	tools, err := cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
@@ -752,7 +761,7 @@ func TestHandshake(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	sort.Strings(names)
-	if want := []string{"claim", "get_todo", "list_todos"}; !slices.Equal(names, want) {
+	if want := []string{"claim", "clock_in", "clock_out", "get_todo", "list_todos", "presence"}; !slices.Equal(names, want) {
 		t.Fatalf("advertised tools = %v, want %v", names, want)
 	}
 

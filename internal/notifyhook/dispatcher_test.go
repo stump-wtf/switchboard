@@ -166,6 +166,7 @@ type receiver struct {
 	requests []recorded
 	statuses []int // answered in order; the last repeats
 	redirect string
+	delay    time.Duration // slept before answering, set through slow
 }
 
 type recorded struct {
@@ -185,8 +186,11 @@ func newReceiver(t *testing.T, statuses ...int) *receiver {
 		if len(r.statuses) > 0 {
 			status = r.statuses[min(len(r.requests)-1, len(r.statuses)-1)]
 		}
-		redirect := r.redirect
+		redirect, delay := r.redirect, r.delay
 		r.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 		if redirect != "" {
 			w.Header().Set("Location", redirect)
 		}
@@ -195,6 +199,13 @@ func newReceiver(t *testing.T, statuses ...int) *receiver {
 	}))
 	t.Cleanup(r.srv.Close)
 	return r
+}
+
+// slow makes the receiver hold every answer for d, standing in for a slow hook consumer.
+func (r *receiver) slow(d time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.delay = d
 }
 
 func (r *receiver) got() []recorded {
@@ -230,17 +241,20 @@ func (r *mapResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr
 }
 
 type harness struct {
-	d    *Dispatcher
-	st   *memStore
-	rcv  *receiver
-	res  *mapResolver
-	done chan Delivery
+	d     *Dispatcher
+	st    *memStore
+	rcv   *receiver
+	res   *mapResolver
+	done  chan Delivery
+	log   *bytes.Buffer // the attempt log lines, when a test asks for them (logBuf)
+	logMu *sync.Mutex
 }
 
 // newHarness starts a dispatcher against st and rcv, allowlisting only 127.0.0.1/32.
 func newHarness(t *testing.T, st *memStore, rcv *receiver, mutate ...func(*Options)) *harness {
 	t.Helper()
-	h := &harness{st: st, rcv: rcv, res: &mapResolver{m: map[string]string{"example.com": "127.0.0.1"}}, done: make(chan Delivery, 64)}
+	h := &harness{st: st, rcv: rcv, res: &mapResolver{m: map[string]string{"example.com": "127.0.0.1"}}, done: make(chan Delivery, 64),
+		log: &bytes.Buffer{}, logMu: &sync.Mutex{}}
 	allow, err := push.ParseCIDRList("127.0.0.1/32")
 	if err != nil {
 		t.Fatal(err)
@@ -254,6 +268,7 @@ func newHarness(t *testing.T, st *memStore, rcv *receiver, mutate ...func(*Optio
 		Backoff:    []time.Duration{20 * time.Millisecond, 20 * time.Millisecond},
 		TLSConfig:  rcv.tlsConfig(),
 		OnDelivery: func(dl Delivery) { h.done <- dl },
+		Log:        newLockedLogger(h.log, h.logMu),
 	}
 	for _, m := range mutate {
 		m(&o)
@@ -892,4 +907,45 @@ func TestNoticeIsSlim(t *testing.T) {
 			}
 		}
 	}
+}
+
+// logLines returns everything the dispatcher has logged so far.
+// logLines returns everything the dispatcher has logged so far.
+func (h *harness) logLines() string {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	return h.log.String()
+}
+
+// The per-attempt log line's duration_ms must cover the attempt itself. The clock used to start
+// after the sender returned, so every line read 0 and a slow receiver was invisible in the logs.
+func TestDispatchAttemptDurationCoversTheSend(t *testing.T) {
+	rcv := newReceiver(t)
+	st := newMemStore()
+	st.addHook(t, testEndpoint, "h1", rcv.hookURL("/sb?token=q"))
+	h := newHarness(t, st, rcv)
+	rcv.slow(40 * time.Millisecond)
+
+	h.d.Enqueue(readyTodo(testEndpoint, "inbox"), store.ReadyCreated)
+	if dl := h.wait(t); !dl.Delivered {
+		t.Fatalf("delivery = %+v", dl)
+	}
+	for _, line := range strings.Split(h.logLines(), "\n") {
+		if !strings.Contains(line, "notify hook attempt") {
+			continue
+		}
+		i := strings.Index(line, "duration_ms=")
+		if i < 0 {
+			t.Fatalf("attempt line has no duration_ms: %q", line)
+		}
+		ms, err := strconv.ParseInt(strings.Fields(line[i+len("duration_ms="):])[0], 10, 64)
+		if err != nil {
+			t.Fatalf("duration_ms in %q: %v", line, err)
+		}
+		if ms < 20 {
+			t.Fatalf("a 40ms attempt logged duration_ms=%d: the clock does not cover the send", ms)
+		}
+		return
+	}
+	t.Fatal("no attempt line was logged")
 }

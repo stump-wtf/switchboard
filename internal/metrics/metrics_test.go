@@ -398,6 +398,50 @@ func TestAttemptClosedOutcomeIsBounded(t *testing.T) {
 
 }
 
+// TestRelaySeries pins SPEC-0040 REQ-7: the three families exist at zero once initialised,
+// increments land on the right series, out-of-enum values coerce to Other, and no series carries a
+// peer id, URL or host label.
+func TestRelaySeries(t *testing.T) {
+	m := New(Options{})
+	m.InitRelaySeries()
+	for _, o := range []string{"delivered", "failed", "dropped"} {
+		mustValue(t, m, "switchboard_relay_relays_total", map[string]string{"outcome": o}, 0)
+	}
+	for _, r := range []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"} {
+		mustValue(t, m, "switchboard_relay_attempts_total", map[string]string{"result": r}, 0)
+	}
+	for _, r := range []string{"consecutive_failures", "operator"} {
+		mustValue(t, m, "switchboard_relay_peers_disabled_total", map[string]string{"reason": r}, 0)
+	}
+
+	m.RelayRelay("dropped")
+	m.RelayAttempt("timeout")
+	m.RelayAttempt("timeout")
+	m.RelayPeerDisabled("consecutive_failures")
+	m.RelayRelay("https://evil.example/?token=x")
+	m.RelayAttempt("peer-7")
+	mustValue(t, m, "switchboard_relay_relays_total", map[string]string{"outcome": "dropped"}, 1)
+	mustValue(t, m, "switchboard_relay_attempts_total", map[string]string{"result": "timeout"}, 2)
+	mustValue(t, m, "switchboard_relay_peers_disabled_total", map[string]string{"reason": "consecutive_failures"}, 1)
+	mustValue(t, m, "switchboard_relay_relays_total", map[string]string{"outcome": Other}, 1)
+	mustValue(t, m, "switchboard_relay_attempts_total", map[string]string{"result": Other}, 1)
+	for _, s := range gather(t, m) {
+		if !strings.HasPrefix(s.name, "switchboard_relay_") {
+			continue
+		}
+		for k := range s.labels {
+			if k != "outcome" && k != "result" && k != "reason" {
+				t.Errorf("%s carries unbounded label %q", s.name, k)
+			}
+		}
+	}
+	var nilM *Metrics
+	nilM.InitRelaySeries()
+	nilM.RelayRelay("delivered")
+	nilM.RelayAttempt("2xx")
+	nilM.RelayPeerDisabled("operator")
+}
+
 // TestNotifyHookSeries pins SPEC-0024 REQ-11: the three families exist at zero once initialised
 // (every bounded label combination), increments land on the right series, out-of-enum values
 // coerce to Other, and no series carries a hook, endpoint, URL or host label.

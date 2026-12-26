@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/stump-wtf/switchboard/internal/presence"
 )
 
 // age backdates a todo's created_at and its ring bookkeeping so a sweep sees it as due.
@@ -439,5 +441,105 @@ func TestRingUnclaimedWithNoReceiversChargesNothing(t *testing.T) {
 	}
 	if got, err := s.RingOnAttach(ctx, ep, []string{"forge"}); err != nil || len(got) != 1 || got[0].ID != td.ID {
 		t.Fatalf("returning consumer got %d rows (%v): sweeps spent its budget ringing an empty room", len(got), err)
+	}
+}
+
+// SPEC-0022 REQ-5 "Held Doorbells", the delivery-accounting bug ADR-0027 records: an endpoint that
+// is out is not a receiver, so across a whole night of sweeps its todo is neither selected nor
+// charged. Before the receiver list carried presence, each sweep incremented ring_attempts for a
+// ring PublishTodoReady then dropped, and the todo had no re-ring left when its agent returned.
+// The reaper's other sweeps are untouched: lease recovery and the retry scheduler still run over
+// the out endpoint's rows, because neither takes a receiver list.
+// Governing: SPEC-0011 REQ "Doorbell Heartbeat"; ADR-0027.
+func TestRingUnclaimedSpendsNothingOnAnOutOfEndpoint(t *testing.T) {
+	s, ctx := testStore(t)
+	away := seedEndpoint(t, s, ctx, "away", "forge")
+	here := seedEndpoint(t, s, ctx, "here", "forge")
+	// The agent clocks out: what the Handler's receiver list is built from.
+	if _, err := s.SetEndpointOverride(ctx, away, Override{Presence: presence.Out, By: PresenceByAgent}); err != nil {
+		t.Fatalf("clock out: %v", err)
+	}
+	night := seedRingingTodo(t, s, ctx, away, "arrived at the start of a night off", true, "signed")
+	day := seedRingingTodo(t, s, ctx, here, "the agent is in for this one", true, "signed")
+	long := 24 * time.Hour
+	age(t, s, ctx, night.ID, 48*time.Hour, 0, &long)
+	age(t, s, ctx, day.ID, 48*time.Hour, 0, &long)
+
+	for i := 0; i < ringMaxAttempts; i++ {
+		got, err := s.RingUnclaimed(ctx, []string{here})
+		if err != nil {
+			t.Fatalf("sweep %d: %v", i, err)
+		}
+		for _, td := range got {
+			if td.EndpointID == away {
+				t.Fatalf("sweep %d selected an out endpoint's todo %s", i, td.ID)
+			}
+		}
+		age(t, s, ctx, day.ID, 48*time.Hour, i+1, &long) // keep the in-endpoint's todo due, sweep after sweep
+	}
+	var untouched bool
+	if err := s.pool.QueryRow(ctx, `SELECT ring_attempts = 0 AND last_ringed_at < now() - interval '1 hour'
+		FROM todos WHERE id = $1`, night.ID).Scan(&untouched); err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	if !untouched {
+		t.Fatal("a sweep charged an out endpoint's todo for a ring that could not be sent")
+	}
+
+	// Lease recovery and retry scheduling never took a receiver list; an out endpoint's rows are
+	// still reaped and requeued exactly as before.
+	var pending bool
+	if _, err := s.pool.Exec(ctx, `UPDATE todos SET state = 'claimed', lease_expires_at = now() - interval '1 hour'
+		WHERE id = $1`, night.ID); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if n, err := s.ReapExpired(ctx); err != nil || n != 1 {
+		t.Fatalf("ReapExpired = %d, %v; want the out endpoint's expired lease reaped", n, err)
+	}
+	if err := s.pool.QueryRow(ctx, `SELECT state = 'pending' FROM todos WHERE id = $1`, night.ID).Scan(&pending); err != nil || !pending {
+		t.Fatalf("after the reap: pending = %v (%v)", pending, err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE todos SET state = 'failed', next_retry_at = now() - interval '1 hour'
+		WHERE id = $1`, night.ID); err != nil {
+		t.Fatalf("fail: %v", err)
+	}
+	if n, err := s.RequeueDueRetries(ctx); err != nil || n != 1 {
+		t.Fatalf("RequeueDueRetries = %d, %v; want the out endpoint's due retry scheduled", n, err)
+	}
+	if err := s.pool.QueryRow(ctx, `SELECT state = 'pending' AND ring_attempts = 0 FROM todos WHERE id = $1`, night.ID).Scan(&pending); err != nil || !pending {
+		t.Fatalf("after the retry: back and uncharged = %v (%v)", pending, err)
+	}
+}
+
+// EndpointPresenceInputs is the batched read the doorbell cache refreshes through: every id asked
+// for comes back with a parsed shift, an id that does not exist is absent, and nothing is asked for
+// twice. Governing: SPEC-0022 REQ-5 "Held Doorbells".
+func TestEndpointPresenceInputsReadsSeveralEndpointsAtOnce(t *testing.T) {
+	s, ctx := testStore(t)
+	a := seedEndpoint(t, s, ctx, "inputs-a")
+	b := seedEndpoint(t, s, ctx, "inputs-b")
+	shift := "TZ=America/Los_Angeles Mon-Fri 09:00-13:00"
+	if _, err := s.SetEndpointShift(ctx, b, &shift); err != nil {
+		t.Fatalf("set shift: %v", err)
+	}
+	if _, err := s.SetEndpointOverride(ctx, b, Override{Presence: presence.Out, By: PresenceByAgent}); err != nil {
+		t.Fatalf("set override: %v", err)
+	}
+
+	got, err := s.EndpointPresenceInputs(ctx, []string{a, b, "00000000-0000-0000-0000-000000000000"})
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("%d endpoints came back, want the two that exist", len(got))
+	}
+	if got[a].Shift != nil || got[a].Override != "" {
+		t.Fatalf("endpoint a = %+v, want the bare default", got[a])
+	}
+	if got[b].Shift == nil || got[b].Override != presence.Out || got[b].OverrideBy != PresenceByAgent || got[b].OverrideSetAt.IsZero() {
+		t.Fatalf("endpoint b = %+v, want its parsed shift and its out override", got[b])
+	}
+	if empty, err := s.EndpointPresenceInputs(ctx, nil); err != nil || len(empty) != 0 {
+		t.Fatalf("no ids = %v, %v; want nothing read", empty, err)
 	}
 }

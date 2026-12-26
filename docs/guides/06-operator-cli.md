@@ -223,6 +223,36 @@ cannot mistake "it was already dead" for "I killed it just now".
 Exit codes follow the usual convention: 0 on success, 1 when the deployment or the credentials
 refuse, 2 for a usage mistake (with the command's usage on stderr).
 
+## Clocking an endpoint in or out, and setting its shift
+
+```
+switchboard endpoint clock-out my-agent-k3x9                 # out until you say otherwise
+switchboard endpoint clock-out my-agent-k3x9 --until 2h      # out for two hours
+switchboard endpoint clock-in  my-agent-k3x9 --until 2026-03-09T13:00:00Z
+switchboard endpoint presence  my-agent-k3x9                # in or out, by what, until when
+switchboard endpoint clock-out my-agent-k3x9 --clear        # the same, on either clock verb
+switchboard endpoint presence  my-agent-k3x9 --clear        # remove any override
+switchboard endpoint shift my-agent-k3x9 "TZ=America/Los_Angeles Mon-Fri 09:00-13:00"
+switchboard endpoint shift my-agent-k3x9 --clear
+```
+
+An endpoint is `in` or `out`. While it is out its doorbells are held: todos still arrive and the
+agent can still pull them, but no push is sent and no heartbeat ring is spent. An override — yours
+or the agent's — decides presence over the shift; with neither, the endpoint is in.
+
+An override **you** set has no duration cap, unlike the agent's `clock_in` (at most 8 hours), and
+the agent's own `clock_in` or `clock_out` cannot end it. That is deliberate: your agent's clock-in
+does not wake an endpoint you sent home. You end it by setting presence again, with `--clear` on
+`endpoint clock-in`, `clock-out` or `presence`, or by letting `--until` pass. With a shift set, an override still
+ends at the shift's next boundary.
+
+A shift is a standing weekly schedule. Write it with a zone prefix —
+`TZ=America/Los_Angeles Mon-Fri 09:00-13:00` — because a shift with no `TZ=` is read in UTC.
+Setting one needs no re-vend and changes no credential.
+
+What "held" means on the board, the digest an endpoint gets when it returns, and the log line
+every change leaves are in [Endpoint presence](/guides/endpoint-presence).
+
 ## Handing work to an agent
 
 ```
@@ -315,6 +345,10 @@ The CLI is a thin client over these OAuth-guarded endpoints, documented in the s
 | `POST` | `/api/v1/endpoints` | Vends agent + endpoint + queue + webhook in one call; the response carries the credential once, plus the ready-to-paste `mcp_json` wiring. |
 | `GET` | `/api/v1/endpoints` | Lists your vended endpoints (no credentials). |
 | `POST` | `/api/v1/endpoints/{slug\|id}/revoke` | Kills one endpoint: its credential stops authenticating and its live MCP sessions are torn down. `409` if it is already revoked, `404` if it is not yours. |
+| `GET` | `/api/v1/endpoints/{slug\|id}/presence` | Whether the endpoint is `in` or `out`, what decided it, when that changes, its shift, and its push-eligible pending count — the `presence` verb's shape. `404` if it is not yours. |
+| `PUT` | `/api/v1/endpoints/{slug\|id}/presence` | Sets an override by `operator:<human_id>`: `{presence: "in"\|"out", until: RFC3339\|null}`. No duration cap; ends at the first shift boundary after it was set, and the agent's self verbs cannot end it. `400` for a malformed body, `409` if the endpoint is revoked, `404` if it is not yours. |
+| `DELETE` | `/api/v1/endpoints/{slug\|id}/presence` | Clears any override, the agent's included. Same errors. |
+| `PUT` | `/api/v1/endpoints/{slug\|id}/shift` | Sets the shift with `{shift: "<expression>"}`, or clears it with `{shift: null}`. `400 invalid_argument` naming `shift` leaves the stored value unchanged. No re-vend. |
 | `POST` | `/api/v1/endpoints/{slug\|id}/todos` | Hands the endpoint a todo and rings its doorbell: `{title, queue?, kind?, payload?, key?}`. `201` carries the todo, with `created: false` when `key` matched a live one; `400` for a queue outside the vended scope, `409` if the endpoint is revoked, `404` if it is not yours. |
 | `GET` | `/api/v1/agents` | Lists your registered agents. |
 | `GET` | `/api/v1/webhooks` | Lists every webhook your endpoints own, with its endpoint and a routing summary (no ingest URL, no secret). |

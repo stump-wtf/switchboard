@@ -34,6 +34,11 @@ type fakeDeployment struct {
 	srv *httptest.Server
 
 	mu               sync.Mutex
+	presenceCalls    []string          // "METHOD ref tail" for every presence or shift route request seen
+	presenceBody     map[string]any    // the last body a presence or shift PUT carried
+	presenceState    map[string]any    // the presence shape the presence routes answer with
+	presenceNote     string            // the note the presence routes add to that answer
+	presenceFail     int               // when non-zero, the status the presence and shift routes answer with
 	deny             bool              // authorize answers access_denied
 	registered       []map[string]any  // registration bodies seen
 	authorizes       []url.Values      // authorize queries seen
@@ -230,6 +235,9 @@ func (f *fakeDeployment) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if f.serveWebhooks(w, r) {
+			return
+		}
+		if f.servePresence(w, r) {
 			return
 		}
 		switch r.Method + " " + r.URL.Path {

@@ -398,6 +398,11 @@ func tenancyCovered() map[string]bool {
 	for _, k := range []string{
 		// Collection reads — deep (assert alice's identifiers absent).
 		"GET /todos", "GET /endpoints", "GET /events", "GET /friends",
+		// A2A peers (SPEC-0039) — deep in api_a2a_peers_test.go (TestPeersViewIsOwnerScoped).
+		"GET /peers", "GET /peers/{id}",
+		// The peer page's refresh form — deep too (TestPeersViewRefreshesTheCardAndShowsWhyWhenItFails:
+		// another operator's refresh is a 404).
+		"POST /peers/{id}/refresh",
 		// Todo direct-id + mutations — deep.
 		"GET /todos/{id}",
 		"POST /todos/{id}/claim", "POST /todos/{id}/complete", "POST /todos/{id}/fail",
@@ -407,6 +412,8 @@ func tenancyCovered() map[string]bool {
 		"POST /endpoints/{id}/revoke", "POST /endpoints/{id}/delete",
 		// Default claim lease form (ADR-0043) — deep in endpoint_lease_web_test.go.
 		"POST /endpoints/{id}/lease",
+		// Presence card controls (SPEC-0022 REQ-7) — deep in endpoint_presence_web_test.go.
+		"POST /endpoints/{id}/presence", "POST /endpoints/{id}/presence/clear", "POST /endpoints/{id}/shift",
 		// Notify-hook card controls — deep (owner-scoped through the endpoint's agent).
 		"POST /endpoints/{id}/hooks/{hookID}/disable", "POST /endpoints/{id}/hooks/{hookID}/enable",
 		"GET /endpoints/{id}/hooks/{hookID}/delete", "POST /endpoints/{id}/hooks/{hookID}/delete",
@@ -443,7 +450,9 @@ func TestTenancySuiteCoversEveryProtectedRoute(t *testing.T) {
 			return nil
 		}
 		// Non-operator surfaces have their own auth models and their own suites.
-		for _, prefix := range []string{"/webhooks", "/mcp", "/api/", "/a2a/", "/login", "/static/", "/healthz", "/dev/"} {
+		// /relay/ is the agent relay's callback: token-gated per relay, no human to scope to
+		// (SPEC-0040 REQ-3), covered in api_relay_callback_test.go.
+		for _, prefix := range []string{"/webhooks", "/mcp", "/api/", "/a2a/", "/login", "/static/", "/healthz", "/dev/", "/relay/"} {
 			if strings.HasPrefix(route, prefix) {
 				return nil
 			}
@@ -451,6 +460,9 @@ func TestTenancySuiteCoversEveryProtectedRoute(t *testing.T) {
 		// Exact-match exclusion (a prefix here would also catch unrelated children).
 		if route == "/friends" && method != http.MethodGet {
 			return nil // POST /friends: creation flow, mints for the caller
+		}
+		if route == "/peers" && method != http.MethodGet {
+			return nil // POST /peers: registration flow, mints for the caller
 		}
 		if method != http.MethodGet && method != http.MethodPost {
 			return nil

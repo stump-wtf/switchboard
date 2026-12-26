@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/stump-wtf/switchboard/internal/provider"
 	"github.com/stump-wtf/switchboard/internal/push"
@@ -141,9 +142,76 @@ type Config struct {
 	// (SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS)
 	// Governing: SPEC-0024 REQ-3, design.md "Private ranges are an operator bound, off by default".
 	NotifyHookAllowCIDRs string
+	// A2ACardFetchAllowCIDRs is the operator's comma-separated CIDR allowlist exempting ranges from
+	// the SSRF guard for A2A peer CARD FETCHES (registering a peer, refreshing its card) and for the
+	// card's work url the relay POSTs to. It has the same shape, bounds and blast radius as
+	// NotifyHookAllowCIDRs — every tenant may point a card URL at the listed ranges — but it is a
+	// separate setting, because a list opened for a LAN notify receiver should not silently admit
+	// LAN card URLs too. Empty (the default) falls back to SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS, so
+	// an upgrade changes no deployment's behaviour.
+	// (SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS)
+	// Governing: ADR-0059, SPEC-0039 REQ "Peer Registration", REQ "Card Cache and Refresh".
+	A2ACardFetchAllowCIDRs string
+	// A2APeerCardTTL is how long a peer's cached Agent Card is served before its next use
+	// re-fetches it. Unset means DefaultA2APeerCardTTL.
+	// (SWITCHBOARD_A2A_PEER_CARD_TTL)
+	// Governing: SPEC-0039 REQ "Card Cache and Refresh".
+	A2APeerCardTTL time.Duration
+	// A2ASendRPS is the per-endpoint refill rate of the A2A SendMessage task-creation limiter, in
+	// todos per second. It bounds *using* a grant — how fast one already-approved friend endpoint
+	// may create work — independent of SPEC-0010's friend-request quota, which bounds *acquiring*
+	// one. Unset means DefaultA2ASendRPS; a non-positive or malformed value fails startup
+	// (Validate). (SWITCHBOARD_A2A_SEND_RPS)
+	// Governing: SPEC-0018 REQ "Task-Creation Volume Rate Limiting".
+	A2ASendRPS int
+	// A2ASendBurst is the A2A SendMessage limiter's bucket capacity per endpoint: how many todos
+	// one endpoint may create at once before throttling starts. Unset means DefaultA2ASendBurst; a
+	// non-positive or malformed value fails startup (Validate). (SWITCHBOARD_A2A_SEND_BURST)
+	// Governing: SPEC-0018 REQ "Task-Creation Volume Rate Limiting".
+	A2ASendBurst int
 	// notifyHookMaxRaw keeps the env value so Validate can reject a malformed one instead of
 	// silently applying the default to a typo.
 	notifyHookMaxRaw string
+
+	// RelayQueueSize is the capacity of the per-instance agent-relay delivery queue; a relay
+	// produced while it is full is dropped and counted, and its todo is unaffected. Unset means
+	// DefaultRelayQueueSize. (SWITCHBOARD_RELAY_QUEUE_SIZE)
+	// RelayWorkers is how many relays one instance delivers at once. (SWITCHBOARD_RELAY_WORKERS)
+	// RelayAttemptTimeout bounds one relay attempt, connection to response headers. Unset means
+	// DefaultRelayAttemptTimeout. (SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT)
+	// RelayMaxAttempts is the attempt budget of one relay: 1 to relay.MaxAttemptsCeiling, so the
+	// spec's "at most 3" holds for any operator. Unset means relay.MaxAttempts.
+	// (SWITCHBOARD_RELAY_MAX_ATTEMPTS)
+	// A malformed value in any of them fails startup (Validate); a zero value means the default.
+	// Governing: SPEC-0040 REQ-4 (delivery is best-effort), REQ-9 (worker lifecycle).
+	RelayQueueSize      int
+	RelayWorkers        int
+	RelayAttemptTimeout time.Duration
+	RelayMaxAttempts    int
+	// relayRaw keeps the env values so Validate names the offending variable.
+	relayRaw map[string]string
+
+	// A2APushQueueSize is the capacity of each of the A2A push dispatcher's two bounded queues;
+	// a delivery shed while one is full is dropped and counted, and its task is unaffected. Unset
+	// means DefaultA2APushQueueSize. (SWITCHBOARD_A2A_PUSH_QUEUE_SIZE)
+	// A2APushWorkers is how many push deliveries one instance runs at once.
+	// (SWITCHBOARD_A2A_PUSH_WORKERS)
+	// A2APushAttemptTimeout bounds one push attempt, connection to response headers. Unset means
+	// DefaultA2APushAttemptTimeout. (SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT)
+	// A2APushMaxAttempts is the attempt budget of one push delivery: the bounded exponential
+	// backoff retries until it is reached, then the failure is recorded. Unset means
+	// DefaultA2APushMaxAttempts. (SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS)
+	// A2APushRatePerMinute bounds outbound push attempts per destination host, so switchboard
+	// cannot be turned into a request amplifier against a third-party target. Unset means
+	// DefaultA2APushRatePerMinute. (SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE)
+	// A malformed value in any of them fails startup (Validate); a zero value means the default.
+	// Governing: SPEC-0019 REQ "Authenticated, Retried Delivery" (bounded retry, per-attempt
+	// timeout), "Rate Limiting" (per-destination-host outbound bound).
+	A2APushQueueSize      int
+	A2APushWorkers        int
+	A2APushAttemptTimeout time.Duration
+	A2APushMaxAttempts    int
+	A2APushRatePerMinute  int
 
 	// --- Inbound webhook throttle (SPEC-0001): per-client-IP token bucket on the ingest surface ---
 
@@ -182,12 +250,45 @@ type Config struct {
 // unset (SPEC-0024 REQ-1).
 const DefaultNotifyHookMax = 5
 
+// Default agent-relay delivery values (SPEC-0040 REQ-2, REQ-4).
+const (
+	DefaultRelayQueueSize      = 1024
+	DefaultRelayWorkers        = 8
+	DefaultRelayAttemptTimeout = 5 * time.Second
+	// DefaultA2APeerCardTTL is how stale a peer's cached card may be before the next use re-fetches it.
+	DefaultA2APeerCardTTL   = 24 * time.Hour
+	DefaultRelayMaxAttempts = 3
+)
+
+// Default A2A push-notification delivery values (SPEC-0019 REQ "Authenticated, Retried
+// Delivery", "Rate Limiting").
+const (
+	DefaultA2APushQueueSize      = 1024
+	DefaultA2APushWorkers        = 8
+	DefaultA2APushAttemptTimeout = 5 * time.Second
+	DefaultA2APushMaxAttempts    = 5
+	// DefaultA2APushMaxAttemptsCeiling is the most an operator may configure: SPEC-0019 leaves the
+	// cap to the deployment, so the ceiling is only a sanity bound against a typo.
+	DefaultA2APushMaxAttemptsCeiling = 100
+	DefaultA2APushRatePerMinute      = 120
+)
+
 // DefaultWebhookRateRPS and DefaultWebhookBurst are the inbound webhook limiter's per-client-IP
 // refill rate and bucket capacity when SWITCHBOARD_WEBHOOK_RATE_RPS / SWITCHBOARD_WEBHOOK_BURST
 // are unset — the values the limiter was hardcoded to before they became settings (#586).
 const (
 	DefaultWebhookRateRPS = 10
 	DefaultWebhookBurst   = 20
+)
+
+// DefaultA2ASendRPS and DefaultA2ASendBurst are the per-endpoint SendMessage limiter's refill rate
+// and bucket capacity when SWITCHBOARD_A2A_SEND_RPS / SWITCHBOARD_A2A_SEND_BURST are unset
+// (SPEC-0018 REQ "Task-Creation Volume Rate Limiting"): one todo per second sustained with a
+// twenty-deep burst — conservative for handing work to a human's queue, with room for a busy,
+// already-approved peer to raise both.
+const (
+	DefaultA2ASendRPS   = 1
+	DefaultA2ASendBurst = 20
 )
 
 // DefaultDocsBaseURL is where the landing page's docs links point when SWITCHBOARD_DOCS_BASE_URL
@@ -201,6 +302,20 @@ const MinMetricsTokenLen = 32
 // FromEnv builds a Config from environment variables, applying defaults.
 func FromEnv() Config {
 	base := strings.TrimRight(getenv("SWITCHBOARD_BASE_URL", "http://127.0.0.1:8080"), "/")
+	envRaw := map[string]string{
+		"SWITCHBOARD_RELAY_QUEUE_SIZE":         strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_QUEUE_SIZE")),
+		"SWITCHBOARD_RELAY_WORKERS":            strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_WORKERS")),
+		"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT":    strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT")),
+		"SWITCHBOARD_RELAY_MAX_ATTEMPTS":       strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_MAX_ATTEMPTS")),
+		"SWITCHBOARD_A2A_PEER_CARD_TTL":        strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_PEER_CARD_TTL")),
+		"SWITCHBOARD_A2A_SEND_RPS":             strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_SEND_RPS")),
+		"SWITCHBOARD_A2A_SEND_BURST":           strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_SEND_BURST")),
+		"SWITCHBOARD_A2A_PUSH_QUEUE_SIZE":      strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_PUSH_QUEUE_SIZE")),
+		"SWITCHBOARD_A2A_PUSH_WORKERS":         strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_PUSH_WORKERS")),
+		"SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT": strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT")),
+		"SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS":    strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS")),
+		"SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE": strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE")),
+	}
 	redirect := os.Getenv("SWITCHBOARD_OIDC_REDIRECT_URL")
 	if redirect == "" {
 		redirect = base + "/auth/callback"
@@ -235,6 +350,10 @@ func FromEnv() Config {
 		MetricsToken:               strings.TrimSpace(os.Getenv("SWITCHBOARD_METRICS_TOKEN")),
 		NotifyHookMax:              notifyHookMax,
 		NotifyHookAllowCIDRs:       strings.TrimSpace(os.Getenv("SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS")),
+		A2ACardFetchAllowCIDRs:     strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS")),
+		A2APeerCardTTL:             parsePositiveDuration(envRaw["SWITCHBOARD_A2A_PEER_CARD_TTL"], DefaultA2APeerCardTTL),
+		A2ASendRPS:                 parsePositiveInt(envRaw["SWITCHBOARD_A2A_SEND_RPS"], DefaultA2ASendRPS),
+		A2ASendBurst:               parsePositiveInt(envRaw["SWITCHBOARD_A2A_SEND_BURST"], DefaultA2ASendBurst),
 		notifyHookMaxRaw:           notifyHookMaxRaw,
 		WebhookRateRPS:             parsePositiveInt(webhookRateRaw, DefaultWebhookRateRPS),
 		WebhookBurst:               parsePositiveInt(webhookBurstRaw, DefaultWebhookBurst),
@@ -244,6 +363,16 @@ func FromEnv() Config {
 		providerReadOriginsRaw:     strings.TrimSpace(os.Getenv("SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS")),
 		AttemptSummaryFromResult:   envBool("SWITCHBOARD_ATTEMPT_SUMMARY_FROM_RESULT"),
 		WebhookAllowSuppliedSecret: envBool("SWITCHBOARD_WEBHOOK_ALLOW_SUPPLIED_SECRET"),
+		RelayQueueSize:             parsePositiveInt(envRaw["SWITCHBOARD_RELAY_QUEUE_SIZE"], DefaultRelayQueueSize),
+		RelayWorkers:               parsePositiveInt(envRaw["SWITCHBOARD_RELAY_WORKERS"], DefaultRelayWorkers),
+		RelayAttemptTimeout:        parsePositiveDuration(envRaw["SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT"], DefaultRelayAttemptTimeout),
+		RelayMaxAttempts:           parseRelayMaxAttempts(envRaw["SWITCHBOARD_RELAY_MAX_ATTEMPTS"]),
+		A2APushQueueSize:           parsePositiveInt(envRaw["SWITCHBOARD_A2A_PUSH_QUEUE_SIZE"], DefaultA2APushQueueSize),
+		A2APushWorkers:             parsePositiveInt(envRaw["SWITCHBOARD_A2A_PUSH_WORKERS"], DefaultA2APushWorkers),
+		A2APushAttemptTimeout:      parsePositiveDuration(envRaw["SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT"], DefaultA2APushAttemptTimeout),
+		A2APushMaxAttempts:         parseA2APushMaxAttempts(envRaw["SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS"]),
+		A2APushRatePerMinute:       parsePositiveInt(envRaw["SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE"], DefaultA2APushRatePerMinute),
+		relayRaw:                   envRaw,
 	}
 }
 
@@ -281,6 +410,57 @@ func parseNotifyHookMax(raw string) int {
 	return n
 }
 
+// parseRelayMaxAttempts reads SWITCHBOARD_RELAY_MAX_ATTEMPTS: unset is the spec's budget, anything
+// else an integer from 1 to it. A bad or out-of-range value maps to -1, which Validate reports, so
+// an operator cannot raise the budget past the spec's "at most 3 attempts".
+func parseRelayMaxAttempts(raw string) int {
+	if raw == "" {
+		return DefaultRelayMaxAttempts
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > DefaultRelayMaxAttempts {
+		return -1
+	}
+	return n
+}
+
+// parseA2APushMaxAttempts reads SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS: unset is the default budget,
+// anything else an integer from 1 to the ceiling. A bad or out-of-range value maps to -1, which
+// Validate reports.
+func parseA2APushMaxAttempts(raw string) int {
+	if raw == "" {
+		return DefaultA2APushMaxAttempts
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > DefaultA2APushMaxAttemptsCeiling {
+		return -1
+	}
+	return n
+}
+
+// parsePositiveDuration reads a duration-style setting: unset is the default, anything else a
+// positive Go duration ("5s", "500ms"). A bad value maps to -1, which Validate reports.
+func parsePositiveDuration(raw string, def time.Duration) time.Duration {
+	if raw == "" {
+		return def
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return -1
+	}
+	return d
+}
+
+// CardFetchAllowCIDRs is the CIDR list the A2A card-fetch guard exempts: the card fetch's own
+// setting when it names one, else the notify-hook list, so a deployment that set only
+// SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRs before peers existed keeps working.
+func (c Config) CardFetchAllowCIDRs() string {
+	if c.A2ACardFetchAllowCIDRs != "" {
+		return c.A2ACardFetchAllowCIDRs
+	}
+	return c.NotifyHookAllowCIDRs
+}
+
 // Validate rejects configuration that must fail startup rather than run degraded. It never echoes
 // a secret value into its error.
 func (c Config) Validate() error {
@@ -298,7 +478,41 @@ func (c Config) Validate() error {
 		}
 	}
 	if _, err := push.ParseCIDRList(c.NotifyHookAllowCIDRs); err != nil {
-		return fmt.Errorf("config: SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS: %w", err)
+		return fmt.Errorf("config: SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRs: %w", err)
+	}
+	if _, err := push.ParseCIDRList(c.A2ACardFetchAllowCIDRs); err != nil {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS: %w", err)
+	}
+	if c.A2APeerCardTTL < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_PEER_CARD_TTL=%q must be a positive duration such as 24h (the default is %s)",
+			os.Getenv("SWITCHBOARD_A2A_PEER_CARD_TTL"), DefaultA2APeerCardTTL)
+	}
+	if c.RelayQueueSize < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_QUEUE_SIZE=%q must be a positive integer (relays held per instance; the default is %d)", c.relayRaw["SWITCHBOARD_RELAY_QUEUE_SIZE"], DefaultRelayQueueSize)
+	}
+	if c.RelayWorkers < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_WORKERS=%q must be a positive integer (relays delivered at once; the default is %d)", c.relayRaw["SWITCHBOARD_RELAY_WORKERS"], DefaultRelayWorkers)
+	}
+	if c.RelayAttemptTimeout < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT=%q must be a positive duration such as 5s (the default is %s)", c.relayRaw["SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT"], DefaultRelayAttemptTimeout)
+	}
+	if c.RelayMaxAttempts < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_MAX_ATTEMPTS=%q must be an integer from 1 to %d (the spec's attempt budget; the default is %d)", c.relayRaw["SWITCHBOARD_RELAY_MAX_ATTEMPTS"], DefaultRelayMaxAttempts, DefaultRelayMaxAttempts)
+	}
+	if c.A2APushQueueSize < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_PUSH_QUEUE_SIZE=%q must be a positive integer (push deliveries held per queue, per instance; the default is %d)", c.relayRaw["SWITCHBOARD_A2A_PUSH_QUEUE_SIZE"], DefaultA2APushQueueSize)
+	}
+	if c.A2APushWorkers < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_PUSH_WORKERS=%q must be a positive integer (push deliveries run at once; the default is %d)", c.relayRaw["SWITCHBOARD_A2A_PUSH_WORKERS"], DefaultA2APushWorkers)
+	}
+	if c.A2APushAttemptTimeout < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT=%q must be a positive duration such as 5s (the default is %s)", c.relayRaw["SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT"], DefaultA2APushAttemptTimeout)
+	}
+	if c.A2APushMaxAttempts < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS=%q must be an integer from 1 to %d (the attempt budget; the default is %d)", c.relayRaw["SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS"], DefaultA2APushMaxAttemptsCeiling, DefaultA2APushMaxAttempts)
+	}
+	if c.A2APushRatePerMinute < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE=%q must be a positive integer (attempts per destination host per minute; the default is %d)", c.relayRaw["SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE"], DefaultA2APushRatePerMinute)
 	}
 	if c.NotifyHookMax < 0 {
 		return fmt.Errorf("config: SWITCHBOARD_NOTIFY_HOOK_MAX=%q must be a non-negative integer (0 disables notify hooks)", c.notifyHookMaxRaw)
@@ -308,6 +522,12 @@ func (c Config) Validate() error {
 	}
 	if c.WebhookBurst < 1 && c.webhookBurstRaw != "" {
 		return fmt.Errorf("config: SWITCHBOARD_WEBHOOK_BURST=%q must be a positive integer (deliveries per client IP before throttling; the default is %d)", c.webhookBurstRaw, DefaultWebhookBurst)
+	}
+	if c.A2ASendRPS < 1 && c.relayRaw["SWITCHBOARD_A2A_SEND_RPS"] != "" {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_SEND_RPS=%q must be a positive integer (todos per second per endpoint; the default is %d)", c.relayRaw["SWITCHBOARD_A2A_SEND_RPS"], DefaultA2ASendRPS)
+	}
+	if c.A2ASendBurst < 1 && c.relayRaw["SWITCHBOARD_A2A_SEND_BURST"] != "" {
+		return fmt.Errorf("config: SWITCHBOARD_A2A_SEND_BURST=%q must be a positive integer (todos per endpoint before throttling; the default is %d)", c.relayRaw["SWITCHBOARD_A2A_SEND_BURST"], DefaultA2ASendBurst)
 	}
 	if _, err := provider.ParseAllowedOrigins(c.ProviderReadAllowedOrigins); err != nil {
 		return fmt.Errorf("config: SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS=%q: %w", c.ProviderReadAllowedOrigins, err)
@@ -338,6 +558,21 @@ func (c Config) WebhookLimiterBounds() (float64, float64) {
 	}
 	if burst < 1 {
 		burst = DefaultWebhookBurst
+	}
+	return rps, burst
+}
+
+// A2ASendLimiterBounds resolves the A2A SendMessage limiter's (rps, burst). A production Config
+// comes from FromEnv, where Validate has already rejected a malformed value; a Config built as a
+// literal whose values are zero resolves to the defaults rather than a zero-capacity bucket that
+// would throttle everything. Governing: SPEC-0018 REQ "Task-Creation Volume Rate Limiting".
+func (c Config) A2ASendLimiterBounds() (float64, float64) {
+	rps, burst := float64(c.A2ASendRPS), float64(c.A2ASendBurst)
+	if rps < 1 {
+		rps = DefaultA2ASendRPS
+	}
+	if burst < 1 {
+		burst = DefaultA2ASendBurst
 	}
 	return rps, burst
 }
