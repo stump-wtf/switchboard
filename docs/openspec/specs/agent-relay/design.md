@@ -143,6 +143,21 @@ own that.
   and tells a well-behaved peer whether this is a fresh run or a re-run. Kept as data, not as a
   contract.
 
+### The relay speaks A2A v0.3
+
+**Choice**: both halves of the relay use the v0.3 wire: `message/send` as the intake, a `kind`
+discriminator on every object, `pushNotificationConfig` in the send's `configuration`, and the
+callback taking the `StreamResponse` shapes (`kind: "task" | "status-update" | "artifact-update"`)
+with `taskId`, `artifact` and `final` spelled as v0.3 spells them.
+**Rationale**: it is the shape SPEC-0018, SPEC-0019 and switchboard's own inbound A2A surface
+already model, so one set of wire types serves both directions and no peer is asked to speak two
+dialects. The response reader already tolerates a Task without `kind`.
+**Status, recorded by #649 from the #656 review**: A2A 1.0 renamed the method to `SendMessage`,
+moved the push config to `taskPushNotificationConfig`, and dropped the `kind` discriminators. No
+peer switchboard has registered speaks 1.0 yet, and the relay does not negotiate a version. Moving
+to 1.0 is a follow-up that touches the sender, the frame decoder (which today refuses a frame
+without `kind`) and SPEC-0018/0019 together, and should be decided once a peer asks for it.
+
 ## Architecture
 
 ```mermaid
@@ -221,7 +236,11 @@ columns loses only relay state.
   turns.
 - Backlog relay shape at clock-in: one relay covering N todos, or N relays? SPEC-0024 chose per-todo
   notifications with receiver-side debounce for hooks; relay v1 follows suit unless the delivery
-  counters show a burst problem.
+  counters show a burst problem. **Decided with REQ-6 (#651):** the clock-in re-fire is per-todo — one full relay per
+  push-eligible pending todo, oldest first, at most 50 per claimed transition, each with its
+  payload and its own callback (`internal/relay/backlog.go`). A single covering message naming
+  only identifiers was tried and withdrawn: a pure A2A peer cannot work a todo from its id, and
+  the relay-held claim blocks `claim_next`.
 - Whether the callback route should accept frames for *multiple* relays of the same todo (requeue
   produces a new token per attempt) in one POST, or one frame set per token. v1: one token per relay
   attempt; revisit if peers batch.

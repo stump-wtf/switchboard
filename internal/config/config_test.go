@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFromEnvDefaults(t *testing.T) {
@@ -163,6 +164,41 @@ func TestNotifyHookMax(t *testing.T) {
 	}
 }
 
+// TestA2ACardFetchAllowCIDRs: the card-fetch allowlist is its own setting, empty by default, and
+// falls back to the notify-hook list so an upgrade changes no deployment (SPEC-0039 REQ "Peer
+// Registration"). A malformed entry or TTL fails startup naming it.
+func TestA2ACardFetchAllowCIDRs(t *testing.T) {
+	t.Setenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS", "")
+	t.Setenv("SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS", "")
+	cfg := FromEnv()
+	if cfg.CardFetchAllowCIDRs() != "" || cfg.A2APeerCardTTL != DefaultA2APeerCardTTL || cfg.Validate() != nil {
+		t.Fatalf("defaults: list %q ttl %s err %v", cfg.CardFetchAllowCIDRs(), cfg.A2APeerCardTTL, cfg.Validate())
+	}
+	// Fallback: a deployment that set only the notify-hook list keeps admitting those ranges.
+	t.Setenv("SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS", "10.0.0.0/8")
+	if cfg := FromEnv(); cfg.CardFetchAllowCIDRs() != "10.0.0.0/8" || cfg.Validate() != nil {
+		t.Fatalf("fallback: %q %v", cfg.CardFetchAllowCIDRs(), cfg.Validate())
+	}
+	// The card-fetch list wins when set, and leaves the notify-hook list alone.
+	t.Setenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS", " 192.168.1.0/24 ")
+	if cfg := FromEnv(); cfg.CardFetchAllowCIDRs() != "192.168.1.0/24" || cfg.NotifyHookAllowCIDRs != "10.0.0.0/8" || cfg.Validate() != nil {
+		t.Fatalf("own list: %q %v", cfg.CardFetchAllowCIDRs(), cfg.Validate())
+	}
+	t.Setenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS", "10.0.0.0/8, lan")
+	if err := FromEnv().Validate(); err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS") {
+		t.Fatalf("malformed list: %v", err)
+	}
+	t.Setenv("SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS", "")
+	t.Setenv("SWITCHBOARD_A2A_PEER_CARD_TTL", "6h")
+	if cfg := FromEnv(); cfg.A2APeerCardTTL != 6*time.Hour || cfg.Validate() != nil {
+		t.Fatalf("ttl: %s %v", cfg.A2APeerCardTTL, cfg.Validate())
+	}
+	t.Setenv("SWITCHBOARD_A2A_PEER_CARD_TTL", "soon")
+	if err := FromEnv().Validate(); err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_A2A_PEER_CARD_TTL") {
+		t.Fatalf("bad ttl: %v", err)
+	}
+}
+
 // TestNotifyHookAllowCIDRs: SPEC-0024 REQ-3's allowlist is empty by default, accepts a CIDR list,
 // and a malformed entry fails startup naming it.
 func TestNotifyHookAllowCIDRs(t *testing.T) {
@@ -228,6 +264,53 @@ func TestWebhookRateLimitSettings(t *testing.T) {
 	}
 }
 
+// TestA2ASendRateLimitSettings pins SPEC-0018's per-endpoint SendMessage limiter settings: unset
+// keeps the documented defaults (1 todo/s, burst 20), a positive override is applied, and a
+// zero/negative/malformed value fails startup naming the variable rather than silently defaulting a
+// typo — a zero bucket would throttle every task creation.
+func TestA2ASendRateLimitSettings(t *testing.T) {
+	t.Setenv("SWITCHBOARD_A2A_SEND_RPS", "")
+	t.Setenv("SWITCHBOARD_A2A_SEND_BURST", "")
+	cfg := FromEnv()
+	if cfg.A2ASendRPS != DefaultA2ASendRPS || cfg.A2ASendBurst != DefaultA2ASendBurst {
+		t.Fatalf("defaults: got %d/%d, want %d/%d", cfg.A2ASendRPS, cfg.A2ASendBurst, DefaultA2ASendRPS, DefaultA2ASendBurst)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("defaults must validate: %v", err)
+	}
+	if rps, burst := cfg.A2ASendLimiterBounds(); rps != DefaultA2ASendRPS || burst != DefaultA2ASendBurst {
+		t.Fatalf("A2ASendLimiterBounds: got %v/%v, want %d/%d", rps, burst, DefaultA2ASendRPS, DefaultA2ASendBurst)
+	}
+
+	t.Setenv("SWITCHBOARD_A2A_SEND_RPS", " 5 ")
+	t.Setenv("SWITCHBOARD_A2A_SEND_BURST", "50")
+	cfg = FromEnv()
+	if cfg.A2ASendRPS != 5 || cfg.A2ASendBurst != 50 {
+		t.Fatalf("override: got %d/%d, want 5/50", cfg.A2ASendRPS, cfg.A2ASendBurst)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("override must validate: %v", err)
+	}
+	if rps, burst := cfg.A2ASendLimiterBounds(); rps != 5 || burst != 50 {
+		t.Fatalf("A2ASendLimiterBounds: got %v/%v, want 5/50", rps, burst)
+	}
+
+	for _, key := range []string{"SWITCHBOARD_A2A_SEND_RPS", "SWITCHBOARD_A2A_SEND_BURST"} {
+		other := "SWITCHBOARD_A2A_SEND_BURST"
+		if key == "SWITCHBOARD_A2A_SEND_BURST" {
+			other = "SWITCHBOARD_A2A_SEND_RPS"
+		}
+		for _, bad := range []string{"0", "-1", "ten", "1.5"} {
+			t.Setenv(key, bad)
+			t.Setenv(other, "")
+			err := FromEnv().Validate()
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("%s=%q: Validate() = %v, want an error naming %s", key, bad, err, key)
+			}
+		}
+	}
+}
+
 // TestProviderReadAllowedOrigins pins #614's operator bound: unset means no restriction (so a stored
 // provider address changes no behavior on its own), a valid list parses into origins, and a malformed
 // entry fails startup naming the variable — a typo in a security-relevant allowlist must not silently
@@ -262,5 +345,104 @@ func TestProviderReadAllowedOrigins(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS") {
 			t.Errorf("SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS=%q: Validate() = %v, want an error naming it", bad, err)
 		}
+	}
+}
+
+// TestRelayConfig pins SPEC-0040 REQ-4's operator settings: unset is each default, a valid value is
+// honoured, and a malformed, non-positive or over-budget value fails startup rather than silently
+// applying the default to a typo. The attempt budget cannot be raised past the spec's three.
+func TestRelayConfig(t *testing.T) {
+	for _, k := range []string{"SWITCHBOARD_RELAY_QUEUE_SIZE", "SWITCHBOARD_RELAY_WORKERS", "SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "SWITCHBOARD_RELAY_MAX_ATTEMPTS"} {
+		t.Setenv(k, "")
+	}
+	def := FromEnv()
+	if def.RelayQueueSize != DefaultRelayQueueSize || def.RelayWorkers != DefaultRelayWorkers ||
+		def.RelayAttemptTimeout != DefaultRelayAttemptTimeout || def.RelayMaxAttempts != DefaultRelayMaxAttempts {
+		t.Fatalf("defaults = %d %d %s %d", def.RelayQueueSize, def.RelayWorkers, def.RelayAttemptTimeout, def.RelayMaxAttempts)
+	}
+	for _, tc := range map[string]struct{ env, val string }{
+		"queue size": {"SWITCHBOARD_RELAY_QUEUE_SIZE", "2048"},
+		"workers":    {"SWITCHBOARD_RELAY_WORKERS", "3"},
+		"timeout":    {"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "10s"},
+		"attempts":   {"SWITCHBOARD_RELAY_MAX_ATTEMPTS", "1"},
+	} {
+		t.Setenv(tc.env, tc.val)
+		cfg := FromEnv()
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%s=%s: Validate() = %v", tc.env, tc.val, err)
+		}
+	}
+	for _, tc := range map[string]struct{ env, val string }{
+		"zero queue":    {"SWITCHBOARD_RELAY_QUEUE_SIZE", "0"},
+		"negative":      {"SWITCHBOARD_RELAY_WORKERS", "-2"},
+		"garbage":       {"SWITCHBOARD_RELAY_QUEUE_SIZE", "many"},
+		"zero timeout":  {"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "0s"},
+		"bad duration":  {"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "5"},
+		"over budget":   {"SWITCHBOARD_RELAY_MAX_ATTEMPTS", "4"},
+		"zero attempts": {"SWITCHBOARD_RELAY_MAX_ATTEMPTS", "0"},
+	} {
+		t.Setenv(tc.env, tc.val)
+		err := FromEnv().Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.env) {
+			t.Errorf("%s=%s: Validate() = %v, want an error naming %s", tc.env, tc.val, err, tc.env)
+		}
+		t.Setenv(tc.env, "")
+	}
+}
+
+// TestA2APushConfig pins SPEC-0019's operator settings: unset is each default, a valid value is
+// honoured, and a malformed, non-positive or over-ceiling value fails startup rather than silently
+// applying the default to a typo. Governing: SPEC-0019 REQ "Authenticated, Retried Delivery".
+func TestA2APushConfig(t *testing.T) {
+	for _, k := range []string{
+		"SWITCHBOARD_A2A_PUSH_QUEUE_SIZE", "SWITCHBOARD_A2A_PUSH_WORKERS",
+		"SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT", "SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS",
+		"SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE",
+	} {
+		t.Setenv(k, "")
+	}
+	def := FromEnv()
+	if def.A2APushQueueSize != DefaultA2APushQueueSize || def.A2APushWorkers != DefaultA2APushWorkers ||
+		def.A2APushAttemptTimeout != DefaultA2APushAttemptTimeout ||
+		def.A2APushMaxAttempts != DefaultA2APushMaxAttempts ||
+		def.A2APushRatePerMinute != DefaultA2APushRatePerMinute {
+		t.Fatalf("defaults = %d %d %s %d %d", def.A2APushQueueSize, def.A2APushWorkers,
+			def.A2APushAttemptTimeout, def.A2APushMaxAttempts, def.A2APushRatePerMinute)
+	}
+	for _, tc := range map[string]struct{ env, val string }{
+		"queue size": {"SWITCHBOARD_A2A_PUSH_QUEUE_SIZE", "2048"},
+		"workers":    {"SWITCHBOARD_A2A_PUSH_WORKERS", "3"},
+		"timeout":    {"SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT", "10s"},
+		"attempts":   {"SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "8"},
+		"rate":       {"SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE", "60"},
+	} {
+		t.Setenv(tc.env, tc.val)
+		cfg := FromEnv()
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%s=%s: Validate() = %v", tc.env, tc.val, err)
+		}
+	}
+	// The honoured values are the configured ones, not the defaults.
+	t.Setenv("SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "8")
+	if cfg := FromEnv(); cfg.A2APushMaxAttempts != 8 {
+		t.Fatalf("A2APushMaxAttempts = %d, want 8", cfg.A2APushMaxAttempts)
+	}
+	t.Setenv("SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "")
+	for _, tc := range map[string]struct{ env, val string }{
+		"zero queue":    {"SWITCHBOARD_A2A_PUSH_QUEUE_SIZE", "0"},
+		"negative":      {"SWITCHBOARD_A2A_PUSH_WORKERS", "-2"},
+		"garbage":       {"SWITCHBOARD_A2A_PUSH_QUEUE_SIZE", "many"},
+		"zero timeout":  {"SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT", "0s"},
+		"bad duration":  {"SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT", "5"},
+		"over ceiling":  {"SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "101"},
+		"zero attempts": {"SWITCHBOARD_A2A_PUSH_MAX_ATTEMPTS", "0"},
+		"garbage rate":  {"SWITCHBOARD_A2A_PUSH_RATE_PER_MINUTE", "fast"},
+	} {
+		t.Setenv(tc.env, tc.val)
+		err := FromEnv().Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.env) {
+			t.Errorf("%s=%s: Validate() = %v, want an error naming %s", tc.env, tc.val, err, tc.env)
+		}
+		t.Setenv(tc.env, "")
 	}
 }

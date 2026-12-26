@@ -151,10 +151,8 @@ push fails for any reason, the todo MUST remain `pending` and MUST be drained by
 loop ([ADR-0007](../../../adrs/ADR-0007-todos-as-core-primitive.md)) with no loss. Notification is
 at-least-once; duplicate notifications MUST be harmless, relying on idempotency-key dedup and an
 idempotent `claim`. A slow or full subscriber MUST cause the push to be dropped (never blocking the
-publisher), because the queue is the ledger and the push is only a doorbell. When a session opens
-its notification stream, switchboard MUST ring that stream at once for a bounded number of the
-oldest pending, push-eligible todos in its scope — charged to the same per-todo ring budget as the
-heartbeat re-ring, and repeated for a given todo no more often than a cooldown — so a consumer that
+publisher), because the queue is the ledger and the push is only a doorbell. What a session
+receives when it opens its notification stream is the reconnect sequence below, so a consumer that
 restarted does not wait for the next sweep.
 
 #### Scenario: No attached session loses nothing
@@ -163,18 +161,45 @@ restarted does not wait for the next sweep.
 - **THEN** the push is dropped silently AND the todo MUST remain `pending` and MUST be delivered later
   when the harness reconnects and drains the queue by pull
 
-#### Scenario: Reconnecting session is rung for waiting work
+**The reconnect sequence** (amended by [SPEC-0022](../endpoint-presence/spec.md), #431). When a
+session opens its notification stream, switchboard MUST do the following, in this order:
 
-- **WHEN** a session opens its notification stream while push-eligible todos in its scope are
-  `pending`
-- **THEN** switchboard MUST ring that stream — and only that stream — for the oldest of them, up to
-  a bounded count, charging each ring to the todo's ring budget; a todo rung this way MUST NOT be
-  rung again by a re-attach inside its cooldown, and a todo whose ring budget is spent MUST NOT be
-  rung
+1. **One digest, if the endpoint is in.** When this is the endpoint's first open stream on the
+   instance and its effective presence is `in`, the session receives one digest doorbell
+   (`meta.reason = "reconnect"`, REQ "Push Notification Shape") summarizing the push-eligible
+   pending todos in its scope that no earlier digest has summarized in the last 10 minutes, at most
+   once per endpoint per instance per 10 minutes. A reconnect inside that window receives nothing
+   from this step.
+2. **Then the catch-up ring, for what the digest did not mark.** The stream MUST be rung — and only
+   that stream — for the oldest of the remaining push-eligible todos in its scope, up to a bounded
+   count, each charged to the todo's ring budget. A todo the digest just summarized is not rung: its
+   mark stands in for the ring. A todo rung this way MUST NOT be rung again by a re-attach inside
+   its cooldown, and a todo whose ring budget is spent MUST NOT be rung.
+3. **Nothing while the endpoint is out.** An endpoint whose effective presence is `out` receives
+   neither a digest nor a ring on reconnect ([SPEC-0022](../endpoint-presence/spec.md) REQ "Held
+   Doorbells"). Its todos stay `pending` with their whole ring budget, and are still pullable.
 
-This is the behaviour until [SPEC-0022](../endpoint-presence/spec.md) is implemented. SPEC-0022
-amends it: once presence ships, a reconnect is answered with one reconnect digest instead of
-individual rings (SPEC-0022 scenario "Reconnect digest replaces individual rings").
+Until [SPEC-0022](../endpoint-presence/spec.md) shipped, a reconnect was rings only.
+
+#### Scenario: Reconnecting session gets a digest, then a ring for the rest
+
+- **WHEN** a session opens its notification stream while the endpoint is `in` and 5 push-eligible
+  todos in its scope are `pending`
+- **THEN** the session receives one digest with `meta.reason = "reconnect"` and `meta.pending = "5"`,
+  those 5 todos are marked without spending ring budget, and no individual ring follows for them;
+  a todo that became ready after the digest counted is rung on its own
+
+#### Scenario: A reconnect inside the window is not digested again
+
+- **WHEN** a crashing agent reconnects every 30 seconds
+- **THEN** it receives at most one reconnect digest per 10 minutes per endpoint per instance, and the
+  catch-up ring still reaches only todos outside their cooldown
+
+#### Scenario: A clocked-out endpoint receives nothing on reconnect
+
+- **WHEN** a session opens its notification stream while its endpoint is `out`
+- **THEN** the session receives neither a digest nor a ring, and its todos stay `pending` and
+  claimable by pull
 
 #### Scenario: Duplicate notifications do not double-process
 

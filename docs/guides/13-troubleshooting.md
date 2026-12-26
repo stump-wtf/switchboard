@@ -13,24 +13,28 @@ Todos pile up as `pending` in **Todos**, and nothing claims them.
 1. **Is a worker connected?** Each card on **Endpoints** shows when the endpoint was last used
    (`seen 5m ago`, or `never seen`). `never seen` means no client has ever connected with that
    credential.
-2. **Did the worker opt in to doorbells?** Push only reaches a session that loaded switchboard as a
+2. **Is the endpoint clocked out?** An endpoint that is `out` — by its own `clock_out`, by a
+   shift, or because you clocked it out — is sent nothing: `switchboard endpoint presence SLUG`
+   says which and until when. Its todos are held, not lost, and it can still pull them. See
+   [Endpoint presence](/guides/endpoint-presence).
+3. **Did the worker opt in to doorbells?** Push only reaches a session that loaded switchboard as a
    channel: Crush with `channel_enabled` or `--channels server:switchboard`, Claude Code with
    `--dangerously-load-development-channels server:switchboard`. A session without it still holds
    the connection, so switchboard logs `mcp doorbell delivered` for every todo while the client
    discards each one. **A delivered doorbell is not evidence the agent heard it.** Poll, or enable
    the channel. See [Connect an agent](/getting-started/connect-an-agent).
-3. **Can the worker actually act?** The doorbell is delivered to the session even when the session
+4. **Can the worker actually act?** The doorbell is delivered to the session even when the session
    can't use it: its model login expired, it's waiting on a permission prompt, or its model quota
    ran out. Attach to it (`harness attach <name>`) and look. This is the most common cause of
    "doorbells delivered, nothing claimed".
-4. **Is something else taking the doorbells?** A doorbell rings one session per todo. If another
+5. **Is something else taking the doorbells?** A doorbell rings one session per todo. If another
    session has the same server channel-enabled, such as a chat agent nobody is watching, it can be
    the one that wins. Give push to exactly one kind of session
    ([one channel consumer per server](/getting-started/connect-an-agent#one-channel-consumer-per-server)).
-5. **Does the worker only handle the todo it was rung for?** Re-rings for unclaimed work are paced
+6. **Does the worker only handle the todo it was rung for?** Re-rings for unclaimed work are paced
    over hours. A worker should keep calling `claim_next` until the queue is empty
    ([drain after every doorbell](/guides/working-the-queue#drain-after-every-doorbell)).
-6. **Is the todo on a queue the worker can see?** A routing rule can create a todo on a queue that
+7. **Is the todo on a queue the worker can see?** A routing rule can create a todo on a queue that
    is in the webhook's grant but not in the receiving endpoint's scoped queues. The worker can't
    list it (`list_todos` with that queue answers `forbidden`), and no doorbell rings. Route only to
    queues every target endpoint was scoped to, or vend the worker a new endpoint that includes the

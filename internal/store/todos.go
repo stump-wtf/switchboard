@@ -68,6 +68,11 @@ type Todo struct {
 	// "" for every todo that did not come from a forge issue delivery. It is what an issue-dependency
 	// hold is keyed by (migration 0036, todo_blockers.go).
 	IssueRef string
+	// A2ATaskID is the id of the peer's A2A Task for this todo, read from the 2xx its message/send
+	// answered ("" when never relayed or the peer answered none). The callback token is not here:
+	// only its hash is stored, and it resolves through RelayTodoByToken. Governing: SPEC-0040
+	// REQ-2, REQ-3.
+	A2ATaskID string
 	// FinalAttempt is the attempt a dead-letter transition closed, set only on the Todo that
 	// transition returns and hands to the transition hook; nil everywhere else.
 	// Governing: SPEC-0034 REQ-15 "Dead-Letter Context for Notifications".
@@ -85,7 +90,7 @@ const todoCols = `id, endpoint_id::text, queue, COALESCE(source,''), COALESCE(ki
 	lease_expires_at, attempt, max_attempts, result, created_at, claimed_at, completed_at,
 	next_retry_at, routing_trace, work_order,
 	COALESCE(quarantine_reason,''), quarantine_detail, COALESCE(released_by,''), released_at,
-	COALESCE(issue_ref,'')`
+	COALESCE(issue_ref,''), COALESCE(a2a_task_id,'')`
 
 // scanTodo scans a todoCols row. extra receives any columns a query returns after todoCols (the
 // claim paths' lease-takeover flag).
@@ -95,7 +100,7 @@ func scanTodo(row pgx.Row, extra ...any) (Todo, error) {
 	err := row.Scan(append([]any{&t.ID, &endpointID, &t.Queue, &t.Source, &t.Kind, &t.Title, &t.Payload, &t.EventID,
 		&t.IdempotencyKey, &t.Assignee, &t.State, &t.Owner, &t.LeaseExpiresAt, &t.Attempt,
 		&t.MaxAttempts, &t.Result, &t.CreatedAt, &t.ClaimedAt, &t.CompletedAt, &t.NextRetryAt, &t.RoutingTrace,
-		&t.WorkOrder, &t.QuarantineReason, &t.QuarantineDetail, &t.ReleasedBy, &t.ReleasedAt, &t.IssueRef}, extra...)...)
+		&t.WorkOrder, &t.QuarantineReason, &t.QuarantineDetail, &t.ReleasedBy, &t.ReleasedAt, &t.IssueRef, &t.A2ATaskID}, extra...)...)
 	if endpointID != nil {
 		t.EndpointID = *endpointID
 	}
@@ -865,20 +870,26 @@ func (s *Store) HeartbeatTodo(ctx context.Context, endpointID, id, owner string,
 // token the caller presented, nil for none, and a mismatch with the open attempt is ErrConflict.
 // Governing: SPEC-0034 REQ-6 "Lease Token Fence", REQ-19.
 func (s *Store) HeartbeatTodoWith(ctx context.Context, endpointID, id, owner string, ttl time.Duration, tokenHash []byte) (Todo, error) {
+	t, err := heartbeatTodoQ(ctx, s.pool, endpointID, id, owner, ttl, tokenHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Todo{}, s.classifyMiss(ctx, endpointID, id)
+	}
+	return t, err
+}
+
+// heartbeatTodoQ is HeartbeatTodoWith on q, so a caller holding the row in a transaction (the relay
+// callback, relay_frame.go) can extend the lease it is about to decide under.
+func heartbeatTodoQ(ctx context.Context, q querier, endpointID, id, owner string, ttl time.Duration, tokenHash []byte) (Todo, error) {
 	if err := endpointScope(endpointID); err != nil {
 		return Todo{}, err
 	}
-	row := s.pool.QueryRow(ctx, `
+	row := q.QueryRow(ctx, `
 		WITH upd AS (
 			UPDATE todos SET lease_expires_at=now()+$3::interval, updated_at=now()
 			WHERE id=$2 AND endpoint_id=$1 AND queue <> 'quarantine' AND state='claimed' AND owner=$4`+leaseFence("$5")+`
 			RETURNING todos.*
 		)`+heartbeatTail, endpointID, id, ttl.String(), owner, tokenHash)
-	t, err := scanTodo(row)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Todo{}, s.classifyMiss(ctx, endpointID, id)
-	}
-	return t, err
+	return scanTodo(row)
 }
 
 // CompleteTodo acks a claimed todo owned by owner. endpointID is the tenant scope (ADR-0022).
@@ -891,11 +902,27 @@ func (s *Store) CompleteTodo(ctx context.Context, endpointID, id, owner string, 
 // completed/done with the report's summary and artifact (SPEC-0034 REQ-3), and r.TokenHash must
 // match the attempt's lease-token fence (REQ-6).
 func (s *Store) CompleteTodoWith(ctx context.Context, endpointID, id, owner string, r Report) (Todo, error) {
+	t, closed, err := completeTodoQ(ctx, s.pool, endpointID, id, owner, r)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Todo{}, s.classifyMiss(ctx, endpointID, id)
+	}
+	if err != nil {
+		return t, err
+	}
+	afterComplete(s, t, closed)
+	return t, nil
+}
+
+// completeTodoQ is CompleteTodoWith's statement on q. It performs the transition and closes the
+// open attempt, and returns whether it did; what the transition owes once it is committed — the
+// counter, the transition hook, the finished counter — is afterComplete, which the caller runs
+// after its transaction commits. The statement is unchanged.
+func completeTodoQ(ctx context.Context, q querier, endpointID, id, owner string, r Report) (Todo, bool, error) {
 	if err := endpointScope(endpointID); err != nil {
-		return Todo{}, err
+		return Todo{}, false, err
 	}
 	summary, truncated, artifact := reportArgs(r)
-	row := s.pool.QueryRow(ctx, `
+	row := q.QueryRow(ctx, `
 		WITH upd AS (
 			UPDATE todos SET state='done', result=$4, completed_at=now(), updated_at=now()
 			WHERE id=$2 AND endpoint_id=$1 AND queue <> 'quarantine' AND state='claimed' AND owner=$3`+leaseFence("$8")+`
@@ -905,17 +932,16 @@ func (s *Store) CompleteTodoWith(ctx context.Context, endpointID, id, owner stri
 		`+closedSelect, endpointID, id, owner, r.Result, summary, truncated, artifact, r.TokenHash)
 	var closed bool
 	t, err := scanTodo(row, &closed)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Todo{}, s.classifyMiss(ctx, endpointID, id)
-	}
-	if err == nil && closed {
+	return t, closed && err == nil, err
+}
+
+// afterComplete runs what a committed complete owes.
+func afterComplete(s *Store, t Todo, closed bool) {
+	if closed {
 		s.countAttemptClosed(t.Queue, "completed")
 	}
-	if err == nil {
-		s.fireTodoHook("done", t)
-		s.metricsOrNop().TodoFinished(t.Queue, "complete") // Governing: SPEC-0023 REQ-3, ADR-0028
-	}
-	return t, err
+	s.fireTodoHook("done", t)
+	s.metricsOrNop().TodoFinished(t.Queue, "complete") // Governing: SPEC-0023 REQ-3, ADR-0028
 }
 
 // FailTodo fails a claimed todo. Below the attempt cap it schedules a retry with exponential
@@ -933,11 +959,25 @@ func (s *Store) FailTodo(ctx context.Context, endpointID, id, owner string, resu
 // disposition retry_scheduled below the cap and dead_lettered at it (SPEC-0034 REQ-3), and
 // r.TokenHash must match the attempt's lease-token fence (REQ-6).
 func (s *Store) FailTodoWith(ctx context.Context, endpointID, id, owner string, r Report) (Todo, error) {
+	t, f, pushEligible, err := failTodoQ(ctx, s.pool, endpointID, id, owner, r)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Todo{}, s.classifyMiss(ctx, endpointID, id)
+	}
+	if err != nil {
+		return t, err
+	}
+	afterFail(s, t, f, pushEligible)
+	return t, nil
+}
+
+// failTodoQ is FailTodoWith's statement on q; afterFail is what a committed fail owes. See
+// completeTodoQ.
+func failTodoQ(ctx context.Context, q querier, endpointID, id, owner string, r Report) (Todo, finalScan, bool, error) {
 	if err := endpointScope(endpointID); err != nil {
-		return Todo{}, err
+		return Todo{}, finalScan{}, false, err
 	}
 	summary, truncated, artifact := reportArgs(r)
-	row := s.pool.QueryRow(ctx, `
+	row := q.QueryRow(ctx, `
 		WITH upd AS (
 			UPDATE todos SET
 				state = 'failed',
@@ -954,21 +994,23 @@ func (s *Store) FailTodoWith(ctx context.Context, endpointID, id, owner string, 
 	var f finalScan
 	var pushEligible bool
 	t, err := scanTodo(row, append(f.dest(), &pushEligible)...)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Todo{}, s.classifyMiss(ctx, endpointID, id)
+	if err != nil {
+		return Todo{}, finalScan{}, false, err
 	}
 	f.attach(&t) // at the cap, the hook payload carries the final attempt (SPEC-0034 REQ-15)
-	if err == nil && f.closed {
+	return t, f, pushEligible, nil
+}
+
+// afterFail runs what a committed fail owes.
+func afterFail(s *Store, t Todo, f finalScan, pushEligible bool) {
+	if f.closed {
 		s.countAttemptClosed(t.Queue, "failed")
 	}
-	if err == nil {
-		// Both outcomes commit as 'failed'; the hook payload's NextRetryAt distinguishes a
-		// scheduled retry (countdown UI) from a dead-letter (retry is manual-only).
-		s.fireTodoHook(t.State, t)
-		s.fireDeadLettered(t, DeadLetteredExhausted, pushEligible) // issue #588
-		s.metricsOrNop().TodoFinished(t.Queue, "fail")             // Governing: SPEC-0023 REQ-3, ADR-0028
-	}
-	return t, err
+	// Both outcomes commit as 'failed'; the hook payload's NextRetryAt distinguishes a
+	// scheduled retry (countdown UI) from a dead-letter (retry is manual-only).
+	s.fireTodoHook(t.State, t)
+	s.fireDeadLettered(t, DeadLetteredExhausted, pushEligible) // issue #588
+	s.metricsOrNop().TodoFinished(t.Queue, "fail")             // Governing: SPEC-0023 REQ-3, ADR-0028
 }
 
 // RequeueDueRetries re-queues failed todos whose scheduled retry backoff has elapsed — the
@@ -1755,19 +1797,27 @@ const (
 // publish path filters on that, so the tenant boundary is enforced where the work is delivered and
 // claimed rather than where it ages.
 //
-// RECEIVER FILTER: attached is the set of endpoints that, right now, have at least one session
-// attached to THIS instance — the sweep loop owns the session registry and feeds it in, because the
-// store cannot see sessions. A ring that resolved to no session still charged the row, so a consumer
-// away for five sweep cycles came back to a spent budget and silence: the rings went to an empty
-// room. Only rows on an attached endpoint are selected and charged now; every other row keeps its
-// full budget for its consumer's return, where the attach catch-up reaches it. An empty attached
-// means nothing is listening anywhere on this instance, so the sweep selects nothing.
+// RECEIVER FILTER: receivers is the set of endpoints that, right now, could take a ring from THIS
+// instance — at least one session attached here (streaming or not; the store cannot see sessions,
+// so the sweep loop's registry feeds this in) AND effectively present. A ring that resolved to no
+// session still charged the row, so a consumer away for five sweep cycles came back to a spent
+// budget and silence: the rings went to an empty room. Only rows on a receiver are selected and
+// charged now; every other row keeps its full budget for its consumer's return, where the attach
+// catch-up reaches it. An empty receivers means nothing can take a ring anywhere on this instance,
+// so the sweep selects nothing.
+//
+// Presence is filtered here as well as in the publisher (SPEC-0022 REQ-5 "Held Doorbells"): while
+// an endpoint is out, PublishTodoReady drops the ring AFTER this statement has already charged the
+// row, so the sweep would burn every re-ring across a night off and the todo would never be rung
+// again on its agent's return. The Handler decides presence (ADR-0027) and hands over the ids; this
+// query only takes the list, so the precedence rule still lives in one place.
 //
 // Governing: ADR-0013 (queue is the ledger, push is a hint); SPEC-0003 REQ "Endpoint Ownership
 // (Tenant Isolation)" background-sweep exemption; SPEC-0011 REQ "Best-Effort Lossy Delivery",
-// REQ "Doorbell Heartbeat" (receiver filter).
-func (s *Store) RingUnclaimed(ctx context.Context, attached []string) ([]Todo, error) {
-	if len(attached) == 0 {
+// REQ "Doorbell Heartbeat" (receiver filter); ADR-0027, SPEC-0022 REQ-5 "Held Doorbells"
+// (an absent endpoint is not a receiver).
+func (s *Store) RingUnclaimed(ctx context.Context, receivers []string) ([]Todo, error) {
+	if len(receivers) == 0 {
 		return nil, nil
 	}
 	rows, err := s.pool.Query(ctx, `
@@ -1794,10 +1844,11 @@ func (s *Store) RingUnclaimed(ctx context.Context, attached []string) ([]Todo, e
 			JOIN endpoints ep ON ep.id = t.endpoint_id AND ep.state = 'active'
 			WHERE t.state = 'pending' AND t.queue <> 'quarantine'
 			  AND t.ring_attempts < $1
-			  -- Receiver filter (SPEC-0011 REQ "Doorbell Heartbeat"): charging a row whose ring has
-			  -- nowhere to land spends a re-ring the absent consumer will need when it returns, so a
-			  -- row is a candidate only for an instance that has a session attached to its endpoint.
-			  -- The caller holds the registry and feeds this in; empty attached never reaches here.
+			  -- Receiver filter (SPEC-0011 REQ "Doorbell Heartbeat", SPEC-0022 REQ-5 "Held Doorbells"):
+			  -- charging a row whose ring has nowhere to land spends a re-ring the consumer will need
+			  -- when it returns, so a row is a candidate only for an instance that has a session
+			  -- attached to its endpoint AND whose endpoint is effectively in. The caller holds the
+			  -- registry and the presence cache and feeds this in; empty never reaches here.
 			  AND t.endpoint_id = ANY($8::uuid[])
 			  -- Sender gate (SPEC-0011): only a todo whose delivery event exists AND passed
 			  -- per-source verification — or came from a token-trust self-managed webhook,
@@ -1819,12 +1870,19 @@ func (s *Store) RingUnclaimed(ctx context.Context, attached []string) ([]Todo, e
 			    -- Never rung by this mechanism: wait out the first backoff from creation, so a
 			    -- todo whose original doorbell is still in flight is not immediately doubled.
 			    (t.last_ringed_at IS NULL AND t.created_at < now() - $2::interval)
+			    -- A todo marked by a digest (store.MarkDigestRung) has last_ringed_at set while
+			    -- ring_attempts is still 0, so it would fall into the schedule's last step and
+			    -- wait hours for its first ring. Its next ring is the first one: it waits the
+			    -- first step from the digest, as from creation (SPEC-0011 REQ "Doorbell
+			    -- Heartbeat"; SPEC-0022 scenario "Digest does not starve or double-ring a todo").
 			    OR t.last_ringed_at < now() - (
-			      CASE t.ring_attempts
-			        WHEN 1 THEN $3::interval
-			        WHEN 2 THEN $4::interval
-			        WHEN 3 THEN $5::interval
-			        ELSE $6::interval
+			      CASE WHEN t.ring_attempts = 0 THEN $2::interval ELSE (
+			        CASE t.ring_attempts
+			          WHEN 1 THEN $3::interval
+			          WHEN 2 THEN $4::interval
+			          WHEN 3 THEN $5::interval
+			          ELSE $6::interval
+			        END )
 			      END
 			    )
 			  )
@@ -1850,7 +1908,7 @@ func (s *Store) RingUnclaimed(ctx context.Context, attached []string) ([]Todo, e
 		RETURNING `+todoCols,
 		ringMaxAttempts,
 		ringBackoff(1), ringBackoff(2), ringBackoff(3), ringBackoff(4), ringBackoff(5),
-		ringSweepLimit, attached)
+		ringSweepLimit, receivers)
 	if err != nil {
 		return nil, fmt.Errorf("store: ring unclaimed: %w", err)
 	}

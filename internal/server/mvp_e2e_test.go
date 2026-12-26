@@ -53,7 +53,7 @@ func TestMVPRegistrationToDoorbell(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set SWITCHBOARD_TEST_DATABASE_URL to run the MVP end-to-end test")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
 
 	// Package-dedicated database, same provisioning pattern as the other DB-backed suites.
@@ -295,7 +295,8 @@ func TestMVPRegistrationToDoorbell(t *testing.T) {
 func mvpPost(ctx context.Context, url, token, sessionID, body string) (*struct {
 	statusCode int
 	headers    http.Header
-}, error) {
+}, error,
+) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
 	if err != nil {
 		return nil, err

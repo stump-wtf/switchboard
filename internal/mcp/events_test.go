@@ -165,7 +165,8 @@ func TestEventToolsAdvertisedByScope(t *testing.T) {
 		}
 	}
 	sort.Strings(names)
-	want := []string{"get_webhook_event", "list_webhook_events", "replay_webhook_event"}
+	want := []string{"clock_in", "clock_out", "get_webhook_event", "list_webhook_events", "presence",
+		"replay_webhook_event"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("advertised tools = %v, want %v", names, want)
 	}
@@ -178,8 +179,14 @@ func TestEventToolsAdvertisedByScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if len(tools2.Tools) != 1 || tools2.Tools[0].Name != "list_webhook_events" {
-		t.Fatalf("advertised tools = %+v, want exactly list_webhook_events", tools2.Tools)
+	// The three self verbs ride along with every session (SPEC-0022 REQ "Self Verbs Are Unscoped").
+	var names2 []string
+	for _, tool := range tools2.Tools {
+		names2 = append(names2, tool.Name)
+	}
+	sort.Strings(names2)
+	if want := []string{"clock_in", "clock_out", "list_webhook_events", "presence"}; !slices.Equal(names2, want) {
+		t.Fatalf("advertised tools = %v, want %v", names2, want)
 	}
 	callErr(t, ctx, cs2, "get_webhook_event", map[string]any{"id": 1}, "forbidden")
 }

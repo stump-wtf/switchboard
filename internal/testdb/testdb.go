@@ -33,9 +33,13 @@ import (
 const createLockKey int64 = 0x5357425444424352 // "SWBTDBCR", arbitrary but stable
 
 // lockWait bounds how long a package blocks for the create lock. A single CREATE DATABASE takes
-// well under a second on CI, so 90s is a generous ceiling: a wedged creator trips it and the
-// waiter fails fast with a clear error instead of a 10m package timeout.
-const lockWait = 90 * time.Second
+// well under a second on a quiet runner, but `go test ./...` runs every DB-backed package against
+// one Postgres at once, and under that contention the serialized creates queue deep enough to push
+// a waiter past a minute (issue #543's shape, observed on a loaded CI runner: metrics and
+// notifyhook waiters tripped a 90s ceiling while the creator was merely slow, not wedged). 300s
+// survives the deepest observed queue while still bounding a genuinely wedged creator: waiters
+// fail with a clear error well inside the 10m package timeout.
+const lockWait = 300 * time.Second
 
 // Create ensures the named test database exists on the server for baseDSN, serialized across
 // concurrently running test packages. It connects to the server's /postgres maintenance database

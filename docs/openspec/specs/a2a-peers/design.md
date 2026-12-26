@@ -177,6 +177,9 @@ flowchart LR
 - **Registration makes switchboard an outbound client to operator-chosen hosts.** Mitigation: the SSRF
   guard runs at registration and before every dial; HTTPS-only unless `PushAllowHTTP`; no redirects
   followed; the operator CIDR allowlist bounds homelab installs exactly as it does for notify hooks.
+  Card fetches read their own list, `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS`, which falls back to
+  `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` when unset — a list opened for a LAN notify receiver should
+  not silently admit LAN card URLs, and the fallback means no deployment changes on upgrade.
 
 ## Migration Plan
 

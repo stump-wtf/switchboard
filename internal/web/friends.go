@@ -47,10 +47,14 @@ var friendGroupOrder = []struct{ Key, Title string }{
 
 // friendIntentOptions is the add-friend modal's "Requested intents" chip vocabulary: the verbs a
 // remote board can grant on a vended friend endpoint — the SPEC-0007 work-handoff verb (create_for,
-// the primary A2A intent, pre-checked so the no-JS form still submits a valid scope) followed by
-// the SPEC-0006 drain verbs (mirrors drainVerbs in endpoints.go). Governing: SPEC-0010 REQ
-// "Friend-Request Lifecycle" (requested_scope verbs).
-var friendIntentOptions = []string{"create_for", "list_todos", "claim", "complete", "fail"}
+// the primary A2A intent, pre-checked so the no-JS form still submits a valid scope), the SPEC-0018
+// A2A streaming capability token, then the SPEC-0006 drain verbs (mirrors drainVerbs in
+// endpoints.go). Governing: SPEC-0010 REQ "Friend-Request Lifecycle" (requested_scope verbs).
+//
+// @joestump-agent 12/21/2026 - Added "streaming" after create_for: an A2A caller's endpoint is a
+// friend endpoint, so the modal has to be able to request the token the A2A streaming gate reads
+// off ScopeVerbs (#681 review).
+var friendIntentOptions = []string{"create_for", "streaming", "list_todos", "claim", "complete", "fail"}
 
 // friendCard is the render model for one friendship (a single friend edge). Governing: SPEC-0015
 // REQ "Friends View And Approval Flow" (direction, peer, queues, last-seen, revoke per edge).

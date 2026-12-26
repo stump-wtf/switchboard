@@ -1,5 +1,8 @@
 """Exercise the relay against files and an HTTP receiver, including failed delivery."""
+import contextlib
 import gzip
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 RELAY = Path(__file__).with_name("telemetry-relay.py")
@@ -64,13 +68,33 @@ class RelayTests(unittest.TestCase):
         return path
 
     def run_relay(self, *args, **overrides):
+        """Run the relay's real CLI entry point with a fresh module, in this process.
+
+        Each spawn of the script paid a full interpreter start, and on a loaded CI runner one of
+        the many sequential launches overran the subprocess timeout. The entry point, its exit
+        code and its output are exercised unchanged; only the process boundary is gone.
+        """
         env = dict(os.environ, OTLP_SINK_DIR=str(self.sink),
                    TELEMETRY_STATE=str(self.state), TELEMETRY_WEBHOOK_URL=self.url,
                    TELEMETRY_MIN_SEVERITY="ERROR", TELEMETRY_MAX_AGE_SECONDS="0",
                    TELEMETRY_GROUP_SECONDS="0", TELEMETRY_MAX_PER_HOUR="8")
         env.update(overrides)
-        return subprocess.run([sys.executable, str(RELAY), *args], env=env,
-                              capture_output=True, text=True, timeout=10)
+        out, err = io.StringIO(), io.StringIO()
+        umask = os.umask(0o077)  # main() narrows it for --send; restore it afterwards
+        spec = importlib.util.spec_from_file_location("relay_cli", RELAY)
+        relay = importlib.util.module_from_spec(spec)
+        try:
+            # The script reads its configuration at import, so load it under the test's environment.
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, env, clear=True))
+                stack.enter_context(patch.object(sys, "argv", [str(RELAY), *args]))
+                stack.enter_context(contextlib.redirect_stdout(out))
+                stack.enter_context(contextlib.redirect_stderr(err))
+                spec.loader.exec_module(relay)
+                code = relay.main()
+        finally:
+            os.umask(umask)
+        return subprocess.CompletedProcess([str(RELAY), *args], code or 0, out.getvalue(), err.getvalue())
 
     def test_production_policy_skips_history_and_groups_repeats(self):
         old = logs(record(message="old failure")); old["received"] = time.time() - 86400

@@ -1,0 +1,115 @@
+{{define "content"}}
+{{/* Governing: ADR-0059, SPEC-0039 REQ "Peer Registration", REQ "Peer Auth Descriptor" — the
+     Peers view: the registered external A2A agents (each one an endpoint with transport a2a) and
+     the register form. Registering fetches the peer's Agent Card through the SSRF guard and
+     creates agent + endpoint in one transaction, through the SAME path the operator API uses.
+     On success the POST renders the one-time reveal inline: the endpoint's credential and the
+     descriptor's secret, once, never stored and never rendered again. A refusal re-renders the
+     form with the message and every non-secret value preserved. Every peer-supplied string (card
+     name, description, hosts) is escaped by html/template. No JS required. */}}
+{{$f := .PeersPage}}
+<div class="sb-page-head">
+  <div>
+    <h1 class="sb-page-title">peers · external a2a agents</h1>
+    <p class="sb-tagline">registered by agent card · each peer is an endpoint — routes, grants and exclusive delivery apply unchanged</p>
+  </div>
+</div>
+
+{{if $f.Reveal}}
+<div class="sb-card sb-reveal-inline" data-sb-peer-reveal>
+  <section class="sb-reveal" aria-labelledby="sb-peer-reveal-title">
+    <h2 class="sb-modal__title" id="sb-peer-reveal-title">Peer registered</h2>
+    <p class="sb-muted"><strong class="sb-mono">{{$f.Reveal.CardName}}</strong> is registered as <strong class="sb-mono">{{$f.Reveal.Slug}}</strong>.</p>
+    <p class="sb-callout sb-callout--danger">Copy both secrets now — each is shown once. Switchboard stores the descriptor sealed and never shows it again.</p>
+    <span class="sb-label" id="sb-peer-reveal-url-label">MCP endpoint URL</span>
+    <pre class="sb-pre" tabindex="0" aria-labelledby="sb-peer-reveal-url-label">{{$f.Reveal.MCPURL}}</pre>
+    <span class="sb-label" id="sb-peer-reveal-cred-label">Endpoint credential · shown once</span>
+    <pre class="sb-pre" tabindex="0" aria-labelledby="sb-peer-reveal-cred-label">{{$f.Reveal.Token}}</pre>
+    {{if $f.Reveal.AuthSecret}}
+    <span class="sb-label" id="sb-peer-reveal-auth-label">Auth descriptor secret · {{$f.Reveal.AuthScheme}} · shown once</span>
+    <pre class="sb-pre" tabindex="0" aria-labelledby="sb-peer-reveal-auth-label">{{$f.Reveal.AuthSecret}}</pre>
+    {{end}}
+    {{if $f.Reveal.ClientID}}
+    <p class="sb-muted sb-mono">oidc exchange · client <code>{{$f.Reveal.ClientID}}</code> · token endpoint <code>{{$f.Reveal.TokenURL}}</code></p>
+    {{end}}
+    <p class="sb-muted sb-mono">queues: {{range $f.Reveal.Queues}}<code>{{.}}</code> {{end}}· verbs: {{range $f.Reveal.Verbs}}<code>{{.}}</code> {{end}}· transport: <code>{{$f.Reveal.Transport}}</code></p>
+    <div class="sb-vend__foot">
+      <a class="sb-btn" href="/peers/{{$f.Reveal.EndpointID}}">Open the peer</a>
+    </div>
+  </section>
+</div>
+{{end}}
+
+<section class="sb-eps" aria-label="Registered peers" data-sb-peers>
+  {{if .PeerCards}}
+  <ul class="sb-eps__list" role="list">
+    {{range .PeerCards}}
+    <li>
+      <article class="sb-card sb-epcard{{if ne .State "active"}} sb-epcard--revoked{{end}}" data-sb-peer="{{.ID}}">
+        <h2 class="sb-epcard__name"><a href="{{.DetailURL}}">{{.Name}}</a></h2>
+        <p class="sb-muted sb-mono">{{.Slug}} · a2a · {{.State}}</p>
+        {{if .Description}}<p class="sb-epcard__desc">{{.Description}}</p>{{end}}
+        <p class="sb-muted sb-mono">card {{.CardHost}} · work {{.WorkHost}}</p>
+        <p class="sb-muted sb-mono" data-sb-peer-health="{{if .Enabled}}enabled{{else}}disabled{{end}}">{{if .Enabled}}enabled{{else}}disabled · {{.DisabledReason}}{{end}}{{if .FetchedAt}} · card fetched {{.FetchedAt}}{{end}}{{if .LastRefresh}} · {{.LastRefresh}}{{end}}{{if .Relay}} · relay: {{.Relay}}{{end}}</p>
+        <p class="sb-muted sb-mono">credential <code>{{.CredentialPrefix}}…</code> · auth <code>{{.AuthScheme}}</code></p>
+        <div class="sb-fcard__intents">
+          <span class="sb-microlabel">scope</span>
+          <span class="sb-chips">{{range .Queues}}<span class="sb-chip sb-chip--queue">{{.}}</span>{{end}}{{range .Skills}}<span class="sb-chip sb-chip--verb">{{.}}</span>{{end}}</span>
+        </div>
+      </article>
+    </li>
+    {{end}}
+  </ul>
+  {{else if not $f.Reveal}}
+  <p class="sb-muted" data-sb-peers-empty>No peers registered yet. Register one below by its Agent Card URL.</p>
+  {{end}}
+</section>
+
+{{if not $f.Reveal}}
+<section class="sb-wiz sb-quickvend" aria-label="Register a peer" data-sb-peer-register>
+  <h2 class="sb-modal__title">register a peer</h2>
+  <p class="sb-muted">Switchboard fetches the card from a public https URL (private addresses are refused), validates it, and creates the peer's agent and endpoint together.</p>
+  {{if $f.Error}}<p class="sb-callout sb-callout--danger" role="alert" data-sb-peer-error>{{$f.Error}}</p>{{end}}
+  {{if $f.Unavailable}}<p class="sb-callout">Peer registration is unavailable on this instance.</p>{{end}}
+
+  <form class="sb-vend sb-wiz__form" method="post" action="/peers" data-sb-peer-form>
+    <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+    <div class="sb-field">
+      <label for="sb-peer-card-url">Agent card URL</label>
+      <input id="sb-peer-card-url" class="sb-input" name="card_url" value="{{$f.CardURL}}" placeholder="https://peer.example.com/.well-known/agent-card.json" required autocomplete="off">
+      <p class="sb-help">where the peer publishes its A2A Agent Card · fetched once, at registration</p>
+    </div>
+    <div class="sb-field">
+      <label for="sb-peer-name">Name</label>
+      <input id="sb-peer-name" class="sb-input" name="name" value="{{$f.Name}}" placeholder="defaults to the card's name" autocomplete="off">
+    </div>
+    <div class="sb-field">
+      <label for="sb-peer-queues">Queues</label>
+      <input id="sb-peer-queues" class="sb-input" name="queues" value="{{$f.Queues}}" placeholder="inbox, deploys" autocomplete="off">
+      <p class="sb-help">comma-separated · the queues this peer is granted · empty = inbox</p>
+    </div>
+    <fieldset class="sb-field">
+      <legend>Auth descriptor · how switchboard authenticates to the peer</legend>
+      <div class="sb-wiz__choices" role="radiogroup" aria-label="Auth scheme">
+        <label class="sb-wiz__choice"><input type="radio" name="auth_scheme" value="none"{{if eq $f.AuthScheme "none"}} checked{{end}}> none</label>
+        <label class="sb-wiz__choice"><input type="radio" name="auth_scheme" value="bearer"{{if eq $f.AuthScheme "bearer"}} checked{{end}}> bearer token</label>
+        <label class="sb-wiz__choice"><input type="radio" name="auth_scheme" value="api_key"{{if eq $f.AuthScheme "api_key"}} checked{{end}}> api key header</label>
+        <label class="sb-wiz__choice"><input type="radio" name="auth_scheme" value="oidc"{{if eq $f.AuthScheme "oidc"}} checked{{end}}> oidc client credentials</label>
+      </div>
+      <label for="sb-peer-auth-header">API key header</label>
+      <input id="sb-peer-auth-header" class="sb-input" name="auth_header" value="{{$f.AuthHeader}}" placeholder="X-API-Key" autocomplete="off">
+      <label for="sb-peer-auth-client-id">OIDC client id</label>
+      <input id="sb-peer-auth-client-id" class="sb-input" name="auth_client_id" value="{{$f.AuthClientID}}" placeholder="the client-credentials grant's client id" autocomplete="off">
+      <label for="sb-peer-auth-token-url">OIDC token URL</label>
+      <input id="sb-peer-auth-token-url" class="sb-input" name="auth_token_url" value="{{$f.AuthTokenURL}}" placeholder="https://identity.example.com/api/oidc/token" autocomplete="off">
+      <label for="sb-peer-auth-secret">Secret</label>
+      <input id="sb-peer-auth-secret" class="sb-input" name="auth_secret" type="password" autocomplete="off">
+      <p class="sb-help">stored sealed · shown once · applied to every call switchboard makes to the peer · oidc exchanges the client credentials for a fresh token on every use</p>
+    </fieldset>
+    <div class="sb-vend__foot">
+      <button type="submit" class="sb-btn sb-btn--mono"{{if $f.Unavailable}} disabled{{end}} data-sb-peer-submit>Register peer →</button>
+    </div>
+  </form>
+</section>
+{{end}}
+{{end}}

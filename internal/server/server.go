@@ -1,6 +1,8 @@
 // Package server wires the switchboard HTTP surface: webhooks, the human web UI, the vended MCP
 // endpoints (Streamable HTTP; ADR-0017), static assets, and background workers (lease reaper,
 // retention pruner) — one chi router, one PostgreSQL layer.
+//
+// @joestump 12/21/2026 - The peer registrar hands the oidc descriptor's two ends (#679).
 package server
 
 import (
@@ -28,7 +30,9 @@ import (
 	"github.com/stump-wtf/switchboard/internal/metrics"
 	"github.com/stump-wtf/switchboard/internal/notifyhook"
 	"github.com/stump-wtf/switchboard/internal/oauthsrv"
+	"github.com/stump-wtf/switchboard/internal/presence"
 	"github.com/stump-wtf/switchboard/internal/push"
+	"github.com/stump-wtf/switchboard/internal/relay"
 	"github.com/stump-wtf/switchboard/internal/routing"
 	"github.com/stump-wtf/switchboard/internal/store"
 	"github.com/stump-wtf/switchboard/internal/web"
@@ -113,7 +117,20 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// the SPEC-0013 typed event stream. Best-effort by design: the hub drops on full buffers
 	// and PostgreSQL stays authoritative. Governing: SPEC-0012 REQ "Live Updates via SSE",
 	// SPEC-0013 REQ "Live Updates and Toasts".
-	st.SetTodoTransitionHook(webh.PublishTodoTransition)
+	//
+	// The store's TodoTransitionHook is a SINGLE slot, and the web layer's Board fan-out owns it.
+	// The A2A streaming surface (ADR-0021, SPEC-0018) is a SECOND consumer of the very same
+	// committed-transition seam that feeds the Channels doorbell, so it is chained in HERE rather
+	// than given a second transition-detection path: the Board publisher keeps the slot and runs
+	// first, then the A2A hub observes the same transition. One source of truth for "a todo just
+	// changed state" — exactly the design decision SPEC-0018 makes ("Streaming reuses the existing
+	// doorbell commit hook"). Governing: SPEC-0018 REQ "Streaming via SendStreamingMessage and
+	// SubscribeToTask".
+	a2aStreams := a2a.NewStreamHub(log)
+	st.SetTodoTransitionHook(func(verb string, t store.Todo) {
+		webh.PublishTodoTransition(verb, t)
+		a2aStreams.Observe(verb, t)
+	})
 	st.SetEventHook(webh.PublishEventReceived)
 	st.SetEndpointSeenHook(webh.PublishEndpointSeen)
 
@@ -157,9 +174,21 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		log.Warn("notify hooks unavailable", "reason", "SWITCHBOARD_SECRET_ENCRYPTION_KEY is empty",
 			"impact", "create_notify_hook and rotate_notify_hook are refused; a hook secret is never stored in plaintext")
 	}
+	if cfg.A2ACardFetchAllowCIDRs != "" {
+		// Its own list, set or not beside the notify-hook one: same blast radius, same warning. (The
+		// fallback case is warned below, under the notify-hook line that would understate it.)
+		log.Warn("a2a peer card fetch SSRF allowlist is set", "cidrs", cfg.A2ACardFetchAllowCIDRs,
+			"impact", "every tenant can point a peer card URL at these ranges")
+	}
 	if len(hookAllow) > 0 {
 		log.Warn("notify hook SSRF allowlist is set", "cidrs", cfg.NotifyHookAllowCIDRs,
 			"impact", "every tenant can point a notify hook at these ranges")
+		if cfg.A2ACardFetchAllowCIDRs == "" {
+			// The fallback (config.CardFetchAllowCIDRs): say so, because the line above understates
+			// what the list opens once peers exist.
+			log.Warn("a2a peer card fetches use the notify-hook SSRF allowlist",
+				"impact", "every tenant can also point a peer card URL at these ranges; set SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS to split them")
+		}
 	}
 	if cfg.PushAllowHTTP {
 		log.Warn("plain http push and notify hook targets are allowed", "reason", "SWITCHBOARD_PUSH_ALLOW_HTTP=1",
@@ -217,18 +246,37 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if cfg.NotifyHookMax > 0 {
 		wireNotifyHookMetrics(webh, mtr)
 	}
-
+	// The agent-relay trigger and its delivery worker (SPEC-0040 REQ-1, REQ-4) branch at the same
+	// ready hook, beside the dispatcher, and stop on this same lifecycle context. Its sender is the
+	// message/send POST (SPEC-0040 REQ-2), behind the same SSRF guard the notify hooks use.
+	// A delivery failure against a peer is the third card-refresh trigger (SPEC-0039 REQ "Card
+	// Cache and Refresh"): the peer may have moved, and its card is where the new url would be.
+	// peerGuard is also handed to the router, so its registration path refreshes through the
+	// very guard the relay failed against.
+	peerGuard := newPeerGuard(cfg, log)
+	cardRefresher := newPeerRefresher(st, peerGuard, nil, cfg, log)
+	relayTrigger := startRelayWorker(ctx, cfg, relayPoster(cfg.BaseURL, hookValidator, st), st, mtr, log,
+		refreshAfterRelayFailure(cardRefresher, log), cardRefresher)
+	// The A2A push delivery dispatcher (SPEC-0019) rides the store's committed-transition hook,
+	// composed here beside the web SSE hub's own subscription so one committed transition feeds
+	// both consumers through a single transition-detection path. It is started after mtr exists so
+	// its counters land in the process registry, and runs on this same lifecycle context.
+	pushDisp := startPushDispatcher(ctx, cfg, st, webh.PublishTodoTransition, hookValidator, mtr, log)
 	r := newRouter(routerDeps{
-		st:    st,
-		cfg:   cfg,
-		authr: authr,
-		webh:  webh,
-		ing:   ing,
-		mcp:   mcph,
+		st:          st,
+		peerGuard:   peerGuard,
+		peerRefresh: cardRefresher,
+		cfg:         cfg,
+		authr:       authr,
+		webh:        webh,
+		ing:         ing,
+		mcp:         mcph,
 		// The A2A task surface (ADR-0021, SPEC-0018) authenticates against the SAME vended-endpoint
 		// credential the MCP surface uses — *store.Store satisfies both EndpointStore interfaces, so an
-		// A2A call and an MCP call resolve a credential identically.
-		a2a:     a2a.New(st, log),
+		// A2A call and an MCP call resolve a credential identically. Its method handlers are registered
+		// here, at wiring time, over the foundation's stubs. a2aStreams is the committed-transition
+		// fan-out the streaming methods ride (chained into the store hook above).
+		a2a:     newA2ASurface(st, log, cfg, hookValidator, a2aStreams),
 		oauth:   oauthsrv.New(st, cfg.BaseURL, log),
 		friends: newFriendIntake(st, authr, log),
 		metrics: mtr,
@@ -241,7 +289,11 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// passed is flipped to revoked in the store and its live MCP sessions are torn down through the
 	// SAME CloseEndpointSessions path the web UI's revoke uses — expiry IS revocation, not a
 	// parallel lifecycle. Governing: SPEC-0016 REQ "Credential Lifetime", ADR-0019.
-	go reaper(ctx, st, log, mcph.CloseEndpointSessions, mcph.PublishTodoReady, mcph.AttachedEndpoints, reapInterval)
+	//
+	// The sweep's receiver list is Receivers, not AttachedEndpoints: only endpoints with a session
+	// here AND effectively in, so an out endpoint's todos are neither selected nor charged while
+	// its agent is away (SPEC-0022 REQ-5 "Held Doorbells", ADR-0027).
+	go reaper(ctx, st, log, mcph.CloseEndpointSessions, mcph.PublishTodoReady, mcph.Receivers, reapInterval)
 	// Retention pruner: the periodic task SPEC-0004 mandates so events and terminal todos cannot
 	// grow unbounded. Same lifecycle pattern as the reaper — context-managed, exits on shutdown.
 	go pruner(ctx, st, log, pruneInterval)
@@ -264,6 +316,24 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		webh.PublishQueueNudge(queue)
 		nudgeDoorbells(nctx, st, doorbells, mcph.PublishTodoReady, payload, log)
 	})
+	// Endpoint presence (SPEC-0022 REQ-5 "Held Doorbells", ADR-0027): every presence write notifies
+	// endpoint_presence with the endpoint id; this loop refreshes the MCP handler's cached copy for
+	// that endpoint, so an out endpoint on another instance holds its doorbells here within seconds.
+	// The timer is the fallback for a notification this instance never received.
+	//
+	// The payload is a bare endpoint id after a presence write — refresh, then evaluate that
+	// endpoint now — or a claimed transition's broadcast "<id>|<to>|<changed_at>|<reason>", on
+	// which a return also delivers this instance's clock-in digest (presence_evaluator.go).
+	evaluator := newPresenceEvaluator(st, log, onReturn(ctx, mcph, relayTrigger))
+	go listenEndpointPresence(ctx, cfg.DatabaseURL, log, func(nctx context.Context, payload string) {
+		onPresenceNotification(nctx, payload, mcph, evaluator)
+	})
+	go presenceRefresher(ctx, log, func(rctx context.Context) { mcph.RefreshPresence(rctx) }, presenceRefreshInterval)
+	// Presence transition evaluator (SPEC-0022 REQ "Clock-In Digest", ADR-0027): claims the
+	// out-to-in and in-to-out changes nobody triggered — a shift start, an override expiry —
+	// once across instances, by a conditional update of presence_seen. The claimant logs it and,
+	// for a return, sends its digest; the broadcast above tells every other instance to.
+	go runPresenceEvaluator(ctx, evaluator, presence.MinEvaluateInterval)
 
 	srv := &http.Server{Addr: cfg.Addr, Handler: r, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
@@ -278,6 +348,15 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err
 	}
+	// The HTTP surface is down; let the relay worker finish the attempt it is on before the
+	// process goes, so a relay is not cut off mid-dial (SPEC-0040 REQ-4).
+	if relayTrigger != nil {
+		relayTrigger.Stop()
+	}
+	// Let the push dispatcher's workers finish before the process goes (SPEC-0019 REQ
+	// "Concurrency Safety"): Run returns once every worker has exited, joining any attempt in
+	// flight and its bounded backoff wait.
+	<-pushDisp.Stopped()
 	return nil
 }
 
@@ -313,6 +392,15 @@ type routerDeps struct {
 	// deterministic clock on it can assert 429s without racing bucket refill against runner speed
 	// (issue #598). nil keeps the production default.
 	writeRL *rateLimiter
+	// peerGuard overrides the operator API's peer-card SSRF guard (api_a2a_peers.go). A DB suite
+	// installs a validator with an injected resolver to drive the private-address refusal
+	// deterministically; nil keeps the production guard built from cfg.
+	peerGuard *push.Validator
+	// peerFetch overrides the API's card fetcher wholesale (the dial seam); nil builds it on the guard.
+	peerFetch *a2a.CardFetcher
+	// peerRefresh overrides the card refresher wholesale (api_a2a_peers.go). Nil builds it on the
+	// guard, the fetcher and the configured TTL.
+	peerRefresh *a2a.Refresher
 }
 
 // newRouter builds the full switchboard route table. Route grouping is the security baseline:
@@ -452,6 +540,55 @@ func newRouter(d routerDeps) chi.Router {
 	if d.writeRL != nil {
 		api.writeRL = d.writeRL
 	}
+	// The peer-card guard (SPEC-0039 REQ "Peer Registration"): the operator's http opt-in, listen
+	// addresses and the CIDR allowlist that lets a homelab register a peer on a private range.
+	// Run already refuses to start on a malformed list, so a parse failure here (a bare test
+	// router) keeps the guard without the allowlist rather than failing the route table.
+	api.peerGuard = d.peerGuard
+	if api.peerGuard == nil {
+		api.peerGuard = newPeerGuard(d.cfg, d.log)
+	}
+	api.peerFetch = d.peerFetch
+	api.peerRefresh = d.peerRefresh
+	if api.peerRefresh == nil {
+		api.peerRefresh = newPeerRefresher(d.st, api.peerGuard, api.peerFetcher(), d.cfg, d.log)
+	}
+	// The SPEC-0039 peer verbs (mcp/a2a_peers.go) ride the API's own register/list/refresh paths.
+	if d.mcp != nil {
+		d.mcp.SetPeerManager(api.peerManagerFor())
+	}
+	// The board's refresh form and its TTL check ride the API's one refresh path.
+	d.webh.SetPeerRefresher(api.peerRefresh)
+	// The board's register form rides the API's one registration path (web.PeerRegistrar), so
+	// the two surfaces cannot disagree about what a registration is.
+	d.webh.SetPeerRegistrar(func(ctx context.Context, humanID string, req web.PeerRegistrationRequest) (web.PeerRegistrationResult, error) {
+		out, err := api.registerPeer(ctx, humanID, registerPeerIn{
+			CardURL: req.CardURL, Name: req.Name, Queues: req.Queues,
+			Auth: &registerPeerAuthIn{
+				Scheme: req.AuthScheme, Header: req.AuthHeader, Secret: req.AuthSecret,
+				ClientID: req.AuthClientID, TokenURL: req.AuthTokenURL,
+			},
+		})
+		if err != nil {
+			var refused *peerRefusal
+			if errors.As(err, &refused) {
+				return web.PeerRegistrationResult{}, &web.PeerRefusal{Msg: refused.msg}
+			}
+			if errors.Is(err, errPeerUnavailable) {
+				// Already logged by reason; the board answers 503, like the operator API.
+				return web.PeerRegistrationResult{}, web.ErrPeerUnavailable
+			}
+			return web.PeerRegistrationResult{}, err
+		}
+		return web.PeerRegistrationResult{
+			EndpointID: out.Endpoint.ID, Slug: out.Endpoint.Slug, State: out.Endpoint.State,
+			Transport: out.Endpoint.Transport, MCPURL: out.Endpoint.MCPURL, Token: out.Endpoint.Token,
+			Queues: out.Endpoint.Queues, Verbs: out.Endpoint.Verbs, AgentName: out.Agent.Name,
+			CardName: out.Card.Name, CardDesc: out.Card.Description, CardWorkURL: out.Card.URL,
+			AuthScheme: out.AuthScheme, AuthSecret: out.AuthSecret,
+			ClientID: out.ClientID, TokenURL: out.TokenURL,
+		}, nil
+	})
 	r.Mount("/api/v1", api.Routes())
 
 	// Native A2A task RPC surface (ADR-0021; SPEC-0018) mounted per vended endpoint at
@@ -462,6 +599,17 @@ func newRouter(d routerDeps) chi.Router {
 	// own middleware stack. Governing: SPEC-0018 REQ "SendMessage Requires a Vended Endpoint".
 	if d.cfg.A2AEnabled {
 		r.Mount("/a2a", d.a2a.Routes())
+	}
+
+	// The agent relay's callback route (ADR-0060; SPEC-0040 REQ-3): the `POST /relay/{token}` the
+	// relay's push config points a peer at, so its task-state frames close the todo. DELIBERATELY
+	// public in the session sense and not flag-gated, exactly like the relay worker above: its
+	// credential is the unguessable 128-bit per-relay token in the path (ADR-0012's ingest-URL
+	// pattern, as the self-managed webhook's), an unknown token is the router's own 404, and the
+	// per-token throttle, the 256 KiB body bound and the strict frame decode live inside the
+	// package's own middleware. Only POST exists under the mount.
+	if d.st != nil {
+		r.Mount(relay.CallbackMountPath, relayCallback(d.st, d.log).Routes())
 	}
 
 	// A2A friend-request intake (ADR-0010; SPEC-0010). A2A-flag-gated (ADR-0023): hidden unless
@@ -587,6 +735,12 @@ func newRouter(d routerDeps) chi.Router {
 		// (SPEC-0015 REQ "Wizard Interaction Pattern"), like revoke.
 		pr.Get("/endpoints/{id}/hooks/{hookID}/delete", d.webh.DeleteNotifyHookConfirm)
 		pr.Post("/endpoints/{id}/hooks/{hookID}/delete", d.webh.DeleteNotifyHook)
+		// The endpoint card's presence controls (SPEC-0022 REQ-7): clock in/out, clear the override,
+		// and set or clear the shift. Owner-scoped in the store write, CSRF-checked by the group,
+		// and 404 for anything the signed-in human does not own. Governing: ADR-0027 (#469).
+		pr.Post("/endpoints/{id}/presence", d.webh.ClockEndpoint)
+		pr.Post("/endpoints/{id}/presence/clear", d.webh.ClearEndpointPresence)
+		pr.Post("/endpoints/{id}/shift", d.webh.SetEndpointShift)
 		// Friends view + approval flow (SPEC-0015 REQ "Friends View And Approval Flow"; SPEC-0010
 		// approval-is-vend). The handlers 404 until the friending capability is enabled (capability
 		// gating lives in the handler, so the routes stay classified session-gated for the route-table
@@ -623,10 +777,31 @@ func newRouter(d routerDeps) chi.Router {
 		pr.Post("/personas", d.webh.CreatePersona)
 		pr.Post("/personas/{id}", d.webh.UpdatePersona)
 		pr.Post("/personas/{id}/delete", d.webh.DeletePersona)
+		// A2A peers (SPEC-0039 REQ "Peer Registration"): the Peers view, the register form (the
+		// POST is the shared registration path — card fetched through the SSRF guard, agent +
+		// endpoint in one transaction — with its one-time reveal), and the per-peer page. Session-
+		// gated like every other screen; the POST sits in its own group below (body cap, limiter,
+		// CSRF).
+		pr.Get("/peers", d.webh.Peers)
+		pr.Get("/peers/{id}", d.webh.PeerPage)
 		pr.Post("/logout", d.authr.Logout)
 		// Quarantine view (SPEC-0026 REQ-9): the owner's held deliveries. The GET lives here; the
 		// action POSTs are in their own group below with a tighter body cap.
 		pr.Get("/quarantine", d.webh.Quarantine)
+	})
+
+	// The peer register form (SPEC-0039 REQ "Peer Registration"). Its own group so the 64 KiB cap
+	// and the parse run BEFORE RequireCSRF reads the token: an oversized form is a 413, never a
+	// half-parsed form (the quarantine group's pattern). Same session, limiter and CSRF gates.
+	r.Group(func(prr chi.Router) {
+		prr.Use(formLimit(64 << 10))
+		prr.Use(d.authr.RequireHuman)
+		prr.Use(humanRL.postMiddleware)
+		prr.Use(d.authr.RequireCSRF)
+		prr.Post("/peers", d.webh.RegisterPeer)
+		// The peer page's refresh form re-fetches the card through the API's one refresh path (SPEC-0039
+		// REQ "Card Cache and Refresh"): same session + CSRF group, body cap and limiter.
+		prr.Post("/peers/{id}/refresh", d.webh.RefreshPeer)
 	})
 
 	// Quarantine actions (SPEC-0026 REQ-9, REQ-7): release, discard, and trust-this-actor-and-release.
@@ -931,6 +1106,178 @@ func startNotifyDispatcher(ctx context.Context, st notifyDispatchStore, v *push.
 	d := notifyhook.NewDispatcher(notifyhook.Options{Store: st, Validator: v, Log: log, Max: ceiling, Metrics: mtr})
 	st.SetTodoReadyHook(d.Enqueue)
 	st.SetTodoDeadLetteredHook(d.EnqueueDeadLetter)
+	go d.Run(ctx)
+	return d
+}
+
+// relayPoster builds the agent relay's message/send sender: the shared SSRF guard (HTTPS unless
+// PushAllowHTTP, re-validated before every dial), the store that opens each peer's auth descriptor
+// and records what an attempt produced, and switchboard's own base URL, which the per-relay
+// callback URL the peer is given is built from. It is a function of its inputs so a test proves the
+// wiring rather than a sender it built itself. Governing: SPEC-0040 REQ-2, REQ-3.
+// newPeerGuard builds the SSRF guard every peer card fetch and every card's work url go through:
+// the operator's http opt-in, listen addresses, and the card-fetch CIDR allowlist — its own
+// setting, falling back to the notify-hook list so no deployment changes on upgrade
+// (config.CardFetchAllowCIDRs). Run already refuses to start on a malformed list, so a parse
+// failure here (a bare test router) keeps the guard without the allowlist.
+func newPeerGuard(cfg config.Config, log *slog.Logger) *push.Validator {
+	allow, err := push.ParseCIDRList(cfg.CardFetchAllowCIDRs())
+	if err != nil {
+		log.Warn("peer card SSRF allowlist not applied", "err", err)
+	}
+	return push.New(
+		push.WithAllowHTTP(cfg.PushAllowHTTP),
+		push.WithAllowCIDRs(allow...),
+		push.WithOwnListenAddrs(cfg.Addr),
+	)
+}
+
+// newA2ASurface builds the A2A JSON-RPC task surface (ADR-0021, SPEC-0018) and registers its method
+// handlers over the foundation's stubs. The SendMessage handler rides the store's create_for
+// backend with the notify-hook SSRF guard validating any push config the request carries, under the
+// per-endpoint task-creation limiter sized by SWITCHBOARD_A2A_SEND_RPS / SWITCHBOARD_A2A_SEND_BURST.
+// The two streaming handlers (message/stream, tasks/resubscribe) share that limiter and ride the
+// committed-transition fan-out hub (streams), which the server chains into the store's
+// TodoTransitionHook beside the web layer's Board publisher. The four PushNotificationConfig CRUD
+// handlers (SPEC-0019) ride the same store slice and the same guard, each under its own dedicated
+// per-endpoint limiter so a flood of webhook registrations is throttled independently of task
+// creation. The read-and-cancel handlers ride the store's todo primitives directly — the same
+// GetTodo/ListTodosA2A/CancelTodo the MCP surface reads and cancels with — so an A2A task and an
+// MCP todo are one row under one state machine. Governing: SPEC-0018 REQ "SendMessage Requires a
+// Vended Endpoint", REQ "Task-Creation Volume Rate Limiting", REQ "GetTask and ListTasks", REQ
+// "CancelTask Is Idempotent", REQ "Streaming via SendStreamingMessage and SubscribeToTask";
+// SPEC-0019 REQ "PushNotificationConfig CRUD", REQ "Capability Gate".
+func newA2ASurface(st *store.Store, log *slog.Logger, cfg config.Config, pushGuard *push.Validator, streams *a2a.StreamHub) *a2a.Handler {
+	h := a2a.New(st, log)
+	limiter := a2a.NewSendLimiter(cfg.A2ASendLimiterBounds())
+	h.Register(a2a.MethodSendMessage, a2a.NewSendMessageHandler(st, log, pushGuard, limiter))
+	h.Register(a2a.MethodMessageStream, a2a.NewSendStreamingHandler(st, log, pushGuard, limiter, streams))
+	h.Register(a2a.MethodSubscribeToTask, a2a.NewSubscribeToTaskHandler(st, log, streams))
+	push := a2a.NewPushCRUD(st, log, pushGuard, a2a.NewSendLimiter(cfg.A2ASendLimiterBounds()))
+	h.Register(a2a.MethodTaskPushConfigSet, push.Set)
+	h.Register(a2a.MethodTaskPushConfigGet, push.Get)
+	h.Register(a2a.MethodTaskPushConfigList, push.List)
+	h.Register(a2a.MethodTaskPushConfigDelete, push.Delete)
+	h.Register(a2a.MethodGetTask, a2a.NewGetTaskHandler(st))
+	h.Register(a2a.MethodListTasks, a2a.NewListTasksHandler(st))
+	h.Register(a2a.MethodCancelTask, a2a.NewCancelTaskHandler(st))
+	return h
+}
+
+// newPeerRefresher builds the card refresher from the operator's configuration: the same guarded
+// fetch registration uses, the same guard for a refreshed card's work url, and the card TTL
+// (SWITCHBOARD_A2A_PEER_CARD_TTL). Governing: SPEC-0039 REQ "Card Cache and Refresh".
+func newPeerRefresher(st *store.Store, guard *push.Validator, fetch *a2a.CardFetcher, cfg config.Config, log *slog.Logger) *a2a.Refresher {
+	if fetch == nil {
+		fetch = &a2a.CardFetcher{Validator: guard}
+	}
+	return &a2a.Refresher{
+		Fetcher:   fetch,
+		Store:     st,
+		WorkGuard: guard,
+		TTL:       cfg.A2APeerCardTTL,
+		Log:       log,
+	}
+}
+
+// refreshAfterRelayFailure is the relay worker's OnDelivery (relay.Delivery, once per finished
+// relay, after its last attempt): a relay that was NOT delivered re-fetches the peer's card, on the
+// theory that a stale card is a dead peer. It is one fetch per failed relay and nothing feeds back
+// into relay, so a dead peer costs one card fetch per relay it loses and cannot spin. A delivered
+// relay refreshes nothing. The fetch runs off the worker goroutine and off its context, so the
+// worker never waits on a card server, under its own bound. Governing: SPEC-0039 REQ "Card Cache and
+// Refresh".
+func refreshAfterRelayFailure(cardRefresher *a2a.Refresher, log *slog.Logger) func(relay.Delivery) {
+	return func(dl relay.Delivery) {
+		if dl.Delivered || cardRefresher == nil {
+			return
+		}
+		go func(endpointID string) {
+			fctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if _, err := cardRefresher.Refresh(fctx, endpointID, ""); err != nil {
+				log.Warn("a2a peer card refresh after delivery failure", "endpoint_id", endpointID)
+			}
+		}(dl.EndpointID)
+	}
+}
+
+func relayPoster(baseURL string, v *push.Validator, st *store.Store) *relay.Poster {
+	return &relay.Poster{Validator: v, Store: st, CallbackBaseURL: baseURL}
+}
+
+// relayStore is the store surface the relay wiring needs: what the trigger reads and claims
+// through, plus the ready hook it branches at.
+type relayStore interface {
+	relay.TriggerStore
+	AddTodoReadyHook(store.TodoReadyHook)
+}
+
+// startRelayWorker builds the agent-relay trigger and its delivery worker from the operator's
+// configuration, subscribes the trigger to st's ready hook beside the notify-hook dispatcher, and
+// runs it on ctx, returning it. Run calls its Stop at shutdown, which waits for the trigger's
+// staging, the attempt in flight and the worker's queue, so every relay-held claim is settled.
+// A nil sender (no SSRF guard could be built) means nothing can be relayed, so nothing starts,
+// nothing subscribes and no series are created. It is split out of Run so a test drives the real wiring rather than a trigger
+// it built itself. cardRefresher is handed to the trigger so a peer's card is re-fetched when it is
+// past its TTL before the relay dials it (SPEC-0039 "Stale card is re-fetched on use"); nil skips
+// the check. Governing: SPEC-0040 REQ-1, REQ-4, REQ-9.
+func startRelayWorker(ctx context.Context, cfg config.Config, sender relay.Sender, st relayStore, mtr *metrics.Metrics, log *slog.Logger, onDelivery func(relay.Delivery), cardRefresher *a2a.Refresher) *relay.Trigger {
+	if sender == nil {
+		return nil
+	}
+	mtr.InitRelaySeries()
+	w := relay.New(relay.Options{
+		Sender: sender, Log: log, Metrics: mtr, OnDelivery: onDelivery,
+		QueueSize: cfg.RelayQueueSize, Workers: cfg.RelayWorkers, AttemptTimeout: cfg.RelayAttemptTimeout,
+		MaxAttempts: cfg.RelayMaxAttempts,
+	})
+	tr := relay.NewTrigger(relay.TriggerOptions{Store: st, Worker: w, Log: log, Metrics: mtr, StageSize: cfg.RelayQueueSize, CardRefresher: cardRefresher})
+	st.AddTodoReadyHook(tr.OnTodoReady)
+	go tr.Run(ctx)
+	return tr
+}
+
+// pushDispatchStore is the store surface the push dispatcher wiring needs: the dispatcher's
+// config reads plus the committed-transition hook it composes at. *store.Store satisfies it.
+type pushDispatchStore interface {
+	a2a.PushDispatchStore
+	SetTodoTransitionHook(store.TodoTransitionHook)
+}
+
+// startPushDispatcher builds the A2A push delivery dispatcher (SPEC-0019) from the operator's
+// configuration and runs it on ctx, returning it. It composes at the store's committed-
+// transition hook — the single slot every committed transition fires through (todos.go and
+// todos_a2a.go), which the web SSE hub already owns — so one committed transition feeds both
+// consumers through one transition-detection path and there is no polling and no second path.
+// The hook composition wraps the publisher Run passes (the web hub's PublishTodoTransition):
+// the SSE hub fires first, then the dispatcher enqueues, and neither can block the other.
+// The doorbell hook was not the composition point: it fires on creations only and sits behind
+// the doorbellGate's one-minute dedup, which would suppress the claimed/done re-rings a task's
+// push config needs. It counts into mtr and creates the push series at zero, so /metrics shows
+// them from the first scrape. It is split out of Run so a test drives the real wiring rather
+// than a dispatcher it built itself. Governing: SPEC-0019 REQ "Authenticated, Retried Delivery",
+// REQ "Delivery Deduplication", REQ "Concurrency Safety"; design.md "Delivery triggers off the
+// same commit hook as everything else".
+func startPushDispatcher(ctx context.Context, cfg config.Config, st pushDispatchStore, publish store.TodoTransitionHook, v *push.Validator, mtr *metrics.Metrics, log *slog.Logger) *a2a.PushDispatcher {
+	mtr.InitA2APushSeries()
+	d := a2a.NewPushDispatcher(a2a.PushDispatcherOptions{
+		Store:          st,
+		Validator:      v,
+		Log:            log,
+		QueueSize:      cfg.A2APushQueueSize,
+		Workers:        cfg.A2APushWorkers,
+		AttemptTimeout: cfg.A2APushAttemptTimeout,
+		MaxAttempts:    cfg.A2APushMaxAttempts,
+		RatePerMinute:  cfg.A2APushRatePerMinute,
+		Metrics:        mtr,
+	})
+	st.SetTodoTransitionHook(func(verb string, t store.Todo) {
+		if publish != nil {
+			publish(verb, t)
+		}
+		d.Enqueue(verb, t)
+	})
 	go d.Run(ctx)
 	return d
 }
