@@ -603,3 +603,53 @@ func TestStreamCallerDisconnectCleansUp(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestCloseStreamsEndsOpenAndLaterStreams: a server shutdown ends a stream that is open, and one
+// opened after it (a request already past the listener) as soon as it has emitted the task's
+// current state. Neither is sent a final event, because the task has not finished.
+// Governing: SPEC-0018 REQ "Concurrency Safety" (graceful shutdown that unregisters the stream).
+func TestCloseStreamsEndsOpenAndLaterStreams(t *testing.T) {
+	t.Parallel()
+	f := newSendFake()
+	token := vendSend(t, f, "agent-a-11111111", []string{"reviews"}, []string{"create_for", "streaming"})
+	hub := NewStreamHub(discardLog())
+	ts := newStreamServer(t, f, publicGuard(), NewSendLimiter(100, 200), hub)
+	url := ts.URL + "/a2a/agent-a-11111111/"
+	if _, resp := rpcCall(t, url, token, MethodSendMessage, sendParams("msg-1", "reviews", "Fix the failing build")); resp.Error != nil {
+		t.Fatalf("message/send error = %+v, want none", resp.Error)
+	}
+	// rest reads what follows the first frame, failing if the stream does not end.
+	rest := func(name string, resp *http.Response, br *bufio.Reader) {
+		t.Helper()
+		hang := time.AfterFunc(5*time.Second, func() { _ = resp.Body.Close() })
+		defer hang.Stop()
+		tail, err := io.ReadAll(br)
+		if err != nil {
+			t.Errorf("%s stream did not end: %v", name, err)
+		}
+		if len(bytes.TrimSpace(tail)) != 0 {
+			t.Errorf("%s stream sent %q after its first frame, want nothing", name, tail)
+		}
+	}
+
+	open := streamCall(t, url, token, MethodSubscribeToTask, ResubscribeParams{ID: "todo-1"})
+	defer func() { _ = open.Body.Close() }()
+	openBody := bufio.NewReader(open.Body)
+	if fr := readSSEFrame(t, openBody); fr.event != taskEventName {
+		t.Fatalf("first frame = %q, want %q", fr.event, taskEventName)
+	}
+	hub.CloseStreams()
+	hub.CloseStreams() // idempotent
+	rest("open", open, openBody)
+
+	late := streamCall(t, url, token, MethodSubscribeToTask, ResubscribeParams{ID: "todo-1"})
+	defer func() { _ = late.Body.Close() }()
+	lateBody := bufio.NewReader(late.Body)
+	if fr := readSSEFrame(t, lateBody); fr.event != taskEventName {
+		t.Fatalf("late stream's first frame = %q, want %q", fr.event, taskEventName)
+	}
+	rest("late", late, lateBody)
+	if n := hub.SubscriberCount("todo-1"); n != 0 {
+		t.Errorf("subscribers after CloseStreams = %d, want 0", n)
+	}
+}

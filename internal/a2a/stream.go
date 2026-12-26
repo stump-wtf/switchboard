@@ -103,6 +103,11 @@ type StreamHub struct {
 	tasks map[string]*taskStream // task (todo) id -> its subscriber list
 	live  map[string]int         // endpoint id -> currently open stream count
 	log   *slog.Logger
+
+	// done is closed when the server shuts down: every open stream ends, and one opened after it
+	// ends once it has emitted the task's current state.
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // taskStream is the subscriber list for one task, with the generation counter every transition
@@ -124,7 +129,17 @@ func NewStreamHub(log *slog.Logger) *StreamHub {
 		tasks: map[string]*taskStream{},
 		live:  map[string]int{},
 		log:   log,
+		done:  make(chan struct{}),
 	}
+}
+
+// CloseStreams ends every open task stream, for good. http.Server.Shutdown waits for a request
+// without cancelling it, so a stream left open would hold the shutdown until its limit. No final
+// event is sent, because the task has not finished: the caller attaches again with
+// tasks/resubscribe, which starts from the current state. Safe to call more than once.
+// Governing: SPEC-0018 REQ "Concurrency Safety" (graceful shutdown).
+func (h *StreamHub) CloseStreams() {
+	h.closeOnce.Do(func() { close(h.done) })
 }
 
 // Observe is the fan-out entry point, called once per committed transition by the transition hook
@@ -437,6 +452,8 @@ func openTaskStream(w http.ResponseWriter, r *http.Request, ep store.AuthEndpoin
 		select {
 		case <-r.Context().Done():
 			return streamWritten{}, nil // caller disconnected; deferred cleanup unregisters
+		case <-hub.done:
+			return streamWritten{}, nil // the server is shutting down
 		case <-keepAlive.C:
 			if _, err := fmt.Fprint(w, ": keep-alive\n\n"); err != nil {
 				return streamWritten{}, nil

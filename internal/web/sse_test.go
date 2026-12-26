@@ -250,3 +250,27 @@ func TestEventsOverStreamCapReturnsGeneric429(t *testing.T) {
 		t.Fatalf("response leaks internal error detail: %q", rec.Body.String())
 	}
 }
+
+// Governing: SPEC-0012 REQ "Live Updates via SSE" — a stream opened by a request that was already
+// past the listener when the shutdown began ends at once, instead of holding the shutdown open.
+func TestEventsOpenedAfterCloseStreamsEndsAtOnce(t *testing.T) {
+	h := testSSEHandler(3000, time.Hour)
+	h.CloseStreams()
+	h.CloseStreams() // idempotent
+
+	rec := httptest.NewRecorder()
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		h.Events(rec, httptest.NewRequest(http.MethodGet, "/events", nil))
+	}()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream stayed open after CloseStreams")
+	}
+	// The reconnect interval still went out, so the browser knows when to come back.
+	if got := rec.Body.String(); got != "retry: 3000\n\n" {
+		t.Errorf("stream body = %q, want only the retry frame", got)
+	}
+}

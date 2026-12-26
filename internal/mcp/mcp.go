@@ -318,6 +318,11 @@ type Handler struct {
 	wg        sync.WaitGroup
 	done      chan struct{}
 	closeOnce sync.Once
+
+	// streamsDone is closed by CloseStreams, ahead of Close: the notification streams end first,
+	// while the sessions still answer the calls in flight on them.
+	streamsDone      chan struct{}
+	closeStreamsOnce sync.Once
 }
 
 // New builds the MCP surface and starts its idle-session janitor. Callers own the lifecycle and
@@ -344,6 +349,7 @@ func New(st ToolStore, log *slog.Logger) *Handler {
 		digestSeen:    map[string]string{},
 		reconnectRung: map[string]time.Time{},
 		done:          make(chan struct{}),
+		streamsDone:   make(chan struct{}),
 	}
 	if sb, err := routing.NewSandbox(""); err == nil {
 		h.SetRouter(sb)

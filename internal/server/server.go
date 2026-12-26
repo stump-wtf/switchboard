@@ -3,6 +3,8 @@
 // retention pruner) — one chi router, one PostgreSQL layer.
 //
 // @joestump 12/21/2026 - The peer registrar hands the oidc descriptor's two ends (#679).
+//
+// @joestump 12/25/2026 - Run waits for the requests in flight before it returns (shutdown.go).
 package server
 
 import (
@@ -10,6 +12,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -335,21 +338,24 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// for a return, sends its digest; the broadcast above tells every other instance to.
 	go runPresenceEvaluator(ctx, evaluator, presence.MinEvaluateInterval)
 
-	srv := &http.Server{Addr: cfg.Addr, Handler: r, ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-	}()
+	srv := &http.Server{Handler: r, ReadHeaderTimeout: 5 * time.Second}
+	// Every long-lived stream ends when the shutdown begins; left open, any one of them would hold
+	// it for the whole grace (shutdown.go). A new kind of stream needs a line here.
+	srv.RegisterOnShutdown(webh.CloseStreams)
+	srv.RegisterOnShutdown(mcph.CloseStreams)
+	srv.RegisterOnShutdown(a2aStreams.CloseStreams)
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return err
+	}
 
 	log.Info("switchboard listening", "addr", cfg.Addr, "base_url", cfg.BaseURL,
 		"oidc", cfg.OIDCConfigured(), "dev_login", cfg.DevLogin, "metrics", cfg.MetricsToken != "")
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := serve(ctx, srv, ln, shutdownGrace, log); err != nil {
 		return err
 	}
-	// The HTTP surface is down; let the relay worker finish the attempt it is on before the
-	// process goes, so a relay is not cut off mid-dial (SPEC-0040 REQ-4).
+	// The HTTP surface is down and its requests are answered; let the relay worker finish the
+	// attempt it is on before the process goes, so a relay is not cut off mid-dial (SPEC-0040 REQ-4).
 	if relayTrigger != nil {
 		relayTrigger.Stop()
 	}
