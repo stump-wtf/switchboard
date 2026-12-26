@@ -137,8 +137,7 @@ func TestReapExpiredFiresTransitionHook(t *testing.T) {
 	}
 
 	var verbs []string
-	s.SetTodoTransitionHook(func(verb string, _ Todo) { verbs = append(verbs, verb) })
-	defer s.SetTodoTransitionHook(nil)
+	s.AddTodoTransitionHook(func(verb string, _ Todo) { verbs = append(verbs, verb) })
 
 	n, err := s.ReapExpired(ctx)
 	if err != nil || n != 1 {

@@ -27,7 +27,7 @@ import (
 
 // perTargetDeps builds an Ingest over a store instance the TEST also holds. testIngestDeps hides its
 // store, which is fine for row-count asserts but not here: the hook assertions below have to register
-// SetTodoTransitionHook / SetTodoDoorbellHook on the very same *store.Store the receiver writes
+// AddTodoTransitionHook / SetTodoDoorbellHook on the very same *store.Store the receiver writes
 // through, or they would observe nothing and pass vacuously. No legacy endpoint is seeded because
 // every test in this file drives the self-managed receiver (POST /webhooks/w/{token}), which owns its
 // todos through the webhook, not through Config.LegacyEndpointID.
@@ -506,7 +506,7 @@ func TestPerTargetDedupPartialDeliveryFiresHooksOnlyForNewTodos(t *testing.T) {
 	var hookVerbs []string
 	var hookTodos []store.Todo
 	var doorbells []store.Todo
-	st.SetTodoTransitionHook(func(verb string, td store.Todo) {
+	st.AddTodoTransitionHook(func(verb string, td store.Todo) {
 		mu.Lock()
 		defer mu.Unlock()
 		hookVerbs = append(hookVerbs, verb)
@@ -517,7 +517,7 @@ func TestPerTargetDedupPartialDeliveryFiresHooksOnlyForNewTodos(t *testing.T) {
 		defer mu.Unlock()
 		doorbells = append(doorbells, td)
 	})
-	t.Cleanup(func() { st.SetTodoTransitionHook(nil); st.SetTodoDoorbellHook(nil) })
+	t.Cleanup(func() { st.SetTodoDoorbellHook(nil) })
 
 	chA, cancelA := hub.Subscribe(owner.ID, []string{"reviews"})
 	defer cancelA()
