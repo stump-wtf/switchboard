@@ -13,6 +13,28 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-28
+
+A2A support reaches MVP: Switchboard hands a todo to an external A2A agent and closes it from the
+agent's own callback. That work landed over several releases; this one makes the task streams carry
+their updates, adds the authenticated Agent Card, and lets a deploy finish the requests it already
+holds. Nothing here is breaking.
+
+### Added
+
+- **`agent/getExtendedCard` answers with the authenticated, richer Agent Card.** A credential
+  holder can now read the enriched variant of the persona's Agent Card over the A2A surface: the
+  public card's projection (name, description, discovery URL, provider, derived skills) plus the
+  endpoint-specific facts a holder needs to work the surface — the A2A JSON-RPC URL, the queues and
+  verbs the grant carries, the webhook ceiling, and the default lease. A persona-scoped endpoint
+  resolves its persona through the owning human; an agent-level endpoint (or a persona deleted
+  after the vend) falls back to the endpoint's own vended verbs. Unauthenticated callers never
+  reach the handler — bearer auth rejects them with 401 — so the extended fields are
+  credential-gated by construction. The well-known card now advertises
+  `capabilities.streaming: true`, backed by the real SSE surface.
+  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "GetExtendedAgentCard", REQ "Agent Card
+  Advertises Streaming", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
 ### Fixed
 
 - **A2A task streams get their updates.** `message/stream` and `tasks/resubscribe` sent the task's
@@ -21,6 +43,14 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   replaced the one that fed the streams. Every consumer now subscribes beside the others, so one
   committed transition reaches the web board, the streams and the push webhooks.
 
+- **A stop or a deploy no longer cuts off the requests being served.** On SIGTERM the server stopped
+  accepting and exited without waiting for the requests it already held, so each deploy could drop a
+  webhook delivery, an API call or a page mid-answer. It now waits up to 8 seconds for them, inside
+  Docker's default 10-second stop timeout, and closes whatever is still open after that. The
+  long-lived streams (the web UI's `/events`, an MCP session's notification stream and an A2A task
+  stream) are ended cleanly as soon as the stop begins, so an open one does not delay it; clients
+  reconnect as they do after any dropped stream. A deployment that sets its own stop timeout should
+  keep it above 8 seconds.
 
 ## [0.14.0] - 2026-12-26
 
@@ -57,18 +87,7 @@ The A2A task surface grows end to end and endpoint presence lands with clock in/
   omitting the argument is the escape hatch. The event keeps the full body either way: projection
   shrinks what a worker is handed, not what the operator can audit. See
   [ADR-0062](docs/adrs/ADR-0062-payload-projection-is-a-field-selector.md). Closes #585.
-- **`agent/getExtendedCard` answers with the authenticated, richer Agent Card.** A credential
-  holder can now read the enriched variant of the persona's Agent Card over the A2A surface: the
-  public card's projection (name, description, discovery URL, provider, derived skills) plus the
-  endpoint-specific facts a holder needs to work the surface — the A2A JSON-RPC URL, the queues and
-  verbs the grant carries, the webhook ceiling, and the default lease. A persona-scoped endpoint
-  resolves its persona through the owning human; an agent-level endpoint (or a persona deleted
-  after the vend) falls back to the endpoint's own vended verbs. Unauthenticated callers never
-  reach the handler — bearer auth rejects them with 401 — so the extended fields are
-  credential-gated by construction. The well-known card now advertises
-  `capabilities.streaming: true`, backed by the real SSE surface.
-  ([SPEC-0018](docs/openspec/specs/a2a-tasks/spec.md) REQ "GetExtendedAgentCard", REQ "Agent Card
-  Advertises Streaming", [ADR-0021](docs/adrs/ADR-0021-a2a-task-delegation-transport.md)).
+
 - **A2A push-notification configs are manageable over the task surface.** The four
   `tasks/pushNotificationConfig` methods — `set`, `get`, `list`, and `delete` — now run over the
   per-endpoint A2A JSON-RPC surface. `set` registers the webhook switchboard POSTs task updates to
@@ -723,15 +742,6 @@ The A2A task surface grows end to end and endpoint presence lands with clock in/
   one-owner epic. (#439)
 
 ### Fixed
-
-- **A stop or a deploy no longer cuts off the requests being served.** On SIGTERM the server stopped
-  accepting and exited without waiting for the requests it already held, so each deploy could drop a
-  webhook delivery, an API call or a page mid-answer. It now waits up to 8 seconds for them, inside
-  Docker's default 10-second stop timeout, and closes whatever is still open after that. The
-  long-lived streams (the web UI's `/events`, an MCP session's notification stream and an A2A task
-  stream) are ended cleanly as soon as the stop begins, so an open one does not delay it; clients
-  reconnect as they do after any dropped stream. A deployment that sets its own stop timeout should
-  keep it above 8 seconds.
 
 - **The 1.0 relay message carries the work item in a single text part.** kagent's harness runtime
   accepts exactly one user text part, so the relay's two-part message (a summary text part plus a
