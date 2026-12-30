@@ -38,6 +38,10 @@ state machine. See
 > never comes. A peer with no room is `busy`, which is neither a failure of the peer nor an attempt at
 > the todo. REQ-1, REQ-2, REQ-4, REQ-5 and REQ-7 carry the change.
 
+> **Amended 2026-12-29, disabled peers are tried again** (issue #705). REQ-5 allowed only a manual
+> re-enable, so a peer that recovered stayed off until somebody noticed. The limit is now an operator
+> setting, and a delivered trial enables the peer.
+
 The queue stays the ledger. A relay that is never configured, fails, times out, or is disabled loses
 nothing: the todo is `pending` and `claim_next` returns it. Terms:
 
@@ -271,13 +275,23 @@ the ADR-0013 contract.
 Each peer MUST record `last_relay_at`, `last_status` (the HTTP status, or null for a network error),
 `last_error` (a short classified reason such as `timeout`, `tls`, `rejected_ssrf`, or `card_404`,
 never response body text), and `consecutive_failures` (failed relays in a row). A delivered relay MUST
-reset `consecutive_failures` to 0. A `busy` relay (REQ-4) MUST change none of these: the peer is up. When it reaches 10, the peer MUST be disabled with
+reset `consecutive_failures` to 0. A `busy` relay (REQ-4) MUST change none of these: the peer is up. When it reaches the operator's limit
+(`SWITCHBOARD_RELAY_DISABLE_AFTER`, default 10), the peer MUST be disabled with
 `disabled_reason = "consecutive_failures"` and a warning logged; a disabled peer's todos stay
 `pending` and claimable by pull.
 
-A disabled peer MUST be re-enabled only by a successful manual action — `refresh_a2a_peer` or an
-operator edit (SPEC-0039) — never automatically. `list_a2a_peers` MUST show each peer's relay health
-and disabled state.
+**Trials.** A disabled peer MUST be tried again without a human. `SWITCHBOARD_RELAY_TRIAL_AFTER`
+(default 5 minutes) after it was disabled, one of its waiting todos MUST be relayed to it, sent by one
+instance; the wait doubles with each trial, to at most the longer of 1 hour and that setting. A todo not
+yet tried goes before one an earlier trial put off. A trial that is delivered, or that the peer answers
+`busy`, MUST enable the peer, clear its run of failures and make every push-eligible todo waiting for it
+due under REQ-4, including those that arrived while it was disabled. Any other outcome leaves it
+disabled. A failure of a relay that was under way when the peer was disabled MUST NOT lengthen the wait.
+
+A successful manual action — `refresh_a2a_peer` or an operator edit (SPEC-0039) — MUST enable the peer
+at once, with the same effect on its waiting todos. An `operator` disable, should one be added, MUST NOT
+be lifted by a trial. `list_a2a_peers` MUST show each peer's relay health, its disabled state and, while
+it is disabled, when it is next tried.
 
 #### Scenario: Dead peer is disabled
 
@@ -285,6 +299,13 @@ and disabled state.
 - **WHEN** an 11th todo becomes ready
 - **THEN** no relay is sent, and `list_a2a_peers` shows `enabled = false` with
   `disabled_reason = "consecutive_failures"`
+
+#### Scenario: A disabled peer comes back by itself
+
+- **GIVEN** a disabled peer with three waiting todos, whose receiver is up again
+- **WHEN** its trial is due
+- **THEN** one relay is sent; once it is delivered the peer shows `enabled = true`, and the other two
+  todos are relayed
 
 ### REQ-6: Presence
 

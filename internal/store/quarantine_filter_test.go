@@ -228,6 +228,34 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			}
 			return unchanged(t, f, id, "quarantine/pending/")
 		},
+		"PeerTrials": func(t *testing.T) error {
+			id := f.seedHeld(t, "pending")
+			var was string
+			if err := s.pool.QueryRow(ctx, `SELECT transport FROM endpoints WHERE id = $1`, ep).Scan(&was); err != nil {
+				return err
+			}
+			if _, err := s.pool.Exec(ctx, `UPDATE endpoints SET transport = $2 WHERE id = $1`, ep, TransportA2A); err != nil {
+				return err
+			}
+			if _, err := s.pool.Exec(ctx, `INSERT INTO a2a_peer_relay_health (endpoint_id, disabled_reason, disabled_at, next_trial_at)
+				VALUES ($1, 'consecutive_failures', now(), now())`, ep); err != nil {
+				return err
+			}
+			defer func() {
+				_, _ = s.pool.Exec(ctx, `DELETE FROM a2a_peer_relay_health WHERE endpoint_id = $1`, ep)
+				_, _ = s.pool.Exec(ctx, `UPDATE endpoints SET transport = $2 WHERE id = $1`, ep, was)
+			}()
+			got, err := s.PeerTrials(ctx)
+			if err != nil {
+				return err
+			}
+			for _, d := range got {
+				if d.ID == id {
+					return fmt.Errorf("PeerTrials handed out the held todo")
+				}
+			}
+			return unchanged(t, f, id, "quarantine/pending/")
+		},
 		"TodoAttempts": func(t *testing.T) error {
 			// The agent-facing attempt history: a held item's id must not resolve for its endpoint.
 			id := f.seedHeld(t, "pending")

@@ -75,17 +75,25 @@ func TestRecordRelayOutcomeDisablesThePeerAtTenFailures(t *testing.T) {
 	if _, just, err = s.RecordRelayOutcome(ctx, failedRelay(ep, "network", 0)); err != nil || just {
 		t.Fatalf("eleventh failure reported a second disable: just %v err %v", just, err)
 	}
-	// A delivered relay resets the run and NEVER lifts the disable.
+	// A delivery shows the peer is back: the run and the disable are both cleared, and it says so.
 	if health, just, err = s.RecordRelayOutcome(ctx, RelayOutcome{EndpointID: ep, Delivered: true}); err != nil || just ||
-		health.ConsecutiveFailures != 0 || health.LastError != "" ||
-		health.DisabledReason != PeerDisabledConsecutiveFailures {
-		t.Fatalf("a delivery re-enabled the peer: health %+v just %v err %v", health, just, err)
+		health.ConsecutiveFailures != 0 || health.LastError != "" || !health.Reenabled ||
+		health.DisabledReason != "" || health.DisabledAt != nil || health.NextTrialAt != nil {
+		t.Fatalf("after a delivery to a disabled peer: health %+v just %v err %v", health, just, err)
 	}
-	if _, err := s.RelayPeer(ctx, ep); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("a delivery re-enabled a disabled peer: %v", err)
+	if _, err := s.RelayPeer(ctx, ep); err != nil {
+		t.Fatalf("a peer enabled by a delivery is not a relay target: %v", err)
+	}
+	if health, _, err = s.RecordRelayOutcome(ctx, RelayOutcome{EndpointID: ep, Delivered: true}); err != nil || health.Reenabled {
+		t.Fatalf("a delivery to an enabled peer reported a re-enable: %+v, %v", health, err)
 	}
 
-	// The manual re-enable is the only thing that lifts it.
+	// The manual re-enable lifts it without waiting for a trial.
+	for i := 0; i < PeerRelayFailureThreshold; i++ {
+		if _, _, err := s.RecordRelayOutcome(ctx, failedRelay(ep, "network", 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := s.ReenableA2APeerRelay(ctx, ep); err != nil {
 		t.Fatalf("re-enable: %v", err)
 	}

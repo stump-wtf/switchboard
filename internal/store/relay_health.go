@@ -22,7 +22,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// PeerRelayFailureThreshold is how many relays may fail in a row before the peer is disabled.
+// PeerRelayFailureThreshold is how many relays may fail in a row before the peer is disabled, unless
+// the operator set another number (WithPeerDisable).
 const PeerRelayFailureThreshold = 10
 
 // PeerDisabledConsecutiveFailures is the disabled_reason the relay sets at the threshold.
@@ -45,6 +46,10 @@ type RelayHealth struct {
 	DisabledReason string
 	// DisabledAt is when the relay disabled the peer; nil when it did not.
 	DisabledAt *time.Time
+	// NextTrialAt is when a disabled peer is next tried; nil while it is enabled.
+	NextTrialAt *time.Time
+	// Reenabled is set only on the answer of a RecordRelayOutcome that lifted the disable.
+	Reenabled bool
 }
 
 // RelayOutcome is what one finished relay reports for its peer (relay.Delivery).
@@ -71,9 +76,10 @@ var relayErrorClasses = map[string]bool{
 
 // RecordRelayOutcome writes one finished relay's outcome for its peer endpoint, in one statement.
 // A delivered relay resets the failure run; a failed one adds to it, and the statement that takes
-// the run to PeerRelayFailureThreshold sets disabled_reason and returns JustDisabled = true — once,
-// however many relays finish at once. The disable is never lifted here: a delivery leaves the
-// reason as it is (a disabled peer is not relayed to, so this is a race at most).
+// the run to the failure limit sets disabled_reason and returns JustDisabled = true — once,
+// however many relays finish at once. A delivery to a disabled peer (its trial, or a relay that was
+// under way when it was disabled) lifts the disable, reports health.Reenabled and makes the peer's
+// waiting todos due; a failure of a disabled peer leaves its next trial where PeerTrials put it.
 //
 // The returned RelayHealth is the row as this write left it. An endpoint that is not an a2a peer
 // is ErrNotFound and nothing is written.
@@ -103,33 +109,52 @@ func (s *Store) RecordRelayOutcome(ctx context.Context, o RelayOutcome) (health 
 	// now(), and a later failure on the just-disabled peer would then read as a second disable
 	// (seen once in 30 runs of the race test). Each write's stamp is therefore strictly later than
 	// the one already on the row, which makes it unique by construction on every instance's clock.
+	first, _ := s.peerTrialWaits()
 	row := s.pool.QueryRow(ctx, `
 		WITH peer AS (
 			SELECT e.id FROM endpoints e WHERE e.id = $1 AND e.transport = $2
+		), was AS (
+			SELECT endpoint_id FROM a2a_peer_relay_health WHERE endpoint_id = $1 AND disabled_reason = $7::text
 		), written AS (
 			INSERT INTO a2a_peer_relay_health AS h
-				(endpoint_id, last_relay_at, last_status, last_error, consecutive_failures)
-			SELECT p.id, now(), $4::integer, $5::text, CASE WHEN $3 THEN 0 ELSE 1 END
+				(endpoint_id, last_relay_at, last_status, last_error, consecutive_failures,
+				 disabled_reason, disabled_at, next_trial_at)
+			SELECT p.id, now(), $4::integer, $5::text, CASE WHEN $3 THEN 0 ELSE 1 END,
+				-- A limit of 1 is reached by a peer's very first relay.
+				CASE WHEN NOT $3 AND $6 <= 1 THEN $7::text END,
+				CASE WHEN NOT $3 AND $6 <= 1 THEN now() END,
+				CASE WHEN NOT $3 AND $6 <= 1 THEN now() + make_interval(secs => $8::float8) END
 			FROM peer p
 			ON CONFLICT (endpoint_id) DO UPDATE
 			SET last_relay_at = GREATEST(EXCLUDED.last_relay_at, h.last_relay_at + interval '1 microsecond'),
 			    last_status = EXCLUDED.last_status,
 			    last_error = EXCLUDED.last_error,
 			    consecutive_failures = CASE WHEN $3 THEN 0 ELSE h.consecutive_failures + 1 END,
-			    -- A failure that takes the run to the threshold disables; a delivery never lifts it.
-			    disabled_reason = CASE WHEN NOT $3 AND h.consecutive_failures + 1 >= $6
-			        THEN $7::text ELSE h.disabled_reason END,
-			    disabled_at = CASE WHEN NOT $3 AND h.consecutive_failures + 1 >= $6
+			    -- A failure that takes the run to the limit disables; a delivery lifts that disable.
+			    disabled_reason = CASE WHEN $3 THEN NULLIF(h.disabled_reason, $7::text)
+			        WHEN h.consecutive_failures + 1 >= $6 THEN $7::text ELSE h.disabled_reason END,
+			    -- PeerTrials counts the trials: relays under way when the peer was disabled fail too.
+			    trials = CASE WHEN $3 THEN 0 ELSE h.trials END,
+			    next_trial_at = CASE WHEN $3 THEN NULL
+			        WHEN h.disabled_reason IS NOT NULL THEN h.next_trial_at
+			        WHEN h.consecutive_failures + 1 >= $6 THEN now() + make_interval(secs => $8::float8)
+			        ELSE NULL END,
+			    disabled_at = CASE WHEN $3 AND h.disabled_reason = $7::text THEN NULL
+			        WHEN NOT $3 AND h.consecutive_failures + 1 >= $6
 			        THEN COALESCE(h.disabled_at, GREATEST(EXCLUDED.last_relay_at, h.last_relay_at + interval '1 microsecond'))
 			        ELSE h.disabled_at END
 			RETURNING h.endpoint_id, h.last_relay_at, h.last_status, h.last_error, h.consecutive_failures,
-				h.disabled_reason, h.disabled_at
+				h.disabled_reason, h.disabled_at, h.next_trial_at
+		), lifted AS (
+			SELECT w.endpoint_id FROM written w JOIN was ON was.endpoint_id = w.endpoint_id WHERE w.disabled_reason IS NULL
+		), woken AS (
+			`+wakeWaiting+`
 		)
 		SELECT w.last_relay_at, w.last_status, COALESCE(w.last_error, ''), w.consecutive_failures,
-			COALESCE(w.disabled_reason, ''), w.disabled_at,
+			COALESCE(w.disabled_reason, ''), w.disabled_at, w.next_trial_at, EXISTS (SELECT 1 FROM lifted),
 			w.disabled_at IS NOT NULL AND w.disabled_at = w.last_relay_at
 		FROM written w`, o.EndpointID, TransportA2A, o.Delivered, status, class,
-		PeerRelayFailureThreshold, PeerDisabledConsecutiveFailures)
+		s.peerFailures(), PeerDisabledConsecutiveFailures, first)
 	health, err = scanRelayHealth(row, &justDisabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RelayHealth{}, false, ErrNotFound
@@ -140,10 +165,10 @@ func (s *Store) RecordRelayOutcome(ctx context.Context, o RelayOutcome) (health 
 	return health, justDisabled, nil
 }
 
-// scanRelayHealth reads one health row: the six columns and whether that write disabled the peer.
+// scanRelayHealth reads one health row: the columns and whether that write disabled the peer.
 func scanRelayHealth(row pgx.Row, justDisabled *bool) (RelayHealth, error) {
 	var h RelayHealth
-	err := row.Scan(&h.LastRelayAt, &h.LastStatus, &h.LastError, &h.ConsecutiveFailures, &h.DisabledReason, &h.DisabledAt, justDisabled)
+	err := row.Scan(&h.LastRelayAt, &h.LastStatus, &h.LastError, &h.ConsecutiveFailures, &h.DisabledReason, &h.DisabledAt, &h.NextTrialAt, &h.Reenabled, justDisabled)
 	return h, err
 }
 
@@ -156,7 +181,7 @@ func (s *Store) RelayHealthFor(ctx context.Context, endpointID string) (RelayHea
 	}
 	h, err := scanRelayHealth(s.pool.QueryRow(ctx, `
 		SELECT h.last_relay_at, h.last_status, COALESCE(h.last_error, ''), h.consecutive_failures,
-			COALESCE(h.disabled_reason, ''), h.disabled_at, false
+			COALESCE(h.disabled_reason, ''), h.disabled_at, h.next_trial_at, false, false
 		FROM a2a_peer_relay_health h
 		WHERE h.endpoint_id = $1 AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = h.endpoint_id AND e.transport = $2)`,
 		endpointID, TransportA2A), new(bool))
@@ -186,16 +211,22 @@ func (s *Store) ReenableA2APeerRelay(ctx context.Context, endpointID string) err
 	if !isUUID(endpointID) {
 		return ErrNotFound
 	}
-	ct, err := s.pool.Exec(ctx, `
-		UPDATE a2a_peer_relay_health h
-		SET disabled_reason = NULL, disabled_at = NULL, consecutive_failures = 0
+	var lifted int
+	err := s.pool.QueryRow(ctx, `
+		WITH lifted AS (UPDATE a2a_peer_relay_health h
+		SET disabled_reason = NULL, disabled_at = NULL, consecutive_failures = 0, trials = 0, next_trial_at = NULL
 		WHERE h.endpoint_id = $1 AND h.disabled_reason = $2
-			AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = h.endpoint_id AND e.transport = $3)`,
-		endpointID, PeerDisabledConsecutiveFailures, TransportA2A)
+			AND EXISTS (SELECT 1 FROM endpoints e WHERE e.id = h.endpoint_id AND e.transport = $3)
+		RETURNING h.endpoint_id
+		), woken AS (
+			`+wakeWaiting+`
+		)
+		SELECT count(*) FROM lifted`,
+		endpointID, PeerDisabledConsecutiveFailures, TransportA2A).Scan(&lifted)
 	if err != nil {
 		return fmt.Errorf("store: re-enable peer relay for endpoint %s: %w", endpointID, err)
 	}
-	if ct.RowsAffected() == 0 {
+	if lifted == 0 {
 		// Not disabled by the relay. Only "not a peer" is an error, and RelayHealthFor says so.
 		if _, err := s.RelayHealthFor(ctx, endpointID); err != nil {
 			return err

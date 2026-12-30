@@ -352,12 +352,13 @@ func TestProviderReadAllowedOrigins(t *testing.T) {
 // honoured, and a malformed, non-positive or over-budget value fails startup rather than silently
 // applying the default to a typo. The attempt budget cannot be raised past the spec's three.
 func TestRelayConfig(t *testing.T) {
-	for _, k := range []string{"SWITCHBOARD_RELAY_QUEUE_SIZE", "SWITCHBOARD_RELAY_WORKERS", "SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "SWITCHBOARD_RELAY_MAX_ATTEMPTS"} {
+	for _, k := range []string{"SWITCHBOARD_RELAY_QUEUE_SIZE", "SWITCHBOARD_RELAY_WORKERS", "SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "SWITCHBOARD_RELAY_MAX_ATTEMPTS", "SWITCHBOARD_RELAY_DISABLE_AFTER", "SWITCHBOARD_RELAY_TRIAL_AFTER"} {
 		t.Setenv(k, "")
 	}
 	def := FromEnv()
 	if def.RelayQueueSize != DefaultRelayQueueSize || def.RelayWorkers != DefaultRelayWorkers ||
-		def.RelayAttemptTimeout != DefaultRelayAttemptTimeout || def.RelayMaxAttempts != DefaultRelayMaxAttempts {
+		def.RelayAttemptTimeout != DefaultRelayAttemptTimeout || def.RelayMaxAttempts != DefaultRelayMaxAttempts ||
+		def.RelayDisableAfter != DefaultRelayDisableAfter || def.RelayTrialAfter != DefaultRelayTrialAfter {
 		t.Fatalf("defaults = %d %d %s %d", def.RelayQueueSize, def.RelayWorkers, def.RelayAttemptTimeout, def.RelayMaxAttempts)
 	}
 	for _, tc := range map[string]struct{ env, val string }{
@@ -365,6 +366,8 @@ func TestRelayConfig(t *testing.T) {
 		"workers":    {"SWITCHBOARD_RELAY_WORKERS", "3"},
 		"timeout":    {"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "10s"},
 		"attempts":   {"SWITCHBOARD_RELAY_MAX_ATTEMPTS", "1"},
+		"disable":    {"SWITCHBOARD_RELAY_DISABLE_AFTER", "25"},
+		"trial":      {"SWITCHBOARD_RELAY_TRIAL_AFTER", "2m"},
 	} {
 		t.Setenv(tc.env, tc.val)
 		cfg := FromEnv()
@@ -380,6 +383,8 @@ func TestRelayConfig(t *testing.T) {
 		"bad duration":  {"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT", "5"},
 		"over budget":   {"SWITCHBOARD_RELAY_MAX_ATTEMPTS", "4"},
 		"zero attempts": {"SWITCHBOARD_RELAY_MAX_ATTEMPTS", "0"},
+		"zero disable":  {"SWITCHBOARD_RELAY_DISABLE_AFTER", "0"},
+		"bad trial":     {"SWITCHBOARD_RELAY_TRIAL_AFTER", "5"},
 	} {
 		t.Setenv(tc.env, tc.val)
 		err := FromEnv().Validate()

@@ -59,8 +59,17 @@ type RelayPeer struct {
 //
 // A peer the relay disabled (SPEC-0040 REQ-5, a2a_peer_relay_health) is ErrNotFound here too, so
 // the trigger neither claims nor sends for it: nothing is relayed to a disabled peer, and its
-// todos stay pending and claimable. The disable is lifted only by ReenableA2APeerRelay.
+// todos stay pending and claimable. A delivered trial (relay_trial.go) or ReenableA2APeerRelay lifts it.
 func (s *Store) RelayPeer(ctx context.Context, endpointID string) (RelayPeer, error) {
+	return s.relayPeer(ctx, endpointID, false)
+}
+
+// RelayPeerForTrial is RelayPeer for the one relay that finds out whether a disabled peer is back.
+func (s *Store) RelayPeerForTrial(ctx context.Context, endpointID string) (RelayPeer, error) {
+	return s.relayPeer(ctx, endpointID, true)
+}
+
+func (s *Store) relayPeer(ctx context.Context, endpointID string, trial bool) (RelayPeer, error) {
 	if !isUUID(endpointID) {
 		return RelayPeer{}, ErrNotFound
 	}
@@ -78,8 +87,8 @@ func (s *Store) RelayPeer(ctx context.Context, endpointID string) (RelayPeer, er
 		WHERE e.id = $1 AND e.transport = $2 AND e.state = 'active'
 			AND (e.expires_at IS NULL OR e.expires_at > now())
 			AND NOT EXISTS (SELECT 1 FROM a2a_peer_relay_health h
-				WHERE h.endpoint_id = e.id AND h.disabled_reason IS NOT NULL)`,
-		endpointID, TransportA2A,
+				WHERE h.endpoint_id = e.id AND h.disabled_reason IS NOT NULL AND NOT $3::boolean)`,
+		endpointID, TransportA2A, trial,
 	).Scan(&p.AgentID, &p.URL, &p.ProtocolVersion, &p.Tenant, &p.DefaultLeaseTTLSeconds, &p.IgnorePresence, &p.Presence.Shift,
 		&p.Presence.Override, &p.Presence.OverrideUntil, &p.Presence.OverrideSetAt, &p.Presence.OverrideBy,
 		&p.Presence.Seen, &p.Presence.ChangedAt, &p.Presence.ChangedBy)

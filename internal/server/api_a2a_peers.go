@@ -370,6 +370,7 @@ func peerFromAPI(o peerOut) mcp.Peer {
 	p.Relay = mcp.PeerRelayHealth{
 		LastRelayAt: o.Relay.LastRelayAt, LastStatus: o.Relay.LastStatus, LastError: o.Relay.LastError,
 		ConsecutiveFailures: o.Relay.ConsecutiveFailures, DisabledAt: o.Relay.DisabledAt,
+		NextTrialAt: o.Relay.NextTrialAt,
 	}
 	return p
 }
@@ -436,7 +437,7 @@ type peerOut struct {
 	// Enabled: the peer can take delivery — its endpoint is active, its card projects a work
 	// url, and the relay has not disabled it. DisabledReason says why not (SPEC-0039 REQ "Peer
 	// Health and Visibility", SPEC-0040 REQ-5): null when enabled, else "consecutive_failures"
-	// (ten relays failed in a row; a successful refresh re-enables), which outranks the
+	// (too many relays failed in a row; a delivered trial or a successful refresh re-enables), which outranks the
 	// provisional "revoked" (the endpoint was revoked), "card_missing" or "card_invalid".
 	Enabled        bool    `json:"enabled"`
 	DisabledReason *string `json:"disabled_reason"`
@@ -462,6 +463,8 @@ type peerRelayHealthOut struct {
 	LastError           string  `json:"last_error,omitempty"`
 	ConsecutiveFailures int     `json:"consecutive_failures"`
 	DisabledAt          *string `json:"disabled_at,omitempty"`
+	// NextTrialAt is when a disabled peer is next tried.
+	NextTrialAt *string `json:"next_trial_at,omitempty"`
 }
 
 // peerRefreshOut is a refresh outcome: "ok" replaced the card, "failed" kept it.
@@ -622,6 +625,10 @@ func peerRelayHealthFrom(h store.RelayHealth) peerRelayHealthOut {
 	if h.DisabledAt != nil {
 		at := h.DisabledAt.UTC().Format(time.RFC3339)
 		out.DisabledAt = &at
+	}
+	if h.NextTrialAt != nil {
+		at := h.NextTrialAt.UTC().Format(time.RFC3339)
+		out.NextTrialAt = &at
 	}
 	return out
 }

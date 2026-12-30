@@ -72,7 +72,7 @@ func TestTriggerDefersABusyPeerWithoutAStrike(t *testing.T) {
 			h.waitReleases(t, 1)
 			h.st.mu.Lock()
 			defer h.st.mu.Unlock()
-			if len(h.st.outcomes) != 0 || !h.st.backoffs[0] || len(h.sent) != answer.sends {
+			if len(h.st.outcomes) != 0 || !h.st.backoffs[0] || len(h.sent) != answer.sends || len(h.st.enabled) != 1 {
 				t.Fatalf("outcomes %v backoffs %v sends %d, want none, [true], %d", h.st.outcomes, h.st.backoffs, len(h.sent), answer.sends)
 			}
 			if h.m.get(h.m.relays, OutcomeBusy) != 1 || h.m.get(h.m.relays, OutcomeFailed) != 0 {

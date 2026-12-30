@@ -182,12 +182,18 @@ type Config struct {
 	// RelayMaxAttempts is the attempt budget of one relay: 1 to relay.MaxAttemptsCeiling, so the
 	// spec's "at most 3" holds for any operator. Unset means relay.MaxAttempts.
 	// (SWITCHBOARD_RELAY_MAX_ATTEMPTS)
+	// RelayDisableAfter is how many relays to one A2A peer may fail in a row before it is disabled.
+	// Unset means DefaultRelayDisableAfter. (SWITCHBOARD_RELAY_DISABLE_AFTER)
+	// RelayTrialAfter is how long a disabled peer waits before one relay tries it again; the wait
+	// doubles per failed trial. Unset means DefaultRelayTrialAfter. (SWITCHBOARD_RELAY_TRIAL_AFTER)
 	// A malformed value in any of them fails startup (Validate); a zero value means the default.
 	// Governing: SPEC-0040 REQ-4 (delivery is best-effort), REQ-9 (worker lifecycle).
 	RelayQueueSize      int
 	RelayWorkers        int
 	RelayAttemptTimeout time.Duration
 	RelayMaxAttempts    int
+	RelayDisableAfter   int
+	RelayTrialAfter     time.Duration
 	// relayRaw keeps the env values so Validate names the offending variable.
 	relayRaw map[string]string
 
@@ -258,6 +264,9 @@ const (
 	// DefaultA2APeerCardTTL is how stale a peer's cached card may be before the next use re-fetches it.
 	DefaultA2APeerCardTTL   = 24 * time.Hour
 	DefaultRelayMaxAttempts = 3
+	// A peer's disable limit and the wait before it is tried again (SPEC-0040 REQ-5).
+	DefaultRelayDisableAfter = 10
+	DefaultRelayTrialAfter   = 5 * time.Minute
 )
 
 // Default A2A push-notification delivery values (SPEC-0019 REQ "Authenticated, Retried
@@ -307,6 +316,8 @@ func FromEnv() Config {
 		"SWITCHBOARD_RELAY_WORKERS":            strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_WORKERS")),
 		"SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT":    strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT")),
 		"SWITCHBOARD_RELAY_MAX_ATTEMPTS":       strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_MAX_ATTEMPTS")),
+		"SWITCHBOARD_RELAY_DISABLE_AFTER":      strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_DISABLE_AFTER")),
+		"SWITCHBOARD_RELAY_TRIAL_AFTER":        strings.TrimSpace(os.Getenv("SWITCHBOARD_RELAY_TRIAL_AFTER")),
 		"SWITCHBOARD_A2A_PEER_CARD_TTL":        strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_PEER_CARD_TTL")),
 		"SWITCHBOARD_A2A_SEND_RPS":             strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_SEND_RPS")),
 		"SWITCHBOARD_A2A_SEND_BURST":           strings.TrimSpace(os.Getenv("SWITCHBOARD_A2A_SEND_BURST")),
@@ -367,6 +378,8 @@ func FromEnv() Config {
 		RelayWorkers:               parsePositiveInt(envRaw["SWITCHBOARD_RELAY_WORKERS"], DefaultRelayWorkers),
 		RelayAttemptTimeout:        parsePositiveDuration(envRaw["SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT"], DefaultRelayAttemptTimeout),
 		RelayMaxAttempts:           parseRelayMaxAttempts(envRaw["SWITCHBOARD_RELAY_MAX_ATTEMPTS"]),
+		RelayDisableAfter:          parsePositiveInt(envRaw["SWITCHBOARD_RELAY_DISABLE_AFTER"], DefaultRelayDisableAfter),
+		RelayTrialAfter:            parsePositiveDuration(envRaw["SWITCHBOARD_RELAY_TRIAL_AFTER"], DefaultRelayTrialAfter),
 		A2APushQueueSize:           parsePositiveInt(envRaw["SWITCHBOARD_A2A_PUSH_QUEUE_SIZE"], DefaultA2APushQueueSize),
 		A2APushWorkers:             parsePositiveInt(envRaw["SWITCHBOARD_A2A_PUSH_WORKERS"], DefaultA2APushWorkers),
 		A2APushAttemptTimeout:      parsePositiveDuration(envRaw["SWITCHBOARD_A2A_PUSH_ATTEMPT_TIMEOUT"], DefaultA2APushAttemptTimeout),
@@ -498,6 +511,12 @@ func (c Config) Validate() error {
 	}
 	if c.RelayMaxAttempts < 0 {
 		return fmt.Errorf("config: SWITCHBOARD_RELAY_MAX_ATTEMPTS=%q must be an integer from 1 to %d (the spec's attempt budget; the default is %d)", c.relayRaw["SWITCHBOARD_RELAY_MAX_ATTEMPTS"], DefaultRelayMaxAttempts, DefaultRelayMaxAttempts)
+	}
+	if c.RelayDisableAfter < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_DISABLE_AFTER=%q must be a positive integer (failed relays in a row that disable an A2A peer; the default is %d)", c.relayRaw["SWITCHBOARD_RELAY_DISABLE_AFTER"], DefaultRelayDisableAfter)
+	}
+	if c.RelayTrialAfter < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RELAY_TRIAL_AFTER=%q must be a positive duration such as 5m (the default is %s)", c.relayRaw["SWITCHBOARD_RELAY_TRIAL_AFTER"], DefaultRelayTrialAfter)
 	}
 	if c.A2APushQueueSize < 0 {
 		return fmt.Errorf("config: SWITCHBOARD_A2A_PUSH_QUEUE_SIZE=%q must be a positive integer (push deliveries held per queue, per instance; the default is %d)", c.relayRaw["SWITCHBOARD_A2A_PUSH_QUEUE_SIZE"], DefaultA2APushQueueSize)

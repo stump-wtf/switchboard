@@ -96,6 +96,9 @@ type Trigger struct {
 }
 
 // notice is one ready todo waiting for its transport read and claim.
+// reasonTrial marks the one relay sent to a disabled peer to see whether it is back (REQ-5).
+const reasonTrial = "trial"
+
 type notice struct {
 	todo   store.Todo
 	reason string
@@ -151,7 +154,7 @@ func (t *Trigger) Dropped() int64 { return t.drops.Load() }
 // reason is a wake for a todo that never moved. It never blocks: a full staging queue sheds the
 // todo, counted as a dropped relay, and the todo is untouched — still pending, still claimable.
 func (t *Trigger) OnTodoReady(todo store.Todo, reason string) {
-	if t.opts.Worker == nil || (reason != store.ReadyCreated && reason != store.ReadyRequeued) || todo.EndpointID == "" {
+	if t.opts.Worker == nil || (reason != store.ReadyCreated && reason != store.ReadyRequeued && reason != reasonTrial) || todo.EndpointID == "" {
 		return
 	}
 	select {

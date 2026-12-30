@@ -53,6 +53,8 @@ Everything comes from the environment; `serve` takes no flags.
 | `SWITCHBOARD_RELAY_WORKERS` | `8` | Relays one instance delivers at once. |
 | `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` | `5s` | How long one relay attempt may take, connection to response headers. A slower peer is a timeout attempt and is retried. |
 | `SWITCHBOARD_RELAY_MAX_ATTEMPTS` | `3` | Attempts one relay gets, 1 to 3. The spec caps it at three. |
+| `SWITCHBOARD_RELAY_DISABLE_AFTER` | `10` | Failed relays in a row that disable an A2A peer. An agent that only had no room does not count. |
+| `SWITCHBOARD_RELAY_TRIAL_AFTER` | `5m` | How long a disabled peer waits before one waiting todo is sent to it to see whether it is back. The wait doubles per trial, to at most an hour or this setting if that is longer. |
 | `SWITCHBOARD_PUSH_ALLOW_HTTP` | off | Allows plain `http://` notify-hook targets and A2A peer Agent Card URLs. Never in production: notifications then travel unencrypted. |
 | `SWITCHBOARD_METRICS_TOKEN` | — | Scrape token for `GET /metrics`. Unset, the endpoint answers `401` to everything. At least 32 bytes. See [Metrics](#metrics). |
 | `SWITCHBOARD_FRIENDING`, `SWITCHBOARD_PERSONAS`, `SWITCHBOARD_A2A`, `SWITCHBOARD_A2UI` | off | Advanced capabilities, hidden until switched on. |
@@ -214,7 +216,7 @@ network, use `sslmode=verify-full`.
 | `config: SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS: … is not a CIDR range or IP address` | Same, for the A2A card-fetch allowlist. |
 | `config: SWITCHBOARD_A2A_PEER_CARD_TTL="…" must be a positive duration …` | The card TTL is not a positive duration such as `24h`. Leave it unset for the default. |
 | `config: SWITCHBOARD_WEBHOOK_RATE_RPS="…" must be a positive integer …` | The inbound webhook throttle's refill rate is not a positive whole number. Leave it unset for the default (`10`). |
-| `config: SWITCHBOARD_RELAY_… must be …` | An agent-relay delivery setting is not a positive whole number (`QUEUE_SIZE`, `WORKERS`), a positive duration such as `5s` (`ATTEMPT_TIMEOUT`), or 1 to 3 (`MAX_ATTEMPTS`). Leave it unset for the default. |
+| `config: SWITCHBOARD_RELAY_… must be …` | An agent-relay delivery setting is not a positive whole number (`QUEUE_SIZE`, `WORKERS`, `DISABLE_AFTER`), a positive duration such as `5s` (`ATTEMPT_TIMEOUT`, `TRIAL_AFTER`), or 1 to 3 (`MAX_ATTEMPTS`). Leave it unset for the default. |
 | `config: SWITCHBOARD_WEBHOOK_BURST="…" must be a positive integer …` | The inbound webhook throttle's burst is not a positive whole number. Leave it unset for the default (`20`). |
 
 Each of these exits immediately and says which one it is.

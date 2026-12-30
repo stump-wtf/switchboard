@@ -66,3 +66,61 @@ func TestE2EBusyPeerIsRelayedAgainUntilItHasRoom(t *testing.T) {
 		t.Fatalf("health = %+v, %v; a busy peer is not a failing one", h, err)
 	}
 }
+
+// A peer that died comes back by itself: one trial at a time while it is down, then everything that
+// waited (stump.wtf/switchboard#705).
+func TestE2EDisabledPeerComesBack(t *testing.T) {
+	pool, ctx := e2ePool(t)
+	st := store.New(pool, store.WithPeerDisable(1, time.Minute))
+	_, _, peer := e2eEndpoint(t, ctx, st, "dead-peer", true)
+	var up atomic.Bool
+	e := e2eStart(t, st, func(context.Context, Relay, int) (int, error) {
+		if up.Load() {
+			return 200, nil
+		}
+		return 404, nil
+	})
+	settled := func(id string) {
+		t.Helper()
+		for deadline := time.Now().Add(relayWait); ; time.Sleep(5 * time.Millisecond) {
+			if td := todoState(t, ctx, st, peer, id); td.State == "pending" && td.Owner == "" {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("todo %s was not given back", id)
+			}
+		}
+	}
+	trial := func() {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE a2a_peer_relay_health SET next_trial_at = now()`); err != nil {
+			t.Fatal(err)
+		}
+		e.tr.relayDue(ctx)
+	}
+	first := create(t, ctx, st, peer, "back-1", true).ID
+	e.waitRelay(t)
+	settled(first)
+	ids := []string{first, create(t, ctx, st, peer, "back-2", true).ID, create(t, ctx, st, peer, "back-3", true).ID}
+	e.assertNoRelay(t) // disabled
+
+	trial()
+	tried := e.waitRelay(t)
+	e.assertNoRelay(t) // one, not all three
+	settled(tried.TodoID)
+
+	up.Store(true)
+	trial()
+	e.waitRelay(t)
+	for deadline := time.Now().Add(relayWait); ; time.Sleep(5 * time.Millisecond) {
+		if h, err := st.RelayHealthFor(ctx, peer); err == nil && h.DisabledReason == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a delivered trial did not enable the peer")
+		}
+	}
+	e.tr.relayDue(ctx)
+	waitForRelays(t, e, 2)
+	assertClaimedByRelay(t, ctx, st, peer, ids)
+}

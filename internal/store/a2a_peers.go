@@ -243,7 +243,7 @@ func (p A2APeer) DisabledReason(derived string) string {
 // is a LEFT one: a peer never relayed to has no row, and every column coalesces to "none".
 const (
 	relayHealthCols = `h.last_relay_at, h.last_status, COALESCE(h.last_error, ''), COALESCE(h.consecutive_failures, 0),
-	COALESCE(h.disabled_reason, ''), h.disabled_at`
+	COALESCE(h.disabled_reason, ''), h.disabled_at, h.next_trial_at`
 	relayHealthJoin = `LEFT JOIN a2a_peer_relay_health h ON h.endpoint_id = e.id`
 )
 
@@ -280,7 +280,7 @@ func scanA2APeer(row pgx.Row) (A2APeer, error) {
 		&p.State, &p.Transport, &p.CreatedAt, &p.Card, &p.SourceURL, &p.FetchedAt,
 		&p.AuthScheme, &p.AuthHeader, &p.AuthClientID, &p.AuthTokenURL, &p.Refresh,
 		&p.Relay.LastRelayAt, &p.Relay.LastStatus, &p.Relay.LastError, &p.Relay.ConsecutiveFailures,
-		&p.Relay.DisabledReason, &p.Relay.DisabledAt)
+		&p.Relay.DisabledReason, &p.Relay.DisabledAt, &p.Relay.NextTrialAt)
 	if p.ScopeQueues == nil {
 		p.ScopeQueues = []string{}
 	}

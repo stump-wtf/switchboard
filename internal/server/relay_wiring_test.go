@@ -157,6 +157,14 @@ func (*wiringRelayStore) DeferRelay(context.Context, string, string, string, sto
 
 func (*wiringRelayStore) DueRelays(context.Context, int) ([]store.Todo, error) { return nil, nil }
 
+func (*wiringRelayStore) PeerTrials(context.Context) ([]store.Todo, error) { return nil, nil }
+
+func (*wiringRelayStore) RelayPeerForTrial(context.Context, string) (store.RelayPeer, error) {
+	return store.RelayPeer{}, store.ErrNotFound
+}
+
+func (*wiringRelayStore) ReenableA2APeerRelay(context.Context, string) error { return nil }
+
 func (*wiringRelayStore) FailTodoWith(context.Context, string, string, string, store.Report) (store.Todo, error) {
 	return store.Todo{}, store.ErrConflict
 }

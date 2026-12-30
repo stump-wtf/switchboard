@@ -115,6 +115,7 @@ type PeerRelayHealth struct {
 	LastError           string
 	ConsecutiveFailures int
 	DisabledAt          *string
+	NextTrialAt         *string
 }
 
 // PeerRefreshed is a refresh's answer: the peer as it stands afterwards.
@@ -210,7 +211,7 @@ type a2aPeerOut struct {
 	Slug           string          `json:"slug" jsonschema:"the peer's slug"`
 	Name           string          `json:"name" jsonschema:"the peer's name"`
 	Enabled        bool            `json:"enabled" jsonschema:"whether the peer can take delivery"`
-	DisabledReason string          `json:"disabled_reason,omitempty" jsonschema:"why the peer is disabled: consecutive_failures (ten relays failed in a row; a successful refresh_a2a_peer re-enables it), revoked, card_missing or card_invalid; empty when enabled"`
+	DisabledReason string          `json:"disabled_reason,omitempty" jsonschema:"why the peer is disabled: consecutive_failures (too many relays failed in a row; it is tried again at relay.next_trial_at, and a successful refresh_a2a_peer re-enables it at once), revoked, card_missing or card_invalid; empty when enabled"`
 	CardURL        string          `json:"card_url" jsonschema:"where the card document was fetched from"`
 	CardWorkURL    string          `json:"card_work_url,omitempty" jsonschema:"the card's url: where Switchboard sends the peer's work"`
 	FetchedAt      string          `json:"fetched_at,omitempty" jsonschema:"RFC 3339 time the stored card was fetched"`
@@ -228,8 +229,9 @@ type peerRelayOut struct {
 	LastRelayAt         *string `json:"last_relay_at" jsonschema:"RFC 3339 time the last relay finished; absent when the peer was never relayed to"`
 	LastStatus          *int    `json:"last_status" jsonschema:"the HTTP status the last relay's final attempt answered; null when it failed before a response"`
 	LastError           string  `json:"last_error,omitempty" jsonschema:"the last relay's failure class: timeout, tls, rejected_ssrf, network, 4xx or 5xx; never a response body"`
-	ConsecutiveFailures int     `json:"consecutive_failures" jsonschema:"relays failed in a row; a delivered relay resets it, ten disable the peer"`
+	ConsecutiveFailures int     `json:"consecutive_failures" jsonschema:"relays failed in a row; a delivered relay resets it, too many disable the peer"`
 	DisabledAt          *string `json:"disabled_at,omitempty" jsonschema:"RFC 3339 time the relay disabled the peer"`
+	NextTrialAt         *string `json:"next_trial_at,omitempty" jsonschema:"RFC 3339 time a disabled peer is next tried with one waiting todo; a delivery re-enables it"`
 }
 
 type listA2APeersOut struct {
@@ -361,7 +363,7 @@ func peerOutFrom(p Peer) a2aPeerOut {
 	}
 	out.Relay = peerRelayOut{
 		LastRelayAt: p.Relay.LastRelayAt, LastStatus: p.Relay.LastStatus, LastError: p.Relay.LastError,
-		ConsecutiveFailures: p.Relay.ConsecutiveFailures, DisabledAt: p.Relay.DisabledAt,
+		ConsecutiveFailures: p.Relay.ConsecutiveFailures, DisabledAt: p.Relay.DisabledAt, NextTrialAt: p.Relay.NextTrialAt,
 	}
 	return out
 }

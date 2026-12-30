@@ -155,9 +155,10 @@ Each peer MUST record relay health: `last_relay_at`, `last_status` (HTTP status,
 error), `last_error` (a short classified reason such as `timeout`, `tls`, `rejected_ssrf`, or
 `card_404`, never response body text), and `consecutive_failures`. `list_a2a_peers` MUST surface each
 peer's card name, card URL host, transport, scope queues, credential prefix, health, and disabled
-state. A peer whose relay has failed 10 consecutive times MUST be disabled with
-`disabled_reason = "consecutive_failures"` and re-enabled only by a successful manual action
-(`refresh_a2a_peer` or an operator edit), never automatically.
+state. A peer whose relay has failed 10 consecutive times (by default) MUST be disabled with
+`disabled_reason = "consecutive_failures"`; the limit is an operator setting. It is re-enabled by a
+delivered trial relay, or at once by a successful manual action (`refresh_a2a_peer` or an operator edit),
+as SPEC-0040 REQ-5 defines.
 
 #### Scenario: Dead peer is disabled and says so
 

@@ -77,7 +77,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	}
 	// The logger is what makes a plaintext signing-secret write audible at the moment it happens;
 	// without it the store stays silent exactly as before.
-	storeOpts = append(storeOpts, store.WithLogger(log))
+	storeOpts = append(storeOpts, store.WithLogger(log), store.WithPeerDisable(cfg.RelayDisableAfter, cfg.RelayTrialAfter))
 	st := store.New(pool, storeOpts...)
 
 	// An empty key is a supported configuration, but it must not be a silent one when the deployment

@@ -38,6 +38,7 @@ type fakeTriggerStore struct {
 	backoffs   []bool   // per release: whether it asked for a growing wait
 	fails      []string // "endpoint/todo/owner:summary"
 	due        []store.Todo
+	enabled    []string // endpoints a busy answer enabled
 	ttls       []time.Duration
 	attempt    int // the claimed todo's attempt count
 
@@ -97,6 +98,19 @@ func (f *fakeTriggerStore) DueRelays(context.Context, int) ([]store.Todo, error)
 	due := f.due
 	f.due = nil
 	return due, nil
+}
+
+func (f *fakeTriggerStore) PeerTrials(context.Context) ([]store.Todo, error) { return nil, nil }
+
+func (f *fakeTriggerStore) RelayPeerForTrial(ctx context.Context, endpointID string) (store.RelayPeer, error) {
+	return f.RelayPeer(ctx, endpointID)
+}
+
+func (f *fakeTriggerStore) ReenableA2APeerRelay(_ context.Context, endpointID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.enabled = append(f.enabled, endpointID)
+	return nil
 }
 
 func (f *fakeTriggerStore) FailTodoWith(_ context.Context, endpointID, id, owner string, r store.Report) (store.Todo, error) {

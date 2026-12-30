@@ -46,6 +46,11 @@ type TriggerStore interface {
 	DeferRelay(ctx context.Context, endpointID, id, owner string, r store.Report, backoff bool) (store.Todo, error)
 	// DueRelays hands out the todos whose re-send is due.
 	DueRelays(ctx context.Context, limit int) ([]store.Todo, error)
+	// PeerTrials hands out one todo per disabled peer whose trial is due, RelayPeerForTrial resolves
+	// such a peer, and ReenableA2APeerRelay enables one that answered (SPEC-0040 REQ-5).
+	PeerTrials(ctx context.Context) ([]store.Todo, error)
+	RelayPeerForTrial(ctx context.Context, endpointID string) (store.RelayPeer, error)
+	ReenableA2APeerRelay(ctx context.Context, endpointID string) error
 	FailTodoWith(ctx context.Context, endpointID, id, owner string, r store.Report) (store.Todo, error)
 	HeartbeatTodoWith(ctx context.Context, endpointID, id, owner string, ttl time.Duration, tokenHash []byte) (store.Todo, error)
 	// RecordRelayOutcome writes one finished relay's outcome to its peer's relay health
@@ -60,7 +65,11 @@ func (t *Trigger) prepare(ctx context.Context, n notice) {
 	todo := n.todo
 	// The transport branch (ADR-0060 "Transport selection"): an `mcp` endpoint, or one that is gone,
 	// is not a relay target. The doorbell has already been rung for it by the same commit.
-	peer, err := t.opts.Store.RelayPeer(ctx, todo.EndpointID)
+	resolve := t.opts.Store.RelayPeer
+	if n.reason == reasonTrial {
+		resolve = t.opts.Store.RelayPeerForTrial
+	}
+	peer, err := resolve(ctx, todo.EndpointID)
 	if errors.Is(err, store.ErrNotFound) {
 		return
 	}
@@ -71,13 +80,14 @@ func (t *Trigger) prepare(ctx context.Context, n notice) {
 		return
 	}
 	// ErrNotFound above is also a peer the relay disabled (REQ-5): nothing is sent for it and
-	// the claim below is never taken, so the todo stays pending and claimable.
+	// the claim below is never taken, so the todo stays pending and claimable until a trial finds
+	// the peer back and makes it due.
 	// A card past its TTL is re-fetched before the dial, so the relay does not POST to a work
 	// url the peer moved since. A failed refresh keeps the old card and the relay goes ahead on
 	// it: the refresher never fails the use. Only a replaced card re-reads the peer.
 	if t.opts.CardRefresher != nil && ctx.Err() == nil {
 		if res, _ := t.opts.CardRefresher.EnsureFresh(ctx, todo.EndpointID, ""); res.Changed {
-			fresh, ferr := t.opts.Store.RelayPeer(ctx, todo.EndpointID)
+			fresh, ferr := resolve(ctx, todo.EndpointID)
 			switch {
 			case ferr == nil:
 				peer = fresh
@@ -147,8 +157,11 @@ func (t *Trigger) onDelivery(d Delivery) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
 	// A busy peer is a live one: it neither adds to the run of failures nor resets it (REQ-5).
+	// Being up is also all a disabled peer's trial asks, so "no room" enables it.
 	if !d.Busy {
 		t.recordOutcome(ctx, d)
+	} else if err := t.opts.Store.ReenableA2APeerRelay(ctx, d.EndpointID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		t.log.Warn("agent relay: enable a busy peer", "endpoint", d.EndpointID, "err", err)
 	}
 	if d.Delivered {
 		return
@@ -167,7 +180,7 @@ func (t *Trigger) onDelivery(d Delivery) {
 }
 
 // recordOutcome reports a finished relay to its peer's health (SPEC-0040 REQ-5): a delivered one
-// resets the run of failures, a failed one adds to it, and the write that takes the run to ten
+// resets the run of failures, a failed one adds to it, and the write that takes the run to the limit
 // disables the peer and logs one warning. Only a finished relay counts. One abandoned at shutdown
 // has no outcome — the peer was not asked, or was cut off by OUR stop — so onAbandon reports
 // nothing and the counters stay a fact about the peer. The store write is bounded and its own
@@ -185,6 +198,9 @@ func (t *Trigger) recordOutcome(ctx context.Context, d Delivery) {
 	if err != nil {
 		t.log.Warn("agent relay: record peer health", "endpoint", d.EndpointID, "todo", d.TodoID, "err", err)
 		return
+	}
+	if health.Reenabled {
+		t.log.Info("a2a peer enabled: a relay was delivered", "endpoint", d.EndpointID, "peer", d.PeerID)
 	}
 	if justDisabled {
 		t.log.Warn("a2a peer disabled: consecutive relay failures",

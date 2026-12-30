@@ -242,6 +242,9 @@ func peerRelayText(h store.RelayHealth) string {
 	if h.ConsecutiveFailures > 0 {
 		line += fmt.Sprintf(", %d in a row failed", h.ConsecutiveFailures)
 	}
+	if h.NextTrialAt != nil {
+		line += fmt.Sprintf(", next tried %s", h.NextTrialAt.UTC().Format(time.RFC3339))
+	}
 	return line
 }
 

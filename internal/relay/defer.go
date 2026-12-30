@@ -36,19 +36,26 @@ func (t *Trigger) runDue(ctx context.Context) {
 	}
 }
 
-// relayDue stages every todo whose re-send is due.
+// relayDue stages every todo whose re-send is due, and one todo for each disabled peer whose trial is.
 func (t *Trigger) relayDue(ctx context.Context) {
-	todos, err := t.opts.Store.DueRelays(ctx, maxDueRelays)
+	t.stageAll(ctx, store.ReadyRequeued, func(ctx context.Context) ([]store.Todo, error) {
+		return t.opts.Store.DueRelays(ctx, maxDueRelays)
+	})
+	t.stageAll(ctx, reasonTrial, t.opts.Store.PeerTrials)
+}
+
+func (t *Trigger) stageAll(ctx context.Context, reason string, find func(context.Context) ([]store.Todo, error)) {
+	todos, err := find(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			t.log.Warn("agent relay: due relays", "err", err)
+			t.log.Warn("agent relay: find due relays", "reason", reason, "err", err)
 		}
 		return
 	}
 	for _, td := range todos {
-		t.OnTodoReady(td, store.ReadyRequeued)
+		t.OnTodoReady(td, reason)
 	}
 	if len(todos) > 0 {
-		t.log.Info("agent relay re-sending", "todos", len(todos))
+		t.log.Info("agent relay re-sending", "reason", reason, "todos", len(todos))
 	}
 }

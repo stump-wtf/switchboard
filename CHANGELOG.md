@@ -13,6 +13,18 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ## [Unreleased]
 
+### Added
+
+- **A disabled A2A peer comes back by itself.** Ten failed relays in a row disabled a peer until
+  somebody ran `refresh_a2a_peer`, and todos that arrived meanwhile were never sent. Switchboard now
+  sends the peer one waiting todo after 5 minutes, then at growing intervals up to an hour. When one is
+  delivered, the peer is enabled and everything that waited is relayed. A manual refresh still works at
+  once, and now relays the waiting todos too. `SWITCHBOARD_RELAY_DISABLE_AFTER` sets how many failures
+  disable a peer and `SWITCHBOARD_RELAY_TRIAL_AFTER` the first wait. `list_a2a_peers`, the API and the
+  web page show when the next try is. Migration `0047_peer_trial` adds two columns; peers that are
+  disabled now are tried right after the upgrade.
+  ([SPEC-0040](docs/openspec/specs/agent-relay/spec.md) REQ-5).
+
 ### Fixed
 
 - **A relay an A2A peer did not take is sent again, and an error inside a `200` is no longer a
