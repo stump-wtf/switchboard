@@ -35,6 +35,9 @@ type fakeTriggerStore struct {
 	claims     []string // "endpoint/todo/owner"
 	releases   []string // "endpoint/todo/owner:summary"
 	heartbeats []string // "endpoint/todo/owner"
+	backoffs   []bool   // per release: whether it asked for a growing wait
+	fails      []string // "endpoint/todo/owner:summary"
+	due        []store.Todo
 	ttls       []time.Duration
 	attempt    int // the claimed todo's attempt count
 
@@ -80,11 +83,27 @@ func (f *fakeTriggerStore) ClaimTodoWith(_ context.Context, endpointID, id, owne
 	return store.Todo{ID: id, EndpointID: endpointID, State: "claimed", Owner: owner, Attempt: f.attempt}, store.ClaimedAttempt{}, nil
 }
 
-func (f *fakeTriggerStore) ReleaseTodoWith(_ context.Context, endpointID, id, owner string, r store.Report) (store.Todo, error) {
+func (f *fakeTriggerStore) DeferRelay(_ context.Context, endpointID, id, owner string, r store.Report, backoff bool) (store.Todo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releases = append(f.releases, endpointID+"/"+id+"/"+owner+":"+r.Summary)
+	f.backoffs = append(f.backoffs, backoff)
 	return store.Todo{ID: id, State: "pending"}, nil
+}
+
+func (f *fakeTriggerStore) DueRelays(context.Context, int) ([]store.Todo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	due := f.due
+	f.due = nil
+	return due, nil
+}
+
+func (f *fakeTriggerStore) FailTodoWith(_ context.Context, endpointID, id, owner string, r store.Report) (store.Todo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fails = append(f.fails, endpointID+"/"+id+"/"+owner+":"+r.Summary)
+	return store.Todo{ID: id, State: "failed"}, nil
 }
 
 func (f *fakeTriggerStore) HeartbeatTodoWith(_ context.Context, endpointID, id, owner string, ttl time.Duration, _ []byte) (store.Todo, error) {

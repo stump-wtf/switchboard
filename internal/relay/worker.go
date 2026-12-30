@@ -1,7 +1,7 @@
 // Package relay holds the agent-relay delivery worker (SPEC-0040): when a relay for one todo and
 // one A2A peer is handed to it, it sends it with at most three attempts on a jittered backoff.
 // Best effort by design. The queue is the ledger, so a dropped or failed relay costs latency, never
-// work: the todo stays pending and claimable.
+// work: the todo goes back to pending, claimable, and is relayed again later (defer.go).
 //
 //   - Queue: one bounded in-process queue per instance. Enqueue never blocks: a full queue drops
 //     the relay, logs one warning and counts it.
@@ -25,10 +25,12 @@ package relay
 import (
 	"context"
 	crand "crypto/rand"
+	"errors"
 	"io"
 	"log/slog"
 	"math/big"
 	"math/rand/v2"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -101,6 +103,7 @@ type Delivery struct {
 	Status     *int   // the last HTTP status, nil when the attempt failed before a response
 	Result     string // the last attempt's result (Result*)
 	Err        error  // the last attempt's classified error; nil when delivered
+	Busy       bool   // the peer is up and had no room: not a failure of the peer
 }
 
 // Metrics is the SPEC-0040 REQ-7 counter seam; *metrics.Metrics satisfies it and is nil-safe.
@@ -119,6 +122,7 @@ const (
 	OutcomeDelivered = "delivered"
 	OutcomeFailed    = "failed"
 	OutcomeDropped   = "dropped"
+	OutcomeBusy      = "busy" // the peer had no room; sent again later
 )
 
 // Options configure a Worker. Sender is required; the rest default to the spec's values and exist
@@ -381,7 +385,7 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 		result, classed, retry := classify(ctx, status, err)
 		out.Attempts, out.Result, out.Err = attempt, result, classed
 		out.Status = nil
-		if err == nil && status != 0 {
+		if status != 0 {
 			out.Status = &status
 		}
 		w.opts.Metrics.RelayAttempt(result)
@@ -390,6 +394,10 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 		// out on purpose: transport errors quote the request URL.
 		attrs := []any{"peer", r.PeerID, "todo", r.TodoID, "message", r.MessageID, "attempt", attempt,
 			"result", result, "duration_ms", time.Since(start).Milliseconds()}
+		var rpc *RPCError
+		if errors.As(err, &rpc) {
+			attrs = append(attrs, "rpc_code", rpc.Code)
+		}
 		if err == nil && result == Result2xx {
 			out.Delivered = true
 			w.log.Info("agent relay attempt", attrs...)
@@ -413,9 +421,14 @@ func (w *Worker) deliver(ctx context.Context, r Relay) Delivery {
 		w.abandon(r)
 		return out
 	}
-	if out.Delivered {
+	// 429 is the same answer in HTTP's own words, once the relay's attempts are used up.
+	out.Busy = out.Result == ResultBusy || (out.Status != nil && *out.Status == http.StatusTooManyRequests)
+	switch {
+	case out.Delivered:
 		w.opts.Metrics.RelayRelay(OutcomeDelivered)
-	} else {
+	case out.Busy:
+		w.opts.Metrics.RelayRelay(OutcomeBusy)
+	default:
 		w.opts.Metrics.RelayRelay(OutcomeFailed)
 		w.log.Warn("agent relay failed", "peer", r.PeerID, "todo", r.TodoID, "message", r.MessageID,
 			"attempts", out.Attempts, "result", out.Result)

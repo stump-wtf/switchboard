@@ -168,7 +168,7 @@ var claimTail = `,
 			UPDATE todos SET state='claimed', owner=$3, lease_expires_at=now()+$4::interval,
 				attempt=attempt+1, attempts_total=attempts_total+1,
 				attempts_pruned=attempts_pruned+(SELECT count(*) FROM pruned),
-				claimed_at=now(), next_retry_at=NULL, updated_at=now()
+				claimed_at=now(), next_retry_at=NULL, relay_after=NULL, updated_at=now()
 			FROM cand WHERE todos.id = cand.cand_id
 			RETURNING todos.*, cand.prior_state
 		),

@@ -13,6 +13,19 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ## [Unreleased]
 
+### Fixed
+
+- **A relay an A2A peer did not take is sent again, and an error inside a `200` is no longer a
+  delivery.** A2A agents report errors as JSON-RPC, usually under HTTP 200. Switchboard counted those as
+  delivered, so a todo sent to an agent with no free worker sat claimed for its whole lease with nobody
+  working on it. It now reads the answer. When the agent has no room, the todo goes back to `pending` and
+  is relayed again after about 30 seconds, then at growing intervals up to 5 minutes, without using up
+  its attempts or counting against the peer's health. A relay that fails for any other reason is sent
+  again on the same schedule; before, it waited until somebody pulled it. A message the agent can never
+  accept fails the todo, so it dead-letters where you can see it. The relay metrics gain the outcome
+  `busy` and the results `busy`, `rpc_error` and `rpc_refused`. Migration `0046_relay_after` adds two
+  columns to `todos`. ([SPEC-0040](docs/openspec/specs/agent-relay/spec.md) REQ-2, REQ-4).
+
 ## [0.15.0] - 2026-12-28
 
 A2A support reaches MVP: Switchboard hands a todo to an external A2A agent and closes it from the

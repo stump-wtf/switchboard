@@ -443,8 +443,8 @@ func TestE2EFailedRelayReleasesTheTodo(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	released := todoState(t, ctx, st, peer, td.ID)
-	if released.State != "pending" || released.Owner != "" || released.Attempt != 1 {
-		t.Fatalf("todo after a failed relay = %s/%q attempt %d, want released to pending with its attempt kept", released.State, released.Owner, released.Attempt)
+	if released.State != "pending" || released.Owner != "" || released.Attempt != 0 {
+		t.Fatalf("todo after a failed relay = %s/%q attempt %d, want released to pending with its attempt given back", released.State, released.Owner, released.Attempt)
 	}
 	next, err := st.ClaimNext(ctx, peer, []string{"inbox"}, "session-1", time.Minute)
 	if err != nil || next.ID != td.ID {

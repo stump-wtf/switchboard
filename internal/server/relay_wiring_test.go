@@ -151,7 +151,13 @@ func (*wiringRelayStore) ClaimTodoWith(context.Context, string, string, string, 
 	return store.Todo{}, store.ClaimedAttempt{}, store.ErrConflict
 }
 
-func (*wiringRelayStore) ReleaseTodoWith(context.Context, string, string, string, store.Report) (store.Todo, error) {
+func (*wiringRelayStore) DeferRelay(context.Context, string, string, string, store.Report, bool) (store.Todo, error) {
+	return store.Todo{}, store.ErrConflict
+}
+
+func (*wiringRelayStore) DueRelays(context.Context, int) ([]store.Todo, error) { return nil, nil }
+
+func (*wiringRelayStore) FailTodoWith(context.Context, string, string, string, store.Report) (store.Todo, error) {
 	return store.Todo{}, store.ErrConflict
 }
 

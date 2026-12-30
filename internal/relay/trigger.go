@@ -66,6 +66,8 @@ type TriggerOptions struct {
 	StageSize int
 	// StageWorkers is how many staged todos are resolved at once.
 	StageWorkers int
+	// DueInterval is how often undelivered relays that are due are sent again.
+	DueInterval time.Duration
 	// ClaimTTL is the lease the relay's claim takes; 0 is the endpoint's default lease, else the
 	// server default, exactly as a worker's claim without a lease_ttl_seconds would get.
 	ClaimTTL time.Duration
@@ -108,6 +110,9 @@ func NewTrigger(o TriggerOptions) *Trigger {
 	}
 	if o.StageWorkers <= 0 {
 		o.StageWorkers = DefaultStageWorker
+	}
+	if o.DueInterval <= 0 {
+		o.DueInterval = DefaultDueInterval
 	}
 	if o.Metrics == nil {
 		o.Metrics = nopMetrics{}
@@ -179,6 +184,13 @@ func (t *Trigger) Run(ctx context.Context) {
 		go t.opts.Worker.Run(ctx)
 	}
 	var wg sync.WaitGroup
+	if t.opts.Worker != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t.runDue(ctx)
+		}()
+	}
 	for i := 0; i < t.opts.StageWorkers; i++ {
 		wg.Add(1)
 		go func() {

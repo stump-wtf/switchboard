@@ -4,7 +4,9 @@
 //
 //   - Dial rules: the card `url` is re-validated by the SSRF guard immediately before every dial
 //     and the connection is pinned to the addresses that resolution approved. No redirects are
-//     followed. The response is read to 64 KiB and discarded; only a Task id is kept.
+//     followed. The response is read to 64 KiB and discarded; only what it says about the work is kept:
+//     a Task id, a task that already ended, or a JSON-RPC error's code. A 2xx with an error is not a
+//     delivery.
 //   - Authentication: the peer's stored auth descriptor, applied through a2a.ApplyPeerAuth.
 //   - Classification: a guard refusal is ErrRejectedSSRF (nothing dialled, never retried); a host
 //     that does not resolve, a transport failure and a timeout are the worker's network and
@@ -62,6 +64,8 @@ type SendStore interface {
 	RelayPeerAuth(ctx context.Context, endpointID string) (store.PeerAuthSecret, error)
 	// SetRelayCallback records the callback token's hash and, once known, the peer's Task id.
 	SetRelayCallback(ctx context.Context, endpointID, id, tokenHash, taskID string) error
+	// ApplyRelayFrame applies a task state the answer itself carried, as the callback would.
+	ApplyRelayFrame(ctx context.Context, endpointID, id, owner string, f store.RelayFrame, ttl time.Duration) (store.RelayFrameResult, error)
 }
 
 // Poster is the message/send Sender the worker is built with. Validator and Store are required;
@@ -299,15 +303,38 @@ func (s *Poster) post(ctx context.Context, r Relay, body *a2a.SendRequest) (int,
 	read, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
 	status := resp.StatusCode
 	if status >= 200 && status < 300 {
-		if taskID := a2a.TaskIDFromSendResponse(read); taskID != "" {
-			if err := s.Store.SetRelayCallback(ctx, r.EndpointID, r.TodoID, "", taskID); err != nil {
-				// Advisory (design.md): the delivery stands; the callback is the source of truth.
-				return status, nil
-			}
+		// The store writes below outlive the attempt: a streaming peer can hold the answer open until
+		// the attempt's own deadline, and what it said by then still has to be recorded.
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+		defer cancel()
+		answer := a2a.ReadSendAnswer(read)
+		if answer.Err != nil {
+			return status, rpcError(*answer.Err)
+		}
+		if answer.TaskID != "" {
+			// Advisory (design.md): the delivery stands; the callback is the source of truth.
+			_ = s.Store.SetRelayCallback(wctx, r.EndpointID, r.TodoID, "", answer.TaskID)
+		}
+		if answer.Ended != nil {
+			// Advisory too: the peer's own callback carries the same state, and applying it twice is
+			// a no-op, so a failed write here is not a failed delivery.
+			_, _ = s.Store.ApplyRelayFrame(wctx, r.EndpointID, r.TodoID, RelayClaimant, storeFrame(*answer.Ended), 0)
 		}
 		return status, nil
 	}
 	return status, nil
+}
+
+// rpcError classifies the JSON-RPC error a 2xx carried (SPEC-0040 REQ-4).
+func rpcError(e a2a.SendError) error {
+	class := ErrRPC
+	switch {
+	case e.Busy:
+		class = ErrBusy
+	case e.Permanent():
+		class = ErrRPCRefused
+	}
+	return &RPCError{Class: class, Code: e.Code}
 }
 
 // recordCallbackToken writes the relay's callback token's hash on its todo before the dial, so a

@@ -209,6 +209,13 @@ flowchart LR
 - **A peer that accepts the relay but never calls back leaves the todo `pending` until lease expiry.**
   Mitigation: the requeue re-fire gives the peer another chance, and per-peer health
   (`consecutive_failures`, auto-disable) makes a dead peer visible in `list_a2a_peers`.
+- **A peer with no room refuses work inside a `200`.** Mitigation: the answer's JSON-RPC error is read,
+  and the todo waits in the queue and is sent again. The wait is stored on the todo (`relay_after`), so
+  the queue and not the relay is what remembers it.
+- **A re-send can start work twice.** A peer that takes a message and never answers is a timeout, and
+  its re-send is a new message. Mitigation: relays are at-least-once, as the lease re-fire already made
+  them; timeouts count against peer health; and an operator raises `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT`
+  for a peer that is slow to answer.
 - **Two URL surfaces to keep correct**: the peer's card `url` (outbound) and switchboard's callback
   route (inbound). Mitigation: the SSRF guard runs at registration and before every dial; the
   callback token is per-relay and 404s cleanly; both follow patterns already in the codebase (notify

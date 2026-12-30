@@ -66,6 +66,7 @@ var ErrInvalidRelayOutcome = errors.New("store: invalid relay outcome")
 var relayErrorClasses = map[string]bool{
 	"2xx": true, "3xx": true, "4xx": true, "5xx": true,
 	"timeout": true, "network": true, "tls": true, "rejected_ssrf": true,
+	"rpc_error": true, "rpc_refused": true,
 }
 
 // RecordRelayOutcome writes one finished relay's outcome for its peer endpoint, in one statement.

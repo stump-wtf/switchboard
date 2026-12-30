@@ -76,6 +76,7 @@ const (
 	RelayDelivered      = "delivered"
 	RelayFailed         = "failed"
 	RelayDropped        = "dropped"
+	RelayBusy           = "busy"
 	RelayDisabledFailed = "consecutive_failures"
 	RelayDisabledByOp   = "operator"
 
@@ -93,7 +94,7 @@ var attemptOutcomes = []string{"completed", "failed", "released", "lease_expired
 var notifyAttemptResults = []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"}
 
 // relayAttemptResults is the bounded result label of switchboard_relay_attempts_total.
-var relayAttemptResults = []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"}
+var relayAttemptResults = []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf", "busy", "rpc_error", "rpc_refused"}
 
 // a2aPushAttemptResults is the bounded result label of switchboard_a2a_push_attempts_total.
 var a2aPushAttemptResults = []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"}
@@ -255,11 +256,11 @@ func New(opts Options) *Metrics {
 		}, []string{"reason"}),
 		relayRelays: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "switchboard_relay_relays_total",
-			Help: "Agent relays (one message/send per todo transition), by outcome (delivered|failed|dropped). dropped counts a relay shed by a full delivery queue before any attempt.",
+			Help: "Agent relays (one message/send per todo transition), by outcome (delivered|failed|dropped|busy). dropped counts a relay shed by a full delivery queue before any attempt; busy one its peer had no room for, which is sent again later.",
 		}, []string{"outcome"}),
 		relayAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "switchboard_relay_attempts_total",
-			Help: "Outbound agent-relay attempts, by result (2xx|3xx|4xx|5xx|timeout|network|tls|rejected_ssrf).",
+			Help: "Outbound agent-relay attempts, by result (2xx|3xx|4xx|5xx|timeout|network|tls|rejected_ssrf|busy|rpc_error|rpc_refused).",
 		}, []string{"result"}),
 		relayPeersDisabled: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "switchboard_relay_peers_disabled_total",
@@ -563,7 +564,7 @@ func (m *Metrics) InitRelaySeries() {
 	if m == nil {
 		return
 	}
-	for _, outcome := range []string{RelayDelivered, RelayFailed, RelayDropped} {
+	for _, outcome := range []string{RelayDelivered, RelayFailed, RelayDropped, RelayBusy} {
 		m.relayRelays.WithLabelValues(outcome)
 	}
 	for _, r := range relayAttemptResults {
@@ -580,7 +581,7 @@ func (m *Metrics) RelayRelay(outcome string) {
 	if m == nil {
 		return
 	}
-	m.relayRelays.WithLabelValues(oneOf(outcome, RelayDelivered, RelayFailed, RelayDropped)).Inc()
+	m.relayRelays.WithLabelValues(oneOf(outcome, RelayDelivered, RelayFailed, RelayDropped, RelayBusy)).Inc()
 }
 
 // RelayAttempt counts one outbound relay attempt by its bounded result. Governing: SPEC-0040 REQ-7.

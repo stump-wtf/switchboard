@@ -195,6 +195,39 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			}
 			return unchanged(t, f, id, "quarantine/claimed/w")
 		},
+		"DeferRelay": func(t *testing.T) error {
+			id := f.seedHeld(t, "claimed")
+			if _, err := s.DeferRelay(ctx, ep, id, "w", Report{Summary: "later"}, true); !errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("DeferRelay = %v, want not found", err)
+			}
+			return unchanged(t, f, id, "quarantine/claimed/w")
+		},
+		"DueRelays": func(t *testing.T) error {
+			// Everything but the quarantine filter would let this row through: a peer endpoint, a
+			// verified delivery and a re-send that is due.
+			id := f.seedHeld(t, "pending")
+			if _, err := s.pool.Exec(ctx, `UPDATE todos SET relay_after = now() WHERE id = $1`, id); err != nil {
+				return err
+			}
+			var was string
+			if err := s.pool.QueryRow(ctx, `SELECT transport FROM endpoints WHERE id = $1`, ep).Scan(&was); err != nil {
+				return err
+			}
+			if _, err := s.pool.Exec(ctx, `UPDATE endpoints SET transport = $2 WHERE id = $1`, ep, TransportA2A); err != nil {
+				return err
+			}
+			defer func() { _, _ = s.pool.Exec(ctx, `UPDATE endpoints SET transport = $2 WHERE id = $1`, ep, was) }()
+			got, err := s.DueRelays(ctx, 50)
+			if err != nil {
+				return err
+			}
+			for _, d := range got {
+				if d.ID == id {
+					return fmt.Errorf("DueRelays handed out the held todo")
+				}
+			}
+			return unchanged(t, f, id, "quarantine/pending/")
+		},
 		"TodoAttempts": func(t *testing.T) error {
 			// The agent-facing attempt history: a held item's id must not resolve for its endpoint.
 			id := f.seedHeld(t, "pending")

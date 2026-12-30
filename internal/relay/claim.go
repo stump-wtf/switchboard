@@ -42,7 +42,11 @@ type TriggerStore interface {
 	// endpoint with a cached card `url`.
 	RelayPeer(ctx context.Context, endpointID string) (store.RelayPeer, error)
 	ClaimTodoWith(ctx context.Context, endpointID, id, owner string, o store.ClaimOpts) (store.Todo, store.ClaimedAttempt, error)
-	ReleaseTodoWith(ctx context.Context, endpointID, id, owner string, r store.Report) (store.Todo, error)
+	// DeferRelay gives the claim back and stamps when the todo is relayed again (SPEC-0040 REQ-4).
+	DeferRelay(ctx context.Context, endpointID, id, owner string, r store.Report, backoff bool) (store.Todo, error)
+	// DueRelays hands out the todos whose re-send is due.
+	DueRelays(ctx context.Context, limit int) ([]store.Todo, error)
+	FailTodoWith(ctx context.Context, endpointID, id, owner string, r store.Report) (store.Todo, error)
 	HeartbeatTodoWith(ctx context.Context, endpointID, id, owner string, ttl time.Duration, tokenHash []byte) (store.Todo, error)
 	// RecordRelayOutcome writes one finished relay's outcome to its peer's relay health
 	// (SPEC-0040 REQ-5), in one statement. *store.Store satisfies it.
@@ -128,7 +132,7 @@ func (t *Trigger) prepare(ctx context.Context, n notice) {
 		if t.opts.Worker.Stopped() {
 			reason = "shutdown"
 		}
-		t.release(r, reason)
+		t.giveBack(r, reason, false)
 	}
 }
 
@@ -142,11 +146,24 @@ func (t *Trigger) prepare(ctx context.Context, n notice) {
 func (t *Trigger) onDelivery(d Delivery) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
-	t.recordOutcome(ctx, d)
+	// A busy peer is a live one: it neither adds to the run of failures nor resets it (REQ-5).
+	if !d.Busy {
+		t.recordOutcome(ctx, d)
+	}
 	if d.Delivered {
 		return
 	}
-	t.release(Relay{PeerID: d.PeerID, EndpointID: d.EndpointID, TodoID: d.TodoID}, d.Result)
+	r := Relay{PeerID: d.PeerID, EndpointID: d.EndpointID, TodoID: d.TodoID}
+	reason := d.Result
+	var rpc *RPCError
+	if errors.As(d.Err, &rpc) {
+		reason = fmt.Sprintf("%s (%d)", d.Result, rpc.Code)
+	}
+	if errors.Is(d.Err, ErrRPCRefused) {
+		t.refused(ctx, r, reason)
+		return
+	}
+	t.giveBack(r, reason, true)
 }
 
 // recordOutcome reports a finished relay to its peer's health (SPEC-0040 REQ-5): a delivered one
@@ -186,17 +203,32 @@ func deliveryStatus(d Delivery) int {
 
 // onAbandon gives back the claim of a relay the worker dropped without an outcome at shutdown.
 func (t *Trigger) onAbandon(r Relay) {
-	t.release(r, "shutdown")
+	t.giveBack(r, "shutdown", false)
 }
 
-// release returns a relay-held claim to pending, recording why on the attempt it opened. A release
-// that finds the todo no longer claimed by the relay — the reaper re-queued it, or a frame closed
-// it — is ErrConflict and changes nothing, which is the right outcome.
-func (t *Trigger) release(r Relay, reason string) {
+// refused fails a todo whose message the peer can never accept. That spends one of its attempts, so
+// a message no version of the peer will take ends as a dead letter its human sees and not as a
+// relay repeated for ever; the scheduled retry between is there for a peer that is fixed meanwhile.
+func (t *Trigger) refused(ctx context.Context, r Relay, reason string) {
+	if _, err := t.opts.Store.FailTodoWith(ctx, r.EndpointID, r.TodoID, RelayClaimant, store.Report{Summary: "relay refused: " + reason}); err != nil {
+		if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+			return
+		}
+		t.log.Warn("agent relay: fail refused todo", "peer", r.PeerID, "endpoint", r.EndpointID, "todo", r.TodoID, "err", err)
+		return
+	}
+	t.log.Warn("agent relay refused by its peer", "peer", r.PeerID, "endpoint", r.EndpointID, "todo", r.TodoID, "reason", reason)
+}
+
+// giveBack returns a relay-held claim to pending, recording why on the attempt it opened, and has
+// the todo relayed again: after a growing wait with backoff, at the next sweep without. A give-back
+// that finds the todo no longer claimed by the relay (the reaper re-queued it, or a frame closed
+// it) is ErrConflict and changes nothing, which is the right outcome.
+func (t *Trigger) giveBack(r Relay, reason string, backoff bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
 	summary := fmt.Sprintf("relay not delivered: %s", reason)
-	if _, err := t.opts.Store.ReleaseTodoWith(ctx, r.EndpointID, r.TodoID, RelayClaimant, store.Report{Summary: summary}); err != nil {
+	if _, err := t.opts.Store.DeferRelay(ctx, r.EndpointID, r.TodoID, RelayClaimant, store.Report{Summary: summary}, backoff); err != nil {
 		if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
 			return
 		}

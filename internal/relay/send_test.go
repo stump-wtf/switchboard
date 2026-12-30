@@ -34,6 +34,8 @@ type sendStore struct {
 	auth   store.PeerAuthSecret
 	hashes []string
 	tasks  []string
+	frames []store.RelayFrame
+	owners []string
 }
 
 func (f *sendStore) RelayPeerAuth(context.Context, string) (store.PeerAuthSecret, error) {
@@ -46,6 +48,13 @@ func (f *sendStore) SetRelayCallback(_ context.Context, _, _, tokenHash, taskID 
 	f.hashes = append(f.hashes, tokenHash)
 	f.tasks = append(f.tasks, taskID)
 	return nil
+}
+
+func (f *sendStore) ApplyRelayFrame(ctx context.Context, _, _, owner string, fr store.RelayFrame, _ time.Duration) (store.RelayFrameResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.frames, f.owners = append(f.frames, fr), append(f.owners, owner)
+	return store.RelayFrameResult{}, ctx.Err()
 }
 
 // relayResolver answers one public name and one private one.

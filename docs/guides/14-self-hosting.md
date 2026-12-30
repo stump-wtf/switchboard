@@ -49,7 +49,7 @@ Everything comes from the environment; `serve` takes no flags.
 | `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks may target despite the private-address rule. Off by default. Until `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` is set, A2A peer card fetches fall back to this list. **Read the warning below before setting it.** |
 | `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` | empty | Comma-separated CIDRs that A2A peer Agent Card fetches (registration and refresh) and the card's work URL may target despite the private-address rule. Off by default. Empty falls back to `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS`, so a deployment that set only the notify-hook list before peers existed keeps working; **the same warning applies**. |
 | `SWITCHBOARD_A2A_PEER_CARD_TTL` | `24h` | How stale a peer's cached Agent Card may be before its next use re-fetches it. A refresh that fails keeps the old card. Must be a positive duration. |
-| `SWITCHBOARD_RELAY_QUEUE_SIZE` | `1024` | Relays the agent-relay delivery queue holds per instance. A relay produced while it is full is dropped and counted; its todo stays pending and claimable. |
+| `SWITCHBOARD_RELAY_QUEUE_SIZE` | `1024` | Relays the agent-relay delivery queue holds per instance. A relay produced while it is full is dropped and counted; its todo stays pending and claimable, and is relayed again. |
 | `SWITCHBOARD_RELAY_WORKERS` | `8` | Relays one instance delivers at once. |
 | `SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT` | `5s` | How long one relay attempt may take, connection to response headers. A slower peer is a timeout attempt and is retried. |
 | `SWITCHBOARD_RELAY_MAX_ATTEMPTS` | `3` | Attempts one relay gets, 1 to 3. The spec caps it at three. |

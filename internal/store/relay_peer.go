@@ -170,7 +170,8 @@ func (s *Store) SetRelayCallback(ctx context.Context, endpointID, id, tokenHash,
 	_, err := s.pool.Exec(ctx, `
 		UPDATE todos SET
 			relay_token_hash = CASE WHEN $3::text = '' THEN relay_token_hash ELSE $3::text END,
-			a2a_task_id = CASE WHEN $4::text = '' THEN a2a_task_id ELSE $4::text END
+			a2a_task_id = CASE WHEN $4::text = '' THEN a2a_task_id ELSE $4::text END,
+			relay_deferrals = CASE WHEN $4::text = '' THEN relay_deferrals ELSE 0 END
 		WHERE id = $2 AND endpoint_id = $1 AND queue <> 'quarantine'`, endpointID, id, tokenHash, taskID)
 	if err != nil {
 		return fmt.Errorf("store: set relay callback on todo %s: %w", id, err)

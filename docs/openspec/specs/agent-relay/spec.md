@@ -32,6 +32,12 @@ state machine. See
 > back was never recovered: an unleased `pending` todo has no lease to expire. REQ-1, REQ-3 and
 > REQ-4 carry the change.
 
+> **Amended 2026-12-29, an error inside a 200, and re-sending** (issue #704). A2A carries its errors as
+> JSON-RPC, so a `2xx` may have started nothing; REQ-2 and REQ-4 now read the answer. A relay that was
+> not delivered is sent again after a wait rather than left for a pull that, for a push-only peer,
+> never comes. A peer with no room is `busy`, which is neither a failure of the peer nor an attempt at
+> the todo. REQ-1, REQ-2, REQ-4, REQ-5 and REQ-7 carry the change.
+
 The queue stays the ledger. A relay that is never configured, fails, times out, or is disabled loses
 nothing: the todo is `pending` and `claim_next` returns it. Terms:
 
@@ -55,6 +61,8 @@ A relay MUST fire for these transitions into `pending`:
 * `requeued`: a claimed todo returns to `pending` because its lease expired, or a failed todo
   re-enters `pending` when its retry is due.
 
+It MUST also fire again for a todo an undelivered relay gave back, when that re-send is due (REQ-4).
+
 The re-queue path MUST re-apply the sender-gate predicate to the rows it moved before considering any
 relay, exactly as SPEC-0024 REQ-6 requires for hooks. A relay MUST NOT fire for doorbell heartbeat
 re-rings, for redeliveries that dedup onto an existing todo, or for a todo leaving `pending`.
@@ -72,7 +80,8 @@ transitions, which are legal only from `claimed` under the claim's owner. It fol
   session that pulled it with the peer's credential), or in a terminal or interrupt state. That todo
   is the other owner's; no second `message/send` is sent for it.
 * A relay whose every attempt ends in failure MUST release its claim, so the todo returns to `pending`
-  and stays claimable by pull and by the next wake. The lossless contract below is unchanged.
+  and stays claimable by pull, and MUST be re-sent under REQ-4. The attempt that claim counted MUST be
+  given back: the peer started nothing, so waiting for it MUST NOT use up the todo's `max_attempts`.
 * A `working`, `submitted`, or artifact frame MUST heartbeat the relay's claim, so a long turn does
   not look like a dead peer. An interrupt state keeps the lease under the interrupt-lease TTL
   ([SPEC-0018](../a2a-tasks/spec.md), ADR-0046) exactly as it does for a worker.
@@ -130,7 +139,11 @@ The card `url` MUST be re-validated by the SSRF guard (`internal/push.Validator`
 every dial: HTTPS unless `PushAllowHTTP`, no userinfo, at most 2048 bytes, re-resolved at dial, no
 redirects followed. Each attempt MUST time out after 5 seconds covering connection, TLS and response
 headers; switchboard MUST read at most 64 KiB of the response body and then discard it. A `2xx`
-status counts as delivered; the response's `Task` id (when present) MUST be recorded on the todo.
+status counts as delivered unless its body is a JSON-RPC `error` that no task precedes, which is
+handled under REQ-4. The response's `Task` id (when present) MUST be recorded on the todo. A `2xx` with
+a direct message reply and no task is delivered. A `2xx` whose task is already `failed` or `rejected`
+MUST be applied to the todo as the same callback frame would be (REQ-3). Of a JSON-RPC error,
+switchboard MUST record only its class and code, never the peer's text.
 
 #### Scenario: The peer gets the whole work item
 
@@ -204,8 +217,26 @@ resolve at attempt time is a network error and nothing is dialled; only an addre
 rejects is `rejected_ssrf`, and that is never retried. Any other status, including every `3xx` and
 every `4xx` except `408` and `429`, MUST end the relay without retry.
 
-Pending attempts MUST NOT be persisted. A restart loses in-flight relays and nothing else: the
-relay's claim lapses with its lease, the todo returns to `pending`, and the next wake re-fires —
+A `2xx` carrying a JSON-RPC error (REQ-2) is one of:
+
+| Class | When | What happens |
+|-------|------|--------------|
+| `busy` | an error detail's metadata carries `retryAfterMs`: the peer is up and has no room | ends the relay at once; re-sent later |
+| `rpc_refused` | `-32700`, `-32600`, `-32601`, `-32602`, `-32003`, `-32005` or `-32009`, without `retryAfterMs` | ends the relay; the todo is failed, so it retries on its own backoff and dead-letters at `max_attempts` |
+| `rpc_error` | any other code | retried like a `5xx` |
+
+A relay whose last attempt was `429` is `busy` too.
+
+**Re-sending.** A relay that ends undelivered, other than `rpc_refused`, MUST release its claim and
+stamp the todo with when it is sent again: about 30 seconds later, doubling per undelivered relay in a
+row to at most 5 minutes, jittered. A relay switchboard called off itself (shutdown, a full delivery
+queue) is due at once. The due time MUST be stored on the todo, so it survives a restart, and one due
+todo MUST be handed to one instance. A re-send is a new relay: it passes REQ-1's gate and claim again,
+and carries a new `messageId` and callback token. Any claim of the todo cancels it. A todo whose peer is
+disabled or whose queue is paused stays due.
+
+In-flight attempts MUST NOT be persisted. A restart that cannot release a relay's claim loses only the
+attempt: the claim lapses with its lease, the todo returns to `pending`, and the next wake re-fires —
 the ADR-0013 contract.
 
 #### Scenario: Unreachable peer
@@ -213,7 +244,20 @@ the ADR-0013 contract.
 - **GIVEN** a peer whose card `url` accepts no connections
 - **WHEN** a verified delivery creates a todo
 - **THEN** the ingest response time is unchanged, the peer records a failed relay after 3 attempts,
-  and the released todo is `pending` and claimable
+  and the released todo is `pending`, claimable, and due to be sent again
+
+#### Scenario: A peer with no room is asked again
+
+- **GIVEN** a peer that answers `200` with a JSON-RPC error naming `retryAfterMs`
+- **WHEN** a relay is sent to it more times than the todo's `max_attempts`
+- **THEN** the todo is `pending` between relays and never dead-lettered, `consecutive_failures` does not
+  move, and the first relay sent once the peer has room is delivered
+
+#### Scenario: A refused message dead-letters
+
+- **GIVEN** a peer that answers every relay with a JSON-RPC `-32602`
+- **WHEN** the todo has been relayed `max_attempts` times
+- **THEN** it is dead-lettered, with the class and code recorded on its attempts
 
 #### Scenario: Queue overflow
 
@@ -227,7 +271,7 @@ the ADR-0013 contract.
 Each peer MUST record `last_relay_at`, `last_status` (the HTTP status, or null for a network error),
 `last_error` (a short classified reason such as `timeout`, `tls`, `rejected_ssrf`, or `card_404`,
 never response body text), and `consecutive_failures` (failed relays in a row). A delivered relay MUST
-reset `consecutive_failures` to 0. When it reaches 10, the peer MUST be disabled with
+reset `consecutive_failures` to 0. A `busy` relay (REQ-4) MUST change none of these: the peer is up. When it reaches 10, the peer MUST be disabled with
 `disabled_reason = "consecutive_failures"` and a warning logged; a disabled peer's todos stay
 `pending` and claimable by pull.
 
@@ -271,9 +315,9 @@ Switchboard MUST add these series to the SPEC-0023 registry, with bounded labels
 
 ```
 switchboard_relay_relays_total{outcome}        counter
-   # outcome: delivered|failed|dropped
+   # outcome: delivered|failed|dropped|busy
 switchboard_relay_attempts_total{result}       counter
-   # result: 2xx|3xx|4xx|5xx|timeout|network|tls|rejected_ssrf
+   # result: 2xx|3xx|4xx|5xx|timeout|network|tls|rejected_ssrf|busy|rpc_error|rpc_refused
 switchboard_relay_peers_disabled_total{reason} counter
    # reason: consecutive_failures|operator
 ```

@@ -404,10 +404,10 @@ func TestAttemptClosedOutcomeIsBounded(t *testing.T) {
 func TestRelaySeries(t *testing.T) {
 	m := New(Options{})
 	m.InitRelaySeries()
-	for _, o := range []string{"delivered", "failed", "dropped"} {
+	for _, o := range []string{"delivered", "failed", "dropped", "busy"} {
 		mustValue(t, m, "switchboard_relay_relays_total", map[string]string{"outcome": o}, 0)
 	}
-	for _, r := range []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf"} {
+	for _, r := range []string{"2xx", "3xx", "4xx", "5xx", "timeout", "network", "tls", "rejected_ssrf", "busy", "rpc_error", "rpc_refused"} {
 		mustValue(t, m, "switchboard_relay_attempts_total", map[string]string{"result": r}, 0)
 	}
 	for _, r := range []string{"consecutive_failures", "operator"} {

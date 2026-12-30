@@ -48,7 +48,7 @@ func TestIsV10(t *testing.T) {
 	}
 }
 
-func TestTaskIDFromSendResponse(t *testing.T) {
+func TestReadSendAnswerTaskID(t *testing.T) {
 	for name, tc := range map[string]struct{ body, want string }{
 		"empty":                {"", ""},
 		"not json":             {"ok", ""},
@@ -76,7 +76,7 @@ func TestTaskIDFromSendResponse(t *testing.T) {
 			""},
 		"sse no result": {`data: {"jsonrpc":"2.0","id":"m1"}` + "\n\n", ""},
 	} {
-		if got := TaskIDFromSendResponse([]byte(tc.body)); got != tc.want {
+		if got := ReadSendAnswer([]byte(tc.body)).TaskID; got != tc.want {
 			t.Errorf("%s: got %q, want %q", name, got, tc.want)
 		}
 	}

@@ -131,25 +131,6 @@ func SummaryText(title string) string {
 	return s
 }
 
-// TaskIDFromSendResponse reads the id of the Task a peer answered with. The response is advisory
-// (design.md "A slow responder is a timeout"): anything that is not a Task (a Message, an error
-// envelope, a body that is not JSON) carries no id, so this returns "" and never fails.
-//
-// It reads both wire shapes the relay dials (#679). A v0.3 `message/send` answers one JSON-RPC
-// envelope whose result is a Task — with the `kind: "task"` discriminator or bare — or a Message.
-// An A2A 1.0 `SendStreamingMessage` answers a stream of JSON-RPC envelopes, one per `data:` line
-// of a server-sent-event body, whose result is the StreamResponse union: `task`, `message`,
-// `statusUpdate` or `artifactUpdate`, task states spelled TASK_STATE_*. The first envelope
-// carrying a task id wins; a body that is neither shape carries none.
-func TaskIDFromSendResponse(body []byte) string {
-	for _, chunk := range jsonRPCChunks(body) {
-		if id := taskIDFromEnvelope(chunk); id != "" {
-			return id
-		}
-	}
-	return ""
-}
-
 // jsonRPCChunks splits a response body into the JSON-RPC envelopes it carries: the whole body for
 // a plain JSON answer (v0.3, or 1.0's non-streaming shape), one chunk per `data:` line for a
 // server-sent-event stream. SSE comment lines (`: keep-alive`) and the `id:`/`event:` lines carry
