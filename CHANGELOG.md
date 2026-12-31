@@ -42,6 +42,20 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   `busy` and the results `busy`, `rpc_error` and `rpc_refused`. Migration `0046_relay_after` adds two
   columns to `todos`. ([SPEC-0040](docs/openspec/specs/agent-relay/spec.md) REQ-2, REQ-4).
 
+### Security
+
+- **Humans are keyed on the OIDC issuer and subject, not the subject alone.** The `humans` table was
+  unique on `oidc_subject` across the whole instance, and an OIDC `sub` is unique only within its
+  issuer: a second issuer, or a provider that lets its users choose a subject, that presented a
+  `sub` equal to an existing human's signed in as that human and reached their agents, endpoints and
+  todos. Every provider now names an issuer (`https://id.example.com` for OIDC, `github.com` for
+  GitHub) and the same subject at two issuers is two humans. Migration `0047_human_issuer` splits
+  GitHub's `github.com|<id>` subjects into that issuer and the bare id, writes GitHub session
+  provenance the same way (`sessions.issuer` becomes `github.com`), and backfills each human's
+  issuer from its newest session's provenance. A human it cannot attribute keeps an empty issuer,
+  which no login can reach, and the server warns at startup until the row is attributed by hand; the
+  [upgrade note](docs/guides/15-upgrading.md) has the query and the fix. (#428)
+
 ## [0.15.0] - 2026-12-28
 
 A2A support reaches MVP: Switchboard hands a todo to an external A2A agent and closes it from the

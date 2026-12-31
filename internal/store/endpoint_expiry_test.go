@@ -39,7 +39,7 @@ func expiryFixture(t *testing.T, s *Store, ctx context.Context, humanID, name, h
 // (valid until revoked).
 func TestVendPersistsExpiry(t *testing.T) {
 	s, ctx := testStore(t)
-	h, err := s.UpsertHuman(ctx, "pocket|expiry", "Eve", "eve@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|expiry", "Eve", "eve@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestVendPersistsExpiry(t *testing.T) {
 // enforcement": subsequent bearer access fails identically to revocation.
 func TestEndpointByCredHashRejectsExpired(t *testing.T) {
 	s, ctx := testStore(t)
-	h, err := s.UpsertHuman(ctx, "pocket|expiry", "Eve", "eve@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|expiry", "Eve", "eve@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
@@ -124,7 +124,7 @@ func TestEndpointByCredHashRejectsExpired(t *testing.T) {
 // and is idempotent: a second sweep returns nothing because the rows are no longer active.
 func TestExpireEndpointsFlipsOnlyPassedExpiry(t *testing.T) {
 	s, ctx := testStore(t)
-	h, err := s.UpsertHuman(ctx, "pocket|expiry", "Eve", "eve@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|expiry", "Eve", "eve@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}

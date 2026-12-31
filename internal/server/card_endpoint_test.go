@@ -26,7 +26,7 @@ func cardPath(id string) string { return "/a/" + id + "/.well-known/agent-card.j
 func TestAgentCardDiscoverableServesCard(t *testing.T) {
 	r, st, ctx := newDBRouter(t)
 
-	h, err := st.UpsertHuman(ctx, "test|owner", "Ada Lovelace", "ada-secret@example.com")
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", "test|owner", "Ada Lovelace", "ada-secret@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestAgentCardDiscoverableServesCard(t *testing.T) {
 func TestAgentCardHidesNonDiscoverableAndUnknown(t *testing.T) {
 	r, st, ctx := newDBRouter(t)
 
-	h, err := st.UpsertHuman(ctx, "test|owner2", "Owner Two", "owner2@example.com")
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", "test|owner2", "Owner Two", "owner2@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}

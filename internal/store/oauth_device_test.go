@@ -69,7 +69,7 @@ func TestOAuthDevicePollStampIsPrevious(t *testing.T) {
 // unspent; exactly one poll redeems it; a denial or an expiry ends the request instead.
 func TestOAuthDeviceSpendIsSingleUseCAS(t *testing.T) {
 	s, ctx := testStore(t)
-	h, err := s.UpsertHuman(ctx, "pocket|dev1", "Ada", "ada@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|dev1", "Ada", "ada@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestOAuthDeviceSpendIsSingleUseCAS(t *testing.T) {
 // expired request accepts no decision at all.
 func TestOAuthDeviceDenyIsFinal(t *testing.T) {
 	s, ctx := testStore(t)
-	h, err := s.UpsertHuman(ctx, "pocket|dev2", "Ada", "ada@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|dev2", "Ada", "ada@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
@@ -149,11 +149,11 @@ func TestOAuthDeviceDenyIsFinal(t *testing.T) {
 // window reopens on its own.
 func TestOAuthDeviceEntryRateLimit(t *testing.T) {
 	s, ctx := testStore(t)
-	h, err := s.UpsertHuman(ctx, "pocket|dev3", "Ada", "ada@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|dev3", "Ada", "ada@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
-	other, err := s.UpsertHuman(ctx, "pocket|dev4", "Joe", "joe@example.com")
+	other, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|dev4", "Joe", "joe@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}

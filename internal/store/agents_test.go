@@ -11,7 +11,7 @@ import (
 // mustHuman seeds a human principal for ownership tests.
 func mustHuman(t *testing.T, s *Store, ctx context.Context, subject, name string) Human {
 	t.Helper()
-	h, err := s.UpsertHuman(ctx, subject, name, "")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", subject, name, "")
 	if err != nil {
 		t.Fatalf("upsert human %s: %v", subject, err)
 	}

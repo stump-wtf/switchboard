@@ -167,9 +167,9 @@ func (s *Store) HumanByOAuthToken(ctx context.Context, tokenHash string) (Human,
 		FROM humans hu
 		WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND t.expires_at > now()
 		  AND hu.id = t.human_id
-		RETURNING hu.id::text, hu.oidc_subject, hu.display_name, hu.email, hu.created_at`,
+		RETURNING hu.id::text, hu.issuer, hu.oidc_subject, hu.display_name, hu.email, hu.created_at`,
 		tokenHash,
-	).Scan(&h.ID, &h.OIDCSubject, &h.DisplayName, &h.Email, &h.CreatedAt)
+	).Scan(&h.ID, &h.Issuer, &h.OIDCSubject, &h.DisplayName, &h.Email, &h.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Human{}, ErrNotFound
 	}

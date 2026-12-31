@@ -326,7 +326,8 @@ Then set the three `SWITCHBOARD_OIDC_*` variables and restart.
 
 Switchboard trusts the issuer wholesale and enforces no assurance claim, which is only appropriate
 for a provider you control and would trust for admin access. **Users are created on first
-sign-in**, keyed on the OIDC subject, so whoever can authenticate at your provider can sign in here.
+sign-in**, keyed on the OIDC issuer and subject, so whoever can authenticate at your provider can sign
+in here.
 Restrict access at the provider.
 
 To confirm it worked: open `/login`. With OIDC configured you get a login button; with nothing

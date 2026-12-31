@@ -29,7 +29,7 @@ func seedWidenTarget(t testing.TB, s *Store, ctx context.Context, label string, 
 	t.Helper()
 	n := seedEndpointCounter.Add(1)
 	uniq := fmt.Sprintf("%s-%d", label, n)
-	h, err := s.UpsertHuman(ctx, "pocket|"+uniq, label, uniq+"@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|"+uniq, label, uniq+"@example.com")
 	if err != nil {
 		t.Fatalf("seed human: %v", err)
 	}
@@ -211,7 +211,7 @@ func TestWidenCannotNarrow(t *testing.T) {
 func TestWidenIsRefusedOutsideOwnership(t *testing.T) {
 	s, ctx := testStore(t)
 	_, endpointID := seedWidenTarget(t, s, ctx, "owner", []string{"lane-a"}, 2)
-	otherHuman, err := s.UpsertHuman(ctx, "pocket|not-the-owner", "Other", "other@example.com")
+	otherHuman, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|not-the-owner", "Other", "other@example.com")
 	if err != nil {
 		t.Fatalf("seed other human: %v", err)
 	}
@@ -269,7 +269,7 @@ func TestWidenLeavesTheCredentialAlone(t *testing.T) {
 // that credential again after a widen and see that it still works.
 func seedWidenTargetWithCred(t testing.TB, s *Store, ctx context.Context, label, credHash string, webhookQueues []string, webhookMax int) (string, string) {
 	t.Helper()
-	h, err := s.UpsertHuman(ctx, "pocket|"+credHash, label, credHash+"@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|"+credHash, label, credHash+"@example.com")
 	if err != nil {
 		t.Fatalf("seed human: %v", err)
 	}

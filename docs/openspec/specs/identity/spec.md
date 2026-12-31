@@ -10,7 +10,7 @@ implements: [ADR-0011]
 
 Switchboard has exactly one class of principal: the **human**. Humans authenticate via OIDC against
 **Pocket ID**, a passkey-only identity provider that holds humans only — no agents or bots are ever
-principals in the IdP. A successful login upserts the human (keyed on the OIDC subject) and mints a
+principals in the IdP. A successful login upserts the human (keyed on the OIDC issuer and subject) and mints a
 server-side, revocable session carried by an opaque, hashed cookie token. This human identity is what
 makes every agent action attributable: an agent's vended endpoint ([SPEC-0007](../vended-endpoints/spec.md))
 is owned by an agent, which is owned by a human established through this capability.
@@ -68,17 +68,26 @@ establish a session. On success, switchboard MUST clear the state cookie.
 - **THEN** switchboard upserts the human from the token's `sub`/`name`/`email` and establishes a
   session
 
-### Requirement: Human Upsert Keyed on OIDC Subject
+### Requirement: Human Upsert Keyed on Issuer and Subject
 
-The human record MUST be keyed on the OIDC subject (`sub`). Login MUST upsert: insert on first login,
-and on return update mutable profile fields (display name, email) without changing identity. The IdP
-MUST hold humans only; no agent identity is ever created in the IdP.
+The human record MUST be keyed on the pair (issuer, subject): the OIDC issuer (`iss`) and subject
+(`sub`). An OIDC `sub` is unique only within its issuer, and a provider may let its users choose one,
+so the subject alone MUST never identify a human. Login MUST upsert: insert on first login, and on
+return update mutable profile fields (display name, email) without changing identity. The IdP MUST
+hold humans only; no agent identity is ever created in the IdP.
 
 #### Scenario: Returning human is not duplicated
 
-- **WHEN** a previously seen human logs in again with the same OIDC subject
+- **WHEN** a previously seen human logs in again through the same issuer with the same OIDC subject
 - **THEN** switchboard updates the existing human's profile fields in place and does not create a
   second human record
+
+#### Scenario: Same subject at another issuer is another human
+
+- **WHEN** an issuer other than the one an existing human signed in through presents a `sub` equal to
+  that human's
+- **THEN** switchboard creates a separate human for it, and the existing human's agents, endpoints
+  and todos are not reachable through the new one
 
 ### Requirement: Server-Side Session Establishment
 

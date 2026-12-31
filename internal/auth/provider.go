@@ -12,17 +12,19 @@ import (
 
 // identity is what a provider hands back after a completed login: the verified
 // principal plus the provenance the session must record. Issuer is the trusted
-// issuer string (the OIDC issuer URL, or "https://github.com/" for the GitHub
-// provider); Subject is the provider-side subject; HumanSubject is the key the
-// human row is upserted on (OIDC uses its raw sub; GitHub namespaces its
-// numeric id so a Pocket ID sub can never collide with a GitHub account).
-// Governing: SPEC-0021 REQ "Session Parity and Provenance".
+// issuer string in the operator form of SPEC-0033 REQ "Operator and User
+// Profiles" (the OIDC issuer URL, or "github.com" for the GitHub provider) and
+// Subject the provider-side subject; together they are the key the human row is
+// upserted on, so the same subject at two issuers is two humans. Neither is
+// ever empty: an OIDC `sub` is unique only within its issuer, and a blank
+// issuer is what migration 0047 writes for unknown provenance.
+// Governing: SPEC-0021 REQ "Session Parity and Provenance"; ADR-0038, SPEC-0033
+// REQ "Closing the Audited Surfaces" (F15).
 type identity struct {
-	Issuer       string
-	Subject      string // provider-side subject, recorded as session provenance
-	HumanSubject string // the humans.oidc_subject key this identity maps to
-	Name         string
-	Email        string
+	Issuer  string
+	Subject string // provider-side subject, recorded as session provenance
+	Name    string
+	Email   string
 }
 
 // AuthProvider is one human-login method behind the shared /auth/login and
@@ -122,8 +124,10 @@ func (p *pocketIDProvider) Finish(ctx context.Context, st oidcState, code string
 		Email string `json:"email"`
 	}
 	_ = idToken.Claims(&claims)
+	// The verifier is pinned to the configured issuer, so idToken.Issuer is that issuer and the
+	// `sub` is unique within it: the pair, not the bare sub, names the human.
 	return identity{
-		Issuer: idToken.Issuer, Subject: idToken.Subject, HumanSubject: idToken.Subject,
+		Issuer: idToken.Issuer, Subject: idToken.Subject,
 		Name: claims.Name, Email: claims.Email,
 	}, nil
 }

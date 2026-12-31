@@ -62,7 +62,7 @@ const relayCallbackToken = "VVVVVVVVVVVVVVVVVVVVVVU"
 func newCallbackFixture(t *testing.T) *callbackFixture {
 	t.Helper()
 	r, st, ctx := newDBRouter(t)
-	h, err := st.UpsertHuman(ctx, "relay-cb|human", "cb", "cb@example.test")
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", "relay-cb|human", "cb", "cb@example.test")
 	if err != nil {
 		t.Fatalf("human: %v", err)
 	}

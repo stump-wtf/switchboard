@@ -98,7 +98,7 @@ func newLiveBoardRouter(t *testing.T) (chi.Router, *store.Store, context.Context
 	st := store.New(pool)
 	// Vend the webhook's owning tenant before the board hooks are attached, so the fixture's own
 	// setup writes cannot be mistaken for board traffic on the SSE wire.
-	operator, err := st.UpsertHuman(ctx, "board-live-operator", "Board Operator", "board-op@example.com")
+	operator, err := st.UpsertHuman(ctx, "https://id.example.com", "board-live-operator", "Board Operator", "board-op@example.com")
 	if err != nil {
 		t.Fatalf("upsert receiver-owner human: %v", err)
 	}

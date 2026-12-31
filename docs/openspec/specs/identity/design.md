@@ -11,7 +11,8 @@ proves who they are and how switchboard carries that identity through a request.
 The MVP is implemented in `internal/auth/auth.go`: switchboard is an OIDC relying party against Pocket
 ID (a passkey-only IdP holding humans only). Login runs the authorization-code flow with PKCE + nonce;
 the callback verifies state, exchanges the code, verifies the ID token against the issuer, checks the
-nonce, upserts the human (`store.UpsertHuman`, keyed on OIDC `sub`), and mints a server-side session
+nonce, upserts the human (`store.UpsertHuman`, keyed on the OIDC issuer and `sub`), and mints a
+server-side session
 (`store.CreateSession` stores only the SHA-256 hash of an opaque cookie token). `RequireHuman`
 middleware gates the human UI and redirects unauthenticated requests to `/login`. Routes are wired in
 `internal/server/server.go` (`/login`, `/auth/login`, `/auth/callback`, `/auth/dev-login`, `/logout`).
@@ -105,7 +106,7 @@ sequenceDiagram
     IdP->>SB: tokens incl. id_token
     SB->>SB: verify id_token signature vs issuer; check nonce
     Note over SB: no amr/acr step-up check (ADR-0011: issuer is passkey-only)
-    SB->>Store: UpsertHuman(sub, name, email)
+    SB->>Store: UpsertHuman(iss, sub, name, email)
     SB->>Store: CreateSession(hash(opaque token), human_id, TTL)
     SB->>Browser: Set-Cookie sb_session (HttpOnly, SameSite=Lax) + 302 /
 ```
@@ -130,7 +131,7 @@ sequenceDiagram
 ```
 
 Data model (from `0001_init.sql`): `sessions.token_hash` (PK) references `humans.id`; the human is
-keyed on `oidc_subject` (unique). No agent rows exist here — agents live under
+keyed on `(issuer, oidc_subject)` (unique). No agent rows exist here — agents live under
 [SPEC-0007](../vended-endpoints/spec.md).
 
 ## Risks / Trade-offs

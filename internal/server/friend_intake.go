@@ -42,16 +42,17 @@ const intakeLiveRequestQuota = 16
 // handler unit-testable without PostgreSQL. *store.Store satisfies it.
 type friendIntakeStore interface {
 	PublishedPersonaByID(ctx context.Context, id string) (store.Persona, error)
-	UpsertHuman(ctx context.Context, subject, displayName, email string) (store.Human, error)
+	UpsertHuman(ctx context.Context, issuer, subject, displayName, email string) (store.Human, error)
 	CountLiveFriendRequestsFrom(ctx context.Context, fromHuman string) (int, error)
 	CreateFriendRequest(ctx context.Context, p store.CreateFriendRequestParams) (store.FriendEdge, error)
 }
 
 // provenanceVerifier verifies a friend request's OIDC-signed human provenance and returns the
-// attested subject (plus display name/email for the legible pending-request row). *auth.Authenticator
-// satisfies it; a fake satisfies it in tests. A non-nil error MUST be surfaced as unauthenticated.
+// attested issuer and subject (the requester's key) plus display name/email for the legible
+// pending-request row. *auth.Authenticator satisfies it; a fake satisfies it in tests. A non-nil
+// error MUST be surfaced as unauthenticated.
 type provenanceVerifier interface {
-	VerifyProvenance(ctx context.Context, rawToken string) (subject, name, email string, err error)
+	VerifyProvenance(ctx context.Context, rawToken string) (issuer, subject, name, email string, err error)
 }
 
 // friendIntake is the A2A friend-request intake handler.
@@ -111,7 +112,7 @@ func (h *friendIntake) Intake(w http.ResponseWriter, r *http.Request) {
 		writeIntakeErr(w, http.StatusUnauthorized, "unauthenticated", "missing OIDC-signed provenance")
 		return
 	}
-	subject, name, email, err := h.verifier.VerifyProvenance(r.Context(), body.Provenance)
+	issuer, subject, name, email, err := h.verifier.VerifyProvenance(r.Context(), body.Provenance)
 	if err != nil {
 		if errors.Is(err, auth.ErrProvenanceUnavailable) {
 			// No trusted issuer configured: we cannot attest anyone, so we refuse rather than record an
@@ -145,9 +146,11 @@ func (h *friendIntake) Intake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Map the attested OIDC subject to its canonical local human row: from_human is a humans.id FK
-	// (the requesting human's signed identity, not the agent's self-assertion). Idempotent upsert.
-	requester, err := h.store.UpsertHuman(r.Context(), subject, name, email)
+	// Map the attested (issuer, subject) to its canonical local human row: from_human is a humans.id
+	// FK (the requesting human's signed identity, not the agent's self-assertion). Idempotent upsert,
+	// keyed as a login is so a subject at another issuer never lands on this requester's row
+	// (ADR-0038, SPEC-0033 REQ "Closing the Audited Surfaces", scenario "Same subject at two issuers").
+	requester, err := h.store.UpsertHuman(r.Context(), issuer, subject, name, email)
 	if err != nil {
 		h.log.Error("friend intake: upsert requesting human", "err", err)
 		writeIntakeErr(w, http.StatusInternalServerError, "internal", "internal error")

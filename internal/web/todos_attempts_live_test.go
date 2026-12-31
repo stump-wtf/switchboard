@@ -67,7 +67,7 @@ func newDBHandler(t *testing.T) (*Handler, *store.Store, context.Context) {
 
 func TestLiveTransitionRefreshesTheDrawerAttempts(t *testing.T) {
 	h, st, ctx := newDBHandler(t)
-	human, err := st.UpsertHuman(ctx, "pocket|live-attempts", "Live Attempts", "live-attempts@example.com")
+	human, err := st.UpsertHuman(ctx, "https://id.example.com", "pocket|live-attempts", "Live Attempts", "live-attempts@example.com")
 	if err != nil {
 		t.Fatalf("human: %v", err)
 	}

@@ -91,7 +91,7 @@ func TestMVPRegistrationToDoorbell(t *testing.T) {
 	// The operator principal and its OAuth bearer: an OPERATOR grant (human-bound, minted with
 	// resource = base + "/api" in the real flow). The CLI performs that flow; here the grant's
 	// token row is written directly and its plaintext access token becomes the API bearer.
-	human, err := st.UpsertHuman(ctx, "mvp-e2e-operator", "Operator", "operator@mvp.test")
+	human, err := st.UpsertHuman(ctx, "https://id.example.com", "mvp-e2e-operator", "Operator", "operator@mvp.test")
 	if err != nil {
 		t.Fatalf("upsert operator human: %v", err)
 	}

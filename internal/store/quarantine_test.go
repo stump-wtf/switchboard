@@ -412,7 +412,7 @@ func TestReservedQuarantineQueueRefused(t *testing.T) {
 	if _, err := s.CreateWebhook(ctx, ep, "generic", QueueQuarantine, "token", "tok-reserved", "", 5); !errors.Is(err, ErrReservedQueue) {
 		t.Fatalf("webhook target quarantine = %v, want ErrReservedQueue", err)
 	}
-	h, err := s.UpsertHuman(ctx, "pocket|reserved-h", "R", "reserved@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|reserved-h", "R", "reserved@example.com")
 	if err != nil {
 		t.Fatalf("human: %v", err)
 	}

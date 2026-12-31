@@ -142,7 +142,7 @@ func TestDevLoginEnabledMintsSessionAndWarnsLoudly(t *testing.T) {
 		t.Fatal("enabled dev-login must set a session cookie")
 	}
 	h, err := fs.SessionHuman(context.Background(), hashToken(sc.Value))
-	if err != nil || h.OIDCSubject != "dev|local" {
+	if err != nil || h.Issuer != "dev" || h.OIDCSubject != "local" {
 		t.Fatalf("session must resolve to the fixed local dev human: %+v, %v", h, err)
 	}
 
