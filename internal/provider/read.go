@@ -84,6 +84,52 @@ type WorkItem struct {
 	Draft     bool
 	HTMLURL   string
 	UpdatedAt time.Time
+	// Author is the account that opened the item (the listing row's user.login; "" when the
+	// provider sent no user). Raw is that row as the provider encoded it, kept verbatim so a caller
+	// that synthesizes a delivery from this item (#616) hands routing and the trust gate the
+	// provider's own account of the item rather than a reconstruction of it. Neither feeds listing,
+	// which is why the typed row structs decode neither.
+	Author string
+	Raw    json.RawMessage
+}
+
+// listedRow is one row of a listing page: its typed decode and the bytes it came from.
+type listedRow[T any] struct {
+	value T
+	raw   json.RawMessage
+}
+
+// decodeRows decodes a listing page into its rows, keeping each row's bytes beside its typed decode.
+// A page that is not a JSON array fails once; a row that does not decode names its index, because
+// the provider sent a shape this client does not know and the caller should be able to say which.
+func decodeRows[T any](data []byte, providerName, op, what string) ([]listedRow[T], error) {
+	var raw []json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("provider/%s: %s: decode %s page: %w", providerName, op, what, err)
+	}
+	out := make([]listedRow[T], 0, len(raw))
+	for i, bytes := range raw {
+		var v T
+		if err := json.Unmarshal(bytes, &v); err != nil {
+			return nil, fmt.Errorf("provider/%s: %s: decode %s row %d: %w", providerName, op, what, i, err)
+		}
+		out = append(out, listedRow[T]{value: v, raw: bytes})
+	}
+	return out, nil
+}
+
+// rowAuthor is the listing row's user.login, or "" when the provider sent no user. It reads the raw
+// row so the typed structs can stay limited to what listing needs.
+func rowAuthor(raw json.RawMessage) string {
+	var row struct {
+		User *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if json.Unmarshal(raw, &row) != nil || row.User == nil {
+		return ""
+	}
+	return row.User.Login
 }
 
 // Page is one page of recently-updated items, newest first. NextCursor is

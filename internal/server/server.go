@@ -1,6 +1,6 @@
 // Package server wires the switchboard HTTP surface: webhooks, the human web UI, the vended MCP
 // endpoints (Streamable HTTP; ADR-0017), static assets, and background workers (lease reaper,
-// retention pruner) — one chi router, one PostgreSQL layer.
+// retention pruner, dependency recheck, reconcile pass) — one chi router, one PostgreSQL layer.
 //
 // @joestump 12/21/2026 - The peer registrar hands the oidc descriptor's two ends (#679).
 //
@@ -35,6 +35,7 @@ import (
 	"github.com/stump-wtf/switchboard/internal/oauthsrv"
 	"github.com/stump-wtf/switchboard/internal/presence"
 	"github.com/stump-wtf/switchboard/internal/push"
+	"github.com/stump-wtf/switchboard/internal/reconcile"
 	"github.com/stump-wtf/switchboard/internal/relay"
 	"github.com/stump-wtf/switchboard/internal/routing"
 	"github.com/stump-wtf/switchboard/internal/store"
@@ -234,6 +235,25 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		totals := mtr.PreIntakeRejects(webhookID)
 		return int(totals.Total), int(totals.ByReason[metrics.RejectReasonRateLimited]), totals.Tracked
 	})
+	// The reconcile pass (issue #616, ADR-0063): every SWITCHBOARD_RECONCILE_INTERVAL it reads each
+	// provider-connected webhook's recently-updated items from that webhook's own stored connection
+	// and re-drives the ones intake never recorded — synthesized as forge-shaped deliveries and
+	// admitted by the same trust gate, rules and transaction above, so they can mint work only where
+	// a delivery to that webhook would (ADR-0022). It is a dry run until the operator sets
+	// SWITCHBOARD_RECONCILE_APPLY, so it is safe before any read token exists (#615), and it starts
+	// after mtr exists so its counters land in the process registry. The origin allowlist is the one
+	// the address was stored under, re-checked at read time.
+	reconciler := reconcile.New(st, ing, log, reconcile.Config{Apply: cfg.ReconcileApply}, cfg.ProviderReadOrigins())
+	reconciler.SetMetrics(mtr)
+	if cfg.ReconcileApply {
+		log.Warn("reconcile pass will re-drive stranded items", "reason", "SWITCHBOARD_RECONCILE_APPLY=1",
+			"interval", cfg.ReconcileIntervalOrDefault(),
+			"impact", "an item the provider updated and intake never recorded is synthesized from a provider read and admitted through its webhook's trust gate and rules")
+	} else {
+		log.Info("reconcile pass running as a dry run", "reason", "SWITCHBOARD_RECONCILE_APPLY is unset",
+			"interval", cfg.ReconcileIntervalOrDefault(), "impact", "stranded items are logged and counted, not re-driven")
+	}
+	go reconcileLoop(ctx, reconciler, cfg.ReconcileIntervalOrDefault(), log)
 
 	// The delivery dispatcher subscribes to the store's ready hook: sender-gated creations and
 	// requeues, fired once per transition on the instance that performed it. It is deliberately NOT

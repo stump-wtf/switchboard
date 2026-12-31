@@ -144,13 +144,14 @@ func (g *Gitea) fetchIssues(ctx context.Context, op string, repo Repo, since tim
 	if err != nil {
 		return nil, false, err
 	}
-	var raw []giteaIssue
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, false, fmt.Errorf("provider/gitea: %s: decode issue page: %w", op, err)
+	raw, err := decodeRows[giteaIssue](data, "gitea", op, "issue")
+	if err != nil {
+		return nil, false, err
 	}
 	items := make([]WorkItem, 0, len(raw))
 	reachedPastSince := false
-	for _, issue := range raw {
+	for _, row := range raw {
+		issue := row.value
 		if issue.IsPull {
 			// Gitea rows are issues under the hood; the pull
 			// stream is the one source for PRs, so a PR-shaped
@@ -169,6 +170,8 @@ func (g *Gitea) fetchIssues(ctx context.Context, op string, repo Repo, since tim
 			State:     issue.State,
 			HTMLURL:   issue.HTMLURL,
 			UpdatedAt: updated,
+			Author:    rowAuthor(row.raw),
+			Raw:       row.raw,
 		})
 	}
 	return items, len(raw) >= g.b.pageSize && !reachedPastSince, nil
@@ -183,13 +186,14 @@ func (g *Gitea) fetchPulls(ctx context.Context, op string, repo Repo, since time
 	if err != nil {
 		return nil, false, err
 	}
-	var raw []giteaPull
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, false, fmt.Errorf("provider/gitea: %s: decode pull page: %w", op, err)
+	raw, err := decodeRows[giteaPull](data, "gitea", op, "pull")
+	if err != nil {
+		return nil, false, err
 	}
 	items := make([]WorkItem, 0, len(raw))
 	reachedPastSince := false
-	for _, pull := range raw {
+	for _, row := range raw {
+		pull := row.value
 		updated := pickTime(pull.UpdatedAt, pull.CreatedAt)
 		if !since.IsZero() && updated.Before(since) {
 			reachedPastSince = true
@@ -203,6 +207,8 @@ func (g *Gitea) fetchPulls(ctx context.Context, op string, repo Repo, since time
 			Draft:     pull.Draft,
 			HTMLURL:   pull.HTMLURL,
 			UpdatedAt: updated,
+			Author:    rowAuthor(row.raw),
+			Raw:       row.raw,
 		})
 	}
 	return items, len(raw) >= g.b.pageSize && !reachedPastSince, nil

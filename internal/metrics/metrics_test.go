@@ -125,6 +125,9 @@ func TestDeclaredFamiliesMatchSpec(t *testing.T) {
 	m.NotifyHookNotification(NotifyTypeReady, NotifyDelivered)
 	m.NotifyHookAttempt("2xx")
 	m.NotifyHookDisabled(NotifyDisabledFailed)
+	m.ReconcileRead("wh-1", ReconcileRead)
+	m.ReconcileItem("wh-1", ReconcileStranded)
+	m.ReconcileRedriven("wh-1", "routed")
 
 	want := map[string]string{
 		"switchboard_quarantine_items_total":          "reason",
@@ -142,6 +145,9 @@ func TestDeclaredFamiliesMatchSpec(t *testing.T) {
 		"switchboard_webhook_deliveries_total":        "provider,trust_mode,verdict",
 		"switchboard_routing_decisions_total":         "action,rule_id,webhook",
 		"switchboard_webhook_verify_failures_total":   "provider,reason",
+		"switchboard_reconcile_reads_total":           "outcome,webhook",     // #616, ADR-0063
+		"switchboard_reconcile_items_total":           "outcome,webhook",     // #616, ADR-0063
+		"switchboard_reconcile_redriven_total":        "disposition,webhook", // #616, ADR-0063
 		"switchboard_metrics_collection_errors_total": "collector",
 	}
 	got := familyLabels(t, m)
@@ -479,4 +485,40 @@ func TestNotifyHookSeries(t *testing.T) {
 	nilM.NotifyHookNotification(NotifyTypeReady, NotifyDelivered)
 	nilM.NotifyHookAttempt("2xx")
 	nilM.NotifyHookDisabled(NotifyDisabledByOp)
+}
+
+// TestReconcileLabels: the reconcile families (#616, ADR-0063) count per webhook under the same
+// limiter as routing decisions, and their outcome and disposition labels are closed sets — a value
+// outside them is __other__, never passed through.
+func TestReconcileLabels(t *testing.T) {
+	m := New(Options{})
+	m.ReconcileRead("wh-1", ReconcileRead)
+	m.ReconcileRead("wh-1", ReconcileRead)
+	m.ReconcileRead("wh-1", ReconcileSkipped)
+	m.ReconcileRead("wh-1", "pending") // not a read outcome
+	m.ReconcileItem("wh-1", ReconcileStranded)
+	m.ReconcileItem("wh-1", ReconcileCapped)
+	m.ReconcileItem("wh-1", ReconcileFailed)
+	m.ReconcileRedriven("wh-1", "routed")
+	m.ReconcileRedriven("wh-1", "quarantined")
+	m.ReconcileRedriven("wh-1", "reopened") // not a disposition intake records
+
+	mustValue(t, m, "switchboard_reconcile_reads_total", map[string]string{"webhook": "wh-1", "outcome": "read"}, 2)
+	mustValue(t, m, "switchboard_reconcile_reads_total", map[string]string{"webhook": "wh-1", "outcome": "skipped"}, 1)
+	mustValue(t, m, "switchboard_reconcile_reads_total", map[string]string{"webhook": "wh-1", "outcome": Other}, 1)
+	if _, ok := value(t, m, "switchboard_reconcile_reads_total", map[string]string{"webhook": "wh-1", "outcome": "unreadable"}); ok {
+		t.Error("an outcome nobody counted is present, want honest absence")
+	}
+	mustValue(t, m, "switchboard_reconcile_items_total", map[string]string{"webhook": "wh-1", "outcome": "stranded"}, 1)
+	mustValue(t, m, "switchboard_reconcile_items_total", map[string]string{"webhook": "wh-1", "outcome": "capped"}, 1)
+	mustValue(t, m, "switchboard_reconcile_items_total", map[string]string{"webhook": "wh-1", "outcome": "failed"}, 1)
+	mustValue(t, m, "switchboard_reconcile_redriven_total", map[string]string{"webhook": "wh-1", "disposition": "routed"}, 1)
+	mustValue(t, m, "switchboard_reconcile_redriven_total", map[string]string{"webhook": "wh-1", "disposition": "quarantined"}, 1)
+	mustValue(t, m, "switchboard_reconcile_redriven_total", map[string]string{"webhook": "wh-1", "disposition": Other}, 1)
+
+	// A nil surface is a no-op, like every method here.
+	var none *Metrics
+	none.ReconcileRead("wh-1", ReconcileRead)
+	none.ReconcileItem("wh-1", ReconcileStranded)
+	none.ReconcileRedriven("wh-1", "routed")
 }

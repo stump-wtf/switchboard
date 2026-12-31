@@ -446,3 +446,54 @@ func TestA2APushConfig(t *testing.T) {
 		t.Setenv(tc.env, "")
 	}
 }
+
+// TestReconcileConfig pins #616's operator settings: the pass is a dry run unless the operator turns
+// its writes on (unset or unparseable leaves them off, like every risky opt-in), and the interval is
+// a positive duration or the default — a typo fails startup rather than silently applying the default.
+func TestReconcileConfig(t *testing.T) {
+	t.Setenv("SWITCHBOARD_RECONCILE_INTERVAL", "")
+	for value, want := range map[string]bool{
+		"":      false,
+		"false": false,
+		"0":     false,
+		"maybe": false,
+		"true":  true,
+		"1":     true,
+	} {
+		t.Setenv("SWITCHBOARD_RECONCILE_APPLY", value)
+		if got := FromEnv().ReconcileApply; got != want {
+			t.Errorf("SWITCHBOARD_RECONCILE_APPLY=%q: %v, want %v", value, got, want)
+		}
+	}
+	t.Setenv("SWITCHBOARD_RECONCILE_APPLY", "")
+	def := FromEnv()
+	if def.ReconcileApply {
+		t.Fatal("unset SWITCHBOARD_RECONCILE_APPLY turned writes on; the pass defaults to a dry run")
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	if def.ReconcileInterval != DefaultReconcileInterval || def.ReconcileIntervalOrDefault() != DefaultReconcileInterval {
+		t.Fatalf("ReconcileInterval = %s, want the default %s", def.ReconcileInterval, DefaultReconcileInterval)
+	}
+
+	t.Setenv("SWITCHBOARD_RECONCILE_INTERVAL", " 2h ")
+	cfg := FromEnv()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid interval: %v", err)
+	}
+	if cfg.ReconcileInterval != 2*time.Hour || cfg.ReconcileIntervalOrDefault() != 2*time.Hour {
+		t.Fatalf("ReconcileInterval = %s, want 2h", cfg.ReconcileInterval)
+	}
+	for _, bad := range []string{"0", "-5m", "soon", "1"} {
+		t.Setenv("SWITCHBOARD_RECONCILE_INTERVAL", bad)
+		err := FromEnv().Validate()
+		if err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_RECONCILE_INTERVAL") {
+			t.Errorf("SWITCHBOARD_RECONCILE_INTERVAL=%q: Validate() = %v, want an error naming it", bad, err)
+		}
+	}
+	// A Config built as a literal leaves the interval zero; it resolves to the default, not a busy loop.
+	if got := (Config{}).ReconcileIntervalOrDefault(); got != DefaultReconcileInterval {
+		t.Fatalf("zero interval resolves to %s, want the default", got)
+	}
+}

@@ -71,8 +71,8 @@ func TestGiteaMergesStreamsAndPages(t *testing.T) {
 		t.Fatalf("first items = %+v, want %d items", first.Items, len(wantFirst))
 	}
 	for i := range wantFirst {
-		if first.Items[i] != wantFirst[i] {
-			t.Errorf("first item %d = %+v, want %+v", i, first.Items[i], wantFirst[i])
+		if err := itemMatches(first.Items[i], wantFirst[i]); err != nil {
+			t.Errorf("first item %d: %v", i, err)
 		}
 	}
 	if first.NextCursor == "" {

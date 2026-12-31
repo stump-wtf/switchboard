@@ -74,12 +74,13 @@ func (g *GitHub) ListRecentlyUpdated(ctx context.Context, repo Repo, since time.
 	if err != nil {
 		return nil, err
 	}
-	var raw []githubIssue
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("provider/github: %s: decode issue page: %w", op, err)
+	raw, err := decodeRows[githubIssue](data, "github", op, "issue")
+	if err != nil {
+		return nil, err
 	}
 	page := &Page{NextCursor: next}
-	for _, item := range raw {
+	for _, row := range raw {
+		item := row.value
 		updated := pickTime(item.UpdatedAt, item.CreatedAt)
 		if !since.IsZero() && updated.Before(since) {
 			// Newest-first ordering: this page already reaches past
@@ -99,6 +100,8 @@ func (g *GitHub) ListRecentlyUpdated(ctx context.Context, repo Repo, since time.
 			Draft:     kind == KindPullRequest && item.Draft,
 			HTMLURL:   item.HTMLURL,
 			UpdatedAt: updated,
+			Author:    rowAuthor(row.raw),
+			Raw:       row.raw,
 		})
 	}
 	return page, nil

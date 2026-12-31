@@ -45,6 +45,9 @@ Everything comes from the environment; `serve` takes no flags.
 | `SWITCHBOARD_DEV_LOGIN` | off | Unauthenticated local login. Never in production. |
 | `SWITCHBOARD_WEBHOOK_RATE_RPS` | `10` | Per-client-IP refill rate (requests/second) of the inbound webhook throttle. Raise it if a producer's bursts outrun the bucket: a sender that never retries a `429` — Gitea deliveries among them — loses every event the limiter rejects. Per-webhook bucketing after signature verification is a tracked follow-up. Must be a positive integer. |
 | `SWITCHBOARD_WEBHOOK_BURST` | `20` | Per-client-IP bucket capacity of the same throttle: how many deliveries may arrive at once before throttling starts. Raise it together with the rate for a sender that files batches. Must be a positive integer. |
+| `SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS` | empty | Comma-separated origins (`https://gitea.example.com`, `https://api.github.com`) that a webhook's provider connection may point at, matched exactly — never by prefix. The [reconcile pass](#reconcile-pass) dials only an address inside this list. Empty admits any `https` origin. A malformed entry stops the service at startup. |
+| `SWITCHBOARD_RECONCILE_APPLY` | off | Turns the reconcile pass's writes on. Off, the pass is a dry run: it reads each provider, logs and counts every item it would re-drive, and writes nothing. Set to `1` only after you have read what the dry run reports. See [Reconcile pass](#reconcile-pass). |
+| `SWITCHBOARD_RECONCILE_INTERVAL` | `15m` | How often the reconcile pass runs, once at startup and then on this interval. Must be a positive duration. |
 | `SWITCHBOARD_NOTIFY_HOOK_MAX` | `5` | Per-endpoint ceiling on outbound notify hooks. `0` turns notify hooks off. Notify hooks also require `SWITCHBOARD_SECRET_ENCRYPTION_KEY`: without it, no hook can be created, because a hook secret is never stored in plaintext. |
 | `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks may target despite the private-address rule. Off by default. Until `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` is set, A2A peer card fetches fall back to this list. **Read the warning below before setting it.** |
 | `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` | empty | Comma-separated CIDRs that A2A peer Agent Card fetches (registration and refresh) and the card's work URL may target despite the private-address rule. Off by default. Empty falls back to `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS`, so a deployment that set only the notify-hook list before peers existed keeps working; **the same warning applies**. |
@@ -438,6 +441,52 @@ immediate: the credential stops authenticating and live sessions are torn down.
 Grant the smallest useful scope. The event-history tools in particular should go only to endpoints
 whose job needs them.
 
+## Reconcile pass
+
+A webhook is push-only: a delivery a producer never sent, or sent while Switchboard answered `429`,
+leaves no trace in any queue, because the work never existed. The reconcile pass closes that gap from
+the other side. Every `SWITCHBOARD_RECONCILE_INTERVAL` it lists the recently-updated issues and pull
+requests of each GitHub and Gitea webhook that has a provider connection, compares each item's update
+time with the latest event Switchboard recorded for that webhook, and re-drives the ones it never saw.
+
+A re-drive is a delivery, not a shortcut. The pass builds the forge's own event shape around the row
+the provider listed and hands it to the ordinary intake path, so it passes the webhook's
+`trusted_actors` gate (an outsider's item is quarantined, exactly as a delivery from them would be),
+its routing rules, its projection and its dependency holds, and it can mint todos only on that
+webhook's own targets. It is never marked verified: the event says it was synthesized from a provider
+read, and the todo is titled `reconcile: …` so an agent can tell a recovery from a fresh event. A
+re-drive is keyed on the item and its update time, so however many passes find the same stranded item,
+it is recorded once.
+
+To turn it on for a webhook, its human sets the connection — where the provider lives, which
+repository, and a read-only token:
+
+```bash
+switchboard webhook connection set WEBHOOK_ID \
+  --base-url https://gitea.example.com/api/v1 --repo octo/widget \
+  --read-token-from -
+```
+
+Until the token is stored the webhook reports `awaiting_credential` and the pass skips it with a log
+line, so you can configure the address first and provision the token later. Agents see the connection
+on `list_webhooks` and cannot change it: whoever supplies the token chooses where it is sent.
+
+**The pass is a dry run by default.** It logs each item it would re-drive and counts it on
+`switchboard_reconcile_items_total` without writing anything, which makes it safe to run before you
+have read what it would do to a busy repository. When the dry run's log says what you expect, set
+`SWITCHBOARD_RECONCILE_APPLY=1`; the service logs a warning at startup to say writes are on.
+
+What the pass will not do is guess. An item is left alone for the first fifteen minutes after it
+changes, because its delivery is probably still in flight; only items changed in the last day are
+considered; at most five are re-driven per webhook per pass, two seconds apart, oldest first. A
+provider read that fails, a repository whose recent activity exceeds the listing caps, or a webhook
+that recorded more events than the pass reads drives nothing for that pass and is counted as
+`unreadable`, because a partial answer looks exactly like a list of stranded items. The pass knows an
+item changed, not how: a lost label, edit or comment is re-driven as the item's current state
+(`opened` or `closed`), and a rule keyed on the action it expected will not match it.
+
+See [ADR-0063](/decisions/ADR-0063-the-reconcile-pass) for the design.
+
 ## Metrics
 
 `GET /metrics` serves Prometheus text format (`text/plain; version=0.0.4`) for VictoriaMetrics,
@@ -518,6 +567,27 @@ out of the labels. Quarantine is also an ordinary queue in `switchboard_queue_to
 `queue="quarantine"`, so its depth shows up next to every other queue. It is a reserved label: it
 never folds into `__other__`, however many queues reach the cap first, so the alert below can
 exclude it by name.
+
+### Reconcile series
+
+The [reconcile pass](#reconcile-pass) reports itself on three counters, all on the same `webhook`
+label as `switchboard_routing_decisions_total` (capped the same way, overflow under
+`webhook="__other__"`):
+
+| Series | Type | Labels |
+|---|---|---|
+| `switchboard_reconcile_reads_total` | counter | `outcome`: `read`, `skipped`, `unreadable` — one per webhook per pass. |
+| `switchboard_reconcile_items_total` | counter | `outcome`: `stranded`, `capped`, `failed` — one per item the pass found stranded. |
+| `switchboard_reconcile_redriven_total` | counter | `disposition`: `routed`, `dropped`, `quarantined`, `faulted` — one per item intake recorded from a re-drive. |
+
+`reads_total{outcome="read"}` is the pass's heartbeat: it climbs by one per interval for every webhook
+the pass can read, and a series that stops climbing is a webhook no longer being reconciled.
+`skipped` is a webhook with no credential stored yet or an address outside the allowlist;
+`unreadable` is one whose provider read failed or whose intake history exceeded the pass's cap, and
+neither drives anything. `items_total{outcome="stranded"}` counts an item the pass re-drove — or, in
+a dry run, reported; `capped` one left for a later pass; `failed` one intake refused or could not
+record. `redriven_total` says what intake did with a re-drive, in the dispositions a delivery gets.
+The series appear only once there is something to count, like every other counter here.
 
 ### Alerts
 
