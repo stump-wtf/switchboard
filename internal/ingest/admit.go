@@ -15,6 +15,7 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -385,13 +386,26 @@ const redriveVerifyDetail = "reconcile: synthesized from a provider read, not a 
 // event, and newly minted work is published to the hub so the owner's agents wake.
 // Governing: ADR-0052 Decision 2, ADR-0063.
 func (i *Ingest) Redrive(ctx context.Context, s Synthesis) (RedriveOutcome, error) {
+	// Re-read the webhook's current row rather than trusting the snapshot the pass loaded: the
+	// stored trust list and trust mode can change while the pass runs, and the trust gate must read
+	// what is stored now (ADR-0052 Decision 2). The receiver resolves its webhook fresh on every
+	// delivery for the same reason. A webhook deleted since the pass listed it has nowhere a todo
+	// could go, so the redrive is refused and nothing is recorded.
+	wh, err := i.store.WebhookForEndpoint(ctx, s.Webhook.ID, s.Webhook.EndpointID)
+	if errors.Is(err, store.ErrNotFound) {
+		i.log.Warn("reconcile redrive webhook no longer exists; refused", "webhook", s.Webhook.ID)
+		return RedriveOutcome{Refused: true}, nil
+	}
+	if err != nil {
+		return RedriveOutcome{}, fmt.Errorf("reconcile redrive webhook %s: %w", s.Webhook.ID, err)
+	}
 	headers := http.Header{}
 	for k, v := range s.Headers {
 		headers[k] = v
 	}
 	headers.Set(originHeader, originReconcile)
 	d := intakeDelivery{
-		webhook: s.Webhook, key: s.Webhook.ID + ":" + idempotencyKey(s.DeliveryID, s.Body),
+		webhook: wh, key: wh.ID + ":" + idempotencyKey(s.DeliveryID, s.Body),
 		body: s.Body, verified: false, verifyDetail: redriveVerifyDetail,
 		contentType: "application/json", event: s.Event, headers: headers, origin: originProviderRead,
 	}

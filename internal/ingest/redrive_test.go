@@ -101,7 +101,7 @@ func TestRedriveIsNeverVerifiedAndGatedOnTheStoredList(t *testing.T) {
 		t.Fatalf("event = verified %v, detail %q, trust mode %q; want unverified, the reconcile detail, the webhook's mode",
 			e.verified, e.verifyDetail, e.trustMode)
 	}
-	if e.headers["X-Switchboard-Origin"] != originReconcile || e.headers["X-GitHub-Event"] != "issues" {
+	if e.headers["X-Switchboard-Origin"] != originReconcile || e.headers["X-Github-Event"] != "issues" {
 		t.Fatalf("headers = %v, want the origin marked reconcile and the forge event kept", e.headers)
 	}
 	if want := originReconcile + ": Issue #7 opened in o/r"; !strings.HasPrefix(e.title, want) {
