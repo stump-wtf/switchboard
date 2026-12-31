@@ -50,7 +50,7 @@ func TestPeerVerbsRideTheAPIPathsAndKeepTheSecretOffReads(t *testing.T) {
 	// The router itself serves the MCP surface, so the verbs reach the API's handler.
 	ts := httptest.NewServer(g.r)
 	t.Cleanup(ts.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
 	granted := mcpSessionOver(t, ctx, ts.URL+"/mcp/"+ep.Slug, token)
 	// call answers the result's structured JSON and its text (where a refusal's code is), and

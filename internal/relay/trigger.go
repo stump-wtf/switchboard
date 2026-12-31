@@ -86,13 +86,14 @@ type CardRefresher interface {
 
 // Trigger is the ready-hook branch that turns push-eligible transitions into claimed relays.
 type Trigger struct {
-	opts    TriggerOptions
-	log     *slog.Logger
-	stage   chan notice
-	drops   atomic.Int64
-	started atomic.Bool
-	stop    chan struct{}
-	running chan struct{}
+	opts     TriggerOptions
+	log      *slog.Logger
+	stage    chan notice
+	drops    atomic.Int64
+	prepared atomic.Int64
+	started  atomic.Bool
+	stop     chan struct{}
+	running  chan struct{}
 }
 
 // notice is one ready todo waiting for its transport read and claim.
@@ -146,6 +147,11 @@ func (t *Trigger) Worker() *Worker { return t.opts.Worker }
 
 // Dropped reports how many ready todos were shed from the staging queue.
 func (t *Trigger) Dropped() int64 { return t.drops.Load() }
+
+// Prepared reports how many staged todos a staging worker has resolved, whether or not a relay
+// came of it: the seam a test waits on to know the staging queue has drained before the test moves
+// the endpoint's presence.
+func (t *Trigger) Prepared() int64 { return t.prepared.Load() }
 
 // OnTodoReady is the store.TodoReadyHook. Only `created` and `requeued` relay (REQ-1); every other
 // reason is a wake for a todo that never moved. It never blocks: a full staging queue sheds the
@@ -201,6 +207,7 @@ func (t *Trigger) Run(ctx context.Context) {
 					return
 				case n := <-t.stage:
 					t.prepare(ctx, n)
+					t.prepared.Add(1)
 				}
 			}
 		}()

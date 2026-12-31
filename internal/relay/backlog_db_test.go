@@ -149,6 +149,22 @@ func waitForRelays(t *testing.T, e *e2eRelay, n int) []Relay {
 	return out
 }
 
+// waitPrepared blocks until every one of the n todos a create loop staged has been resolved by
+// a staging worker, so the staging queue is drained and each todo's presence hold has been decided
+// while the endpoint is still out. Without it a test that then clears the override races the
+// workers: notices left buffered are prepared after the endpoint is in, claimed early, and the
+// backlog reads a different pending set than the test means to assert.
+func waitPrepared(t *testing.T, e *e2eRelay, n int) {
+	t.Helper()
+	deadline := time.Now().Add(relayWait)
+	for e.tr.Prepared() < int64(n) {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d staged todos were prepared", e.tr.Prepared(), n)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 // sameJSON compares two JSON documents by value: the row's payload comes back re-encoded.
 func sameJSON(t *testing.T, a, b []byte) bool {
 	t.Helper()
@@ -535,6 +551,7 @@ func TestE2EReFireIsCappedOldestFirst(t *testing.T) {
 	for i := 0; i < MaxBacklogTodos+2; i++ {
 		want = append(want, create(t, ctx, st, peer, fmt.Sprintf("cap-%03d", i), true).ID)
 	}
+	waitPrepared(t, e, len(want))
 	if _, err := st.ClearEndpointOverride(ctx, peer); err != nil {
 		t.Fatalf("clock in: %v", err)
 	}
@@ -565,6 +582,7 @@ func TestE2EToDoPastTheCapWaitsForTheNextClockIn(t *testing.T) {
 	for i := 0; i < MaxBacklogTodos+2; i++ {
 		want = append(want, create(t, ctx, st, peer, fmt.Sprintf("cap2-%03d", i), true).ID)
 	}
+	waitPrepared(t, e, len(want))
 	left := want[MaxBacklogTodos:]
 	if _, err := st.ClearEndpointOverride(ctx, peer); err != nil {
 		t.Fatalf("clock in: %v", err)
