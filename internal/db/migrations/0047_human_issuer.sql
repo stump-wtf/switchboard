@@ -33,9 +33,17 @@
 -- Every statement is idempotent: applied a second time it changes nothing.
 --
 -- Rollback: drop index humans_issuer_subject_key, fold the GitHub and dev subjects back into their
--- namespaced spellings (`github.com|`, `dev|`), then restore the UNIQUE constraint on oidc_subject —
--- which refuses if two issuers have since minted the same subject, as it should: the old key would
--- merge two humans. The column can stay; nothing reads it after a rollback.
+-- namespaced spellings (`github.com|`, `dev|`), restore the UNIQUE constraint on oidc_subject — which
+-- refuses if two issuers have since minted the same subject, as it should: the old key would merge two
+-- humans — and drop the NOT NULL on issuer (ALTER TABLE humans ALTER COLUMN issuer DROP NOT NULL): the
+-- old binary's INSERT names no issuer, so left in place it turns away every human it has not yet seen,
+-- at login and at friend intake. The column can stay, nullable; nothing reads it after a rollback. To
+-- roll forward again, delete this file's row from schema_migrations so it re-applies: the old binary
+-- wrote NULL where it named no issuer, and only this file's split and backfill pick those rows up.
+--
+-- @review-agent 12/31/2026 - Rollback notes said the column could stay as-is, which left the NOT
+--   NULL in place over an INSERT that names no issuer; and said nothing about how to come forward
+--   again, which needs the file re-applied.
 ALTER TABLE humans ADD COLUMN IF NOT EXISTS issuer text;
 
 ALTER TABLE humans DROP CONSTRAINT IF EXISTS humans_oidc_subject_key;
