@@ -835,6 +835,18 @@ a:hover {
   gap: 10px;
 }
 
+/* "showing N of M" truncation marker (#567): visible only when the lane's rendered card list is
+   shorter than its header count; hidden when the list is complete, empty, or failed to load. */
+.sb-lane__more {
+  margin: 8px 2px 0;
+  font-family: var(--sb-font-mono);
+  font-size: 10.5px;
+  color: var(--sb-muted);
+}
+.sb-lane__more[hidden] {
+  display: none;
+}
+
 /* One patch-panel card: glyph + headline, chips, detail · age foot (SPEC-0015 card anatomy). */
 .sb-lcard {
   background: var(--sb-panel);

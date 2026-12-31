@@ -15,6 +15,12 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Fixed
 
+- **The Board's lanes say when their card list is shorter than the header count.** Each durable
+  lane renders at most eight cards while its header count is the real queue total, with nothing
+  saying the list was capped. When fewer cards are shown than the count reports, the lane now
+  shows a `showing N of M` marker under its header, kept truthful as live cards and counts frames
+  arrive; complete, empty and failed-to-load lanes show no marker (#567).
+
 - **A relay an A2A peer did not take is sent again, and an error inside a `200` is no longer a
   delivery.** A2A agents report errors as JSON-RPC, usually under HTTP 200. Switchboard counted those as
   delivered, so a todo sent to an agent with no free worker sat claimed for its whole lease with nobody
