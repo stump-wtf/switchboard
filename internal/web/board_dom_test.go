@@ -211,6 +211,12 @@ func TestBoardExposesPresentationJSContract(t *testing.T) {
 	if !strings.Contains(body, `data-sb-lane-count="received"`) {
 		t.Error("received lane missing the data-sb-lane-count hook sb-live.js updates")
 	}
+	// Each lane carries the "showing N of M" truncation marker hook (#567).
+	for _, lane := range []string{"received", "verified", "patched"} {
+		if !strings.Contains(body, `data-sb-lane-more="`+lane+`"`) {
+			t.Errorf("lane %q missing the data-sb-lane-more truncation marker hook", lane)
+		}
+	}
 	if !strings.Contains(body, `id="sb-toasts"`) {
 		t.Error("toast region #sb-toasts missing — sb-live.js schedules TTL expiry on its children")
 	}

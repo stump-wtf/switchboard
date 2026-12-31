@@ -128,6 +128,81 @@ func TestBoardLanesFragmentRendersFromViewModels(t *testing.T) {
 	}
 }
 
+// TestBoardLanesTruncationMarker pins the #567 truncation honesty rule: the server renders at most
+// laneCap cards per lane while the header count carries the real total, so when the list is
+// shorter than the count a visible "showing N of M" marker appears under the header. Complete,
+// empty, and failed-to-load lanes render no marker (a failed read must not masquerade as a cap,
+// and the marker node stays present for sb-live.js to reveal when a counts frame raises the total).
+func TestBoardLanesTruncationMarker(t *testing.T) {
+	h := newTestHandler(t)
+	queued := []laneCard{
+		laneCardFromItem(store.TodoItem{Todo: store.Todo{ID: "td_v1", Source: "github", Kind: "push", State: "pending", CreatedAt: time.Now()}, TrustMode: "signed"}),
+		laneCardFromItem(store.TodoItem{Todo: store.Todo{ID: "td_v2", Source: "github", Kind: "push", State: "pending", CreatedAt: time.Now()}, TrustMode: "signed"}),
+	}
+	claimed := []laneCard{
+		laneCardFromItem(store.TodoItem{Todo: store.Todo{ID: "td_p1", Source: "stripe", Kind: "invoice.paid", State: "claimed", CreatedAt: time.Now()}, TrustMode: "signed"}),
+		laneCardFromItem(store.TodoItem{Todo: store.Todo{ID: "td_p2", Source: "stripe", Kind: "invoice.paid", State: "claimed", CreatedAt: time.Now()}, TrustMode: "signed"}),
+	}
+
+	// Truncated verified (2 of 108) + complete patched (2 of 2) + received (always DOM-counted).
+	body := renderFrag(t, h, "board_lanes", lanesView{
+		Received: []laneCard{inflightCard("github", "push", "signed", "k1", time.Now())},
+		Verified: queued,
+		Patched:  claimed,
+		Counts:   laneCounts{Verified: 108, Patched: 2},
+	})
+	for _, want := range []string{
+		`<p class="sb-lane__more" data-sb-lane-more="verified">showing 2 of 108</p>`,
+		`<p class="sb-lane__more" data-sb-lane-more="patched" hidden></p>`,
+		`<p class="sb-lane__more" data-sb-lane-more="received" hidden></p>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("truncated verified lane: missing %q in %q", want, body)
+		}
+	}
+	if strings.Contains(body, "showing 2 of 2") || strings.Contains(body, "showing 1 of 1") {
+		t.Errorf("complete lanes must not render a truncation marker: %q", body)
+	}
+
+	// Complete verified lane (count == rendered cards) renders no marker.
+	complete := renderFrag(t, h, "board_lanes", lanesView{
+		Verified: queued, Patched: claimed,
+		Counts: laneCounts{Verified: 2, Patched: 2},
+	})
+	if strings.Contains(complete, "showing ") {
+		t.Errorf("complete board must not show any 'showing' marker: %q", complete)
+	}
+
+	// Empty board renders no marker.
+	empty := renderFrag(t, h, "board_lanes", lanesView{})
+	if strings.Contains(empty, "showing ") {
+		t.Errorf("empty board must not show any 'showing' marker: %q", empty)
+	}
+
+	// Failed durable read: non-zero counts against an empty list must not render "showing 0 of N"
+	// next to the failed-to-load label; the lists carry the failure stamp sb-live.js honors.
+	failed := renderFrag(t, h, "board_lanes", lanesView{
+		Counts: laneCounts{Verified: 363, Patched: 2951},
+		Failed: true,
+	})
+	if strings.Contains(failed, "showing ") {
+		t.Errorf("failed board must not render a truncation marker: %q", failed)
+	}
+	for _, lane := range []string{"verified", "patched"} {
+		if !strings.Contains(failed, `data-sb-lane-cards="`+lane+`" data-sb-lane-cap="8" data-sb-lane-failed="true"`) {
+			t.Errorf("failed %s lane list missing its data-sb-lane-failed stamp: %q", lane, failed)
+		}
+	}
+	if strings.Contains(failed, `data-sb-lane-cards="received" data-sb-lane-cap="8" data-sb-lane-failed`) {
+		t.Error("received lane must not carry the durable failure stamp")
+	}
+	for _, lane := range []string{"received", "verified", "patched"} {
+		if !strings.Contains(failed, `data-sb-lane-more="`+lane+`"`) {
+			t.Errorf("failed board: marker node missing for lane %q", lane)
+		}
+	}
+}
+
 // TestBoardLanesFailedLoadNotRenderedAsEmpty pins the #31 empty-state honesty rule: when the
 // durable-lane read fails, the verified/patched labels say the list failed to load instead of
 // rendering their confirmed-empty texts — an empty state next to truthful, non-zero header counts
@@ -374,6 +449,7 @@ func TestSbLiveDrivesTheEphemeralAndCountHooks(t *testing.T) {
 		"data-sb-lane-empty", // empty-state labels it toggles
 		"data-sb-lane-count", // the DOM-derived received count
 		"data-sb-lane-cap",   // the visible per-lane cap
+		"data-sb-lane-more",  // the "showing N of M" truncation marker (#567)
 	} {
 		if !strings.Contains(src, hook) {
 			t.Errorf("sb-live.js no longer references %q — the board's client contract broke", hook)

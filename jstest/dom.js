@@ -81,6 +81,11 @@ class SBElement {
     return this.childNodes.filter((n) => n.nodeType === 1);
   }
 
+  get lastElementChild() {
+    const kids = this.children;
+    return kids.length ? kids[kids.length - 1] : null;
+  }
+
   removeChild(child) {
     const i = this.childNodes.indexOf(child);
     if (i >= 0) this.childNodes.splice(i, 1);

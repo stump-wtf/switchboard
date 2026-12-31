@@ -14,10 +14,10 @@
   var TOAST_TTL_MS = 4000;
   var TOAST_MAX = 5;
 
-  // watch observes childList mutations on el and runs fn now and on every change.
-  function watch(el, fn) {
+  // watch observes mutations on el (childList by default) and runs fn now and on every change.
+  function watch(el, fn, opts) {
     if (!el) return;
-    new MutationObserver(fn).observe(el, { childList: true });
+    new MutationObserver(fn).observe(el, opts || { childList: true });
     fn();
   }
 
@@ -46,20 +46,50 @@
   // Each lane list ([data-sb-lane-cards]) is trimmed to its server-stamped cap, its empty-state
   // label ([data-sb-lane-empty=<lane>]) toggled, and — for the ephemeral received lane, whose
   // cards exist only in the DOM — the header count ([data-sb-lane-count=<lane>]) is derived from
-  // the DOM. Verified/patched counts come from server counts frames, never from here.
+  // the DOM. Verified/patched counts come from server counts frames, never from here. The whole
+  // lane box is watched (subtree) rather than just the list, because a counts frame replaces the
+  // header count node OUT-OF-BAND (#567): the truncation marker must follow it as well as cards.
   function initLanes() {
     Array.prototype.forEach.call(document.querySelectorAll("[data-sb-lane-cards]"), function (lane) {
       var key = lane.getAttribute("data-sb-lane-cards");
+      var box = lane.closest("[data-sb-lane]") || lane;
       var empty = document.querySelector('[data-sb-lane-empty="' + key + '"]');
-      var count = document.querySelector('[data-sb-lane-count="' + key + '"]');
-      watch(lane, function () {
+      var more = document.querySelector('[data-sb-lane-more="' + key + '"]');
+      function sync() {
         var cap = parseInt(lane.getAttribute("data-sb-lane-cap"), 10) || 8;
         while (lane.children.length > cap) lane.removeChild(lane.lastElementChild);
         scheduleEphemerals(lane);
         if (empty) empty.hidden = lane.children.length > 0;
-        if (count) count.textContent = String(lane.children.length);
-      });
+        var count = document.querySelector('[data-sb-lane-count="' + key + '"]');
+        if (count) {
+          var n = String(lane.children.length);
+          if (count.textContent !== n) count.textContent = n;
+        }
+        syncLaneMore(lane, key, more);
+      }
+      watch(box, sync, { childList: true, subtree: true, characterData: true });
     });
+  }
+
+  // syncLaneMore keeps the "showing N of M" marker truthful (#567): N is the rendered card count
+  // after the cap trim, M is the lane-header count (server counts frame for verified/patched,
+  // DOM-derived for received). Hidden when the list is complete, empty, or failed to load.
+  // Comparisons guard writes so the lane-box observer cannot loop on our own text mutations.
+  function syncLaneMore(lane, key, more) {
+    if (!more) return;
+    if (lane.hasAttribute("data-sb-lane-failed")) {
+      if (!more.hidden) more.hidden = true;
+      if (more.textContent !== "") more.textContent = "";
+      return;
+    }
+    var countNode = document.getElementById("sb-lane-count-" + key) ||
+      document.querySelector('[data-sb-lane-count="' + key + '"]');
+    var total = countNode ? parseInt(countNode.textContent, 10) || 0 : 0;
+    var shown = lane.children.length;
+    var truncated = total > shown;
+    more.hidden = !truncated;
+    var text = truncated ? "showing " + shown + " of " + total : "";
+    if (more.textContent !== text) more.textContent = text;
   }
 
   // ---- ephemeral cards: expire after the server-stamped TTL (data-sb-ephemeral, ms) ----

@@ -345,6 +345,11 @@ func TestCountsFragmentCarriesOOBBundle(t *testing.T) {
 	if got := strings.Count(out, `hx-swap-oob="true"`); got != 12 {
 		t.Errorf("counts: %d oob swaps, want 12 (tiles + count + pill + 7 filter counts + 2 lane counts):\n%q", got, out)
 	}
+	// The "showing N of M" truncation marker (#567) is synced client-side: a counts frame swaps
+	// only the header count spans, never the marker, so the visible card count stays in the DOM.
+	if strings.Contains(out, "data-sb-lane-more") {
+		t.Errorf("counts frame must not swap the lane truncation marker: %q", out)
+	}
 }
 
 func TestToastFragmentTargetsToastRegion(t *testing.T) {
