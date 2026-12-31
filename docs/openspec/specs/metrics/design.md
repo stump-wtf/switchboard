@@ -20,7 +20,8 @@ knows the outcome, and they cost a lock-free atomic add.
 
 **Gauges** (`switchboard_queue_todos`, `switchboard_queue_oldest_pending_seconds`)
 are NOT incremented inline. They are computed at scrape time by a custom
-collector that runs one aggregate query per scrape:
+collector that runs aggregate queries per scrape (queue counts, and the oldest
+pending item per owning endpoint so the age says whose stall it is):
 
 ```sql
 SELECT queue, state, count(*), max(now() - created_at) FILTER (WHERE state='pending')
@@ -71,7 +72,9 @@ scoped onto vended endpoints. A cap (default 50)
 is applied at collection; queues beyond it aggregate into `queue="__other__"`.
 The cap and the overflow bucket exist because `queue` is operator-defined, and an
 operator scripting queue-per-repo would otherwise turn a bounded label into an
-unbounded one without ever being warned.
+unbounded one without ever being warned. The `endpoint` label on the oldest-pending
+gauge carries the owning agent name (never an endpoint id or slug) and has the
+same cap and overflow bucket, independent of the queue limiter.
 
 ## Testing
 

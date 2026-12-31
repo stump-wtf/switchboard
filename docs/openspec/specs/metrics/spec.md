@@ -48,23 +48,29 @@ restarts and memory growth are part of reading any of the rest.
 ### REQ-2: Queue liveness — the mandatory pair
 
 ```
-switchboard_queue_todos{queue,state}             gauge
-switchboard_queue_oldest_pending_seconds{queue}  gauge
+switchboard_queue_todos{queue,state}                    gauge
+switchboard_queue_oldest_pending_seconds{queue,endpoint} gauge
 ```
 
-`state` is one of `pending`, `claimed`, `done`, `failed`. Every known queue MUST
-be reported for every state, **including zero values** — an absent series is
-indistinguishable from a series that is genuinely zero, and this pair exists
-precisely to make a zero legible.
+`state` is one of `pending`, `claimed`, `done`, `failed`, `blocked`. Every known
+queue MUST be reported for every state, **including zero values** — an absent
+series is indistinguishable from a series that is genuinely zero, and this pair
+exists precisely to make a zero legible.
 
 The known queues are every queue a todo has ridden plus every queue scoped on an
-endpoint, so a queue that has no todos yet still reports four zero-valued series.
+endpoint, so a queue that has no todos yet still reports every state at zero.
 Only these four states are reported. Todos in the A2A states (`canceled`,
 `rejected`, `input-required`, `auth-required`) are not counted; extending `state`
 to cover them is a possible later addition, not a requirement of this spec.
 
 `switchboard_queue_oldest_pending_seconds` MUST report the age of the oldest
-`pending` todo, or `0` when none is pending.
+`pending` todo, or `0` when none is pending. Its `endpoint` label is the owning
+endpoint's agent name: a queue name is a global namespace, so more than one
+endpoint can hold a queue called `reviews` or `inbox`, and a queue's aggregate
+age cannot say whose stall it is. Each `(queue, endpoint)` pair the store knows
+MUST be reported, zero-filled, so the metric itself names the owner a watcher
+may restart. The agent name is the bounded, restartable identity; an endpoint id
+or slug MUST NOT be used as a label.
 
 These two satisfy the incident condition directly:
 
@@ -160,6 +166,10 @@ user-supplied tag. Per-item detail belongs in the API and the database.
 `queue` is operator-defined and therefore unbounded in principle; implementations
 MUST cap the number of distinct queue label values reported and MUST surface the
 overflow as a single `queue="__other__"` series rather than growing without limit.
+`endpoint` (the owning agent name) is operator-defined at vend time and MUST be
+capped the same way, with overflow surfaced as `endpoint="__other__"`. A bucket
+that folds several queues or endpoints into `__other__` reports the maximum age
+among the values folded into it.
 
 ### REQ-6: Honest absence
 
@@ -184,7 +194,7 @@ Workers die on a provider quota. Deliveries keep arriving.
 
 * `switchboard_queue_todos{queue="forge",state="pending"}` climbs 33 → 50
 * `switchboard_queue_todos{queue="forge",state="claimed"}` sits at `0`
-* `switchboard_queue_oldest_pending_seconds{queue="forge"}` climbs past 20 hours
+* `switchboard_queue_oldest_pending_seconds{queue="forge",endpoint="<owner>"}` climbs past 20 hours
 * `switchboard_webhook_deliveries_total` keeps incrementing — proving ingest
   healthy and isolating the fault to consumption
 

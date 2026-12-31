@@ -18,11 +18,12 @@ import (
 // fakeQueueStats stands in for *store.Store. block waits out the collector's deadline and returns
 // its error, as pgx does; late ignores the deadline entirely and answers after it has passed.
 type fakeQueueStats struct {
-	stats []store.QueueStat
-	err   error
-	block bool
-	late  time.Duration
-	calls atomic.Int64
+	stats  []store.QueueStat
+	owners []store.QueueOwnerOldest
+	err    error
+	block  bool
+	late   time.Duration
+	calls  atomic.Int64
 }
 
 func (f *fakeQueueStats) QueueStats(ctx context.Context) ([]store.QueueStat, error) {
@@ -35,6 +36,17 @@ func (f *fakeQueueStats) QueueStats(ctx context.Context) ([]store.QueueStat, err
 		time.Sleep(f.late)
 	}
 	return f.stats, f.err
+}
+
+func (f *fakeQueueStats) QueueOwnerOldest(ctx context.Context) ([]store.QueueOwnerOldest, error) {
+	if f.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.owners, nil
 }
 
 // gatherQueueSeries gathers reg and flattens every counter and gauge sample into
@@ -115,23 +127,29 @@ func wantSeries(t *testing.T, series map[string]float64, want map[string]float64
 // Governing: SPEC-0023 REQ-2 "Queue liveness — the mandatory pair"; design.md "Zero-value series".
 func TestQueueCollectorEmitsEveryStateForEveryKnownQueue(t *testing.T) {
 	m := New(Options{})
-	m.RegisterQueueStats(&fakeQueueStats{stats: []store.QueueStat{
-		{Queue: "deploys"},
-		{Queue: "forge", Pending: 50, OldestPendingSeconds: 72000},
-	}})
+	m.RegisterQueueStats(&fakeQueueStats{
+		stats: []store.QueueStat{
+			{Queue: "deploys"},
+			{Queue: "forge", Pending: 50, OldestPendingSeconds: 72000},
+		},
+		owners: []store.QueueOwnerOldest{
+			{Queue: "deploys", Endpoint: "incident"},
+			{Queue: "forge", Endpoint: "incident", OldestPendingSeconds: 72000},
+		},
+	})
 	series := gatherQueueSeries(t, m.Registry())
 	wantSeries(t, series, map[string]float64{
-		`switchboard_queue_todos{queue="forge",state="pending"}`:         50,
-		`switchboard_queue_todos{queue="forge",state="claimed"}`:         0,
-		`switchboard_queue_todos{queue="forge",state="done"}`:            0,
-		`switchboard_queue_todos{queue="forge",state="failed"}`:          0,
-		`switchboard_queue_oldest_pending_seconds{queue="forge"}`:        72000,
-		`switchboard_queue_todos{queue="deploys",state="pending"}`:       0,
-		`switchboard_queue_todos{queue="deploys",state="claimed"}`:       0,
-		`switchboard_queue_todos{queue="deploys",state="done"}`:          0,
-		`switchboard_queue_todos{queue="deploys",state="failed"}`:        0,
-		`switchboard_queue_oldest_pending_seconds{queue="deploys"}`:      0,
-		`switchboard_metrics_collection_errors_total{collector="queue"}`: 0,
+		`switchboard_queue_todos{queue="forge",state="pending"}`:                        50,
+		`switchboard_queue_todos{queue="forge",state="claimed"}`:                        0,
+		`switchboard_queue_todos{queue="forge",state="done"}`:                           0,
+		`switchboard_queue_todos{queue="forge",state="failed"}`:                         0,
+		`switchboard_queue_oldest_pending_seconds{endpoint="incident",queue="forge"}`:   72000,
+		`switchboard_queue_todos{queue="deploys",state="pending"}`:                      0,
+		`switchboard_queue_todos{queue="deploys",state="claimed"}`:                      0,
+		`switchboard_queue_todos{queue="deploys",state="done"}`:                         0,
+		`switchboard_queue_todos{queue="deploys",state="failed"}`:                       0,
+		`switchboard_queue_oldest_pending_seconds{endpoint="incident",queue="deploys"}`: 0,
+		`switchboard_metrics_collection_errors_total{collector="queue"}`:                0,
 	})
 	if got := len(queueFamilySeries(series)); got != 2*(len(queueStates)+1) {
 		t.Errorf("queue families carry %d series, want %d (two queues × four states + oldest)", got, 2*(len(queueStates)+1))
@@ -186,9 +204,11 @@ func TestQueueCollectorRecoversAfterFailure(t *testing.T) {
 		t.Fatalf("failed scrape emitted %v", got)
 	}
 	src.err, src.stats = nil, []store.QueueStat{{Queue: "forge", Claimed: 2}}
+	src.owners = []store.QueueOwnerOldest{{Queue: "forge", Endpoint: "worker"}}
 	wantSeries(t, gatherQueueSeries(t, m.Registry()), map[string]float64{
-		`switchboard_queue_todos{queue="forge",state="claimed"}`: 2,
-		`switchboard_queue_todos{queue="forge",state="pending"}`: 0,
+		`switchboard_queue_todos{queue="forge",state="claimed"}`:                    2,
+		`switchboard_queue_todos{queue="forge",state="pending"}`:                    0,
+		`switchboard_queue_oldest_pending_seconds{endpoint="worker",queue="forge"}`: 0,
 	})
 	if got := queueCollectionErrors(t, m); got != 1 {
 		t.Errorf("collection errors = %v after one failed and one good scrape, want 1", got)
@@ -201,26 +221,36 @@ func TestQueueCollectorRecoversAfterFailure(t *testing.T) {
 // Governing: SPEC-0023 REQ-5 "Cardinality"; design.md "Cardinality control".
 func TestQueueCollectorOverflowSumsIntoOther(t *testing.T) {
 	m := New(Options{QueueCap: 2})
-	m.RegisterQueueStats(&fakeQueueStats{stats: []store.QueueStat{
-		{Queue: "__other__", Pending: 1, OldestPendingSeconds: 40},
-		{Queue: "alpha", Pending: 1, Claimed: 2, Done: 3, Failed: 4, OldestPendingSeconds: 10},
-		{Queue: "beta", Pending: 1, OldestPendingSeconds: 5},
-		{Queue: "delta", Done: 5, Failed: 1},
-		{Queue: "gamma", Pending: 2, Claimed: 1, OldestPendingSeconds: 30},
-	}})
+	m.RegisterQueueStats(&fakeQueueStats{
+		stats: []store.QueueStat{
+			{Queue: "__other__", Pending: 1, OldestPendingSeconds: 40},
+			{Queue: "alpha", Pending: 1, Claimed: 2, Done: 3, Failed: 4, OldestPendingSeconds: 10},
+			{Queue: "beta", Pending: 1, OldestPendingSeconds: 5},
+			{Queue: "delta", Done: 5, Failed: 1},
+			{Queue: "gamma", Pending: 2, Claimed: 1, OldestPendingSeconds: 30},
+		},
+		owners: []store.QueueOwnerOldest{
+			{Queue: "__other__", Endpoint: "e", OldestPendingSeconds: 40},
+			{Queue: "alpha", Endpoint: "e", OldestPendingSeconds: 10},
+			{Queue: "beta", Endpoint: "e", OldestPendingSeconds: 5},
+			{Queue: "delta", Endpoint: "e"},
+			{Queue: "gamma", Endpoint: "e", OldestPendingSeconds: 30},
+		},
+	})
 	series := gatherQueueSeries(t, m.Registry())
 	wantSeries(t, series, map[string]float64{
-		`switchboard_queue_todos{queue="alpha",state="failed"}`:       4,
-		`switchboard_queue_oldest_pending_seconds{queue="alpha"}`:     10,
-		`switchboard_queue_todos{queue="beta",state="pending"}`:       1,
-		`switchboard_queue_todos{queue="__other__",state="pending"}`:  3, // "__other__" 1 + gamma 2
-		`switchboard_queue_todos{queue="__other__",state="claimed"}`:  1,
-		`switchboard_queue_todos{queue="__other__",state="done"}`:     5,
-		`switchboard_queue_todos{queue="__other__",state="failed"}`:   1,
-		`switchboard_queue_oldest_pending_seconds{queue="__other__"}`: 40,
+		`switchboard_queue_todos{queue="alpha",state="failed"}`:                    4,
+		`switchboard_queue_oldest_pending_seconds{endpoint="e",queue="alpha"}`:     10,
+		`switchboard_queue_todos{queue="beta",state="pending"}`:                    1,
+		`switchboard_queue_oldest_pending_seconds{endpoint="e",queue="beta"}`:      5,
+		`switchboard_queue_todos{queue="__other__",state="pending"}`:               3, // "__other__" 1 + gamma 2
+		`switchboard_queue_todos{queue="__other__",state="claimed"}`:               1,
+		`switchboard_queue_todos{queue="__other__",state="done"}`:                  5,
+		`switchboard_queue_todos{queue="__other__",state="failed"}`:                1,
+		`switchboard_queue_oldest_pending_seconds{endpoint="e",queue="__other__"}`: 40,
 	})
 	for _, k := range []string{"gamma", "delta"} {
-		if _, ok := series[`switchboard_queue_oldest_pending_seconds{queue="`+k+`"}`]; ok {
+		if _, ok := series[`switchboard_queue_oldest_pending_seconds{endpoint="e",queue="`+k+`"}`]; ok {
 			t.Errorf("queue %q past the cap kept its own series", k)
 		}
 	}
@@ -236,15 +266,57 @@ func TestQueueCollectorOverflowSumsIntoOther(t *testing.T) {
 func TestQueueCollectorSharesQueueLimiterWithCounters(t *testing.T) {
 	m := New(Options{QueueCap: 1})
 	m.TodoClaimed("zeta", 1) // the counters admit zeta first and fill the cap
-	m.RegisterQueueStats(&fakeQueueStats{stats: []store.QueueStat{
-		{Queue: "alpha", Pending: 1},
-		{Queue: "zeta", Pending: 2},
-	}})
+	m.RegisterQueueStats(&fakeQueueStats{
+		stats: []store.QueueStat{
+			{Queue: "alpha", Pending: 1},
+			{Queue: "zeta", Pending: 2},
+		},
+		owners: []store.QueueOwnerOldest{
+			{Queue: "alpha", Endpoint: "e"},
+			{Queue: "zeta", Endpoint: "e"},
+		},
+	})
 	wantSeries(t, gatherQueueSeries(t, m.Registry()), map[string]float64{
 		`switchboard_queue_todos{queue="zeta",state="pending"}`:      2,
 		`switchboard_queue_todos{queue="__other__",state="pending"}`: 1,
 		`switchboard_todos_claimed_total{queue="zeta"}`:              1,
 	})
+}
+
+// Two endpoints on one queue name get two series, so a watcher can restart only the endpoint whose
+// own queue is stale instead of guessing from the queue name.
+// Governing: SPEC-0023 REQ-2 (owner attribution); REQ-5 (endpoint label bounded like queue).
+func TestQueueCollectorLabelsOldestPendingByOwningEndpoint(t *testing.T) {
+	m := New(Options{})
+	m.RegisterQueueStats(&fakeQueueStats{
+		stats: []store.QueueStat{{Queue: "reviews", Pending: 3}},
+		owners: []store.QueueOwnerOldest{
+			{Queue: "reviews", Endpoint: "rivet", OldestPendingSeconds: 0},
+			{Queue: "reviews", Endpoint: "voss", OldestPendingSeconds: 9000},
+		},
+	})
+	wantSeries(t, gatherQueueSeries(t, m.Registry()), map[string]float64{
+		`switchboard_queue_oldest_pending_seconds{endpoint="rivet",queue="reviews"}`: 0,
+		`switchboard_queue_oldest_pending_seconds{endpoint="voss",queue="reviews"}`:  9000,
+	})
+}
+
+func TestQueueCollectorBoundsTheEndpointLabel(t *testing.T) {
+	m := New(Options{EndpointCap: 1})
+	m.RegisterQueueStats(&fakeQueueStats{
+		stats: []store.QueueStat{{Queue: "reviews"}},
+		owners: []store.QueueOwnerOldest{
+			{Queue: "reviews", Endpoint: "voss", OldestPendingSeconds: 9000},
+			{Queue: "reviews", Endpoint: "rivet", OldestPendingSeconds: 100},
+		},
+	})
+	series := gatherQueueSeries(t, m.Registry())
+	if got := series[`switchboard_queue_oldest_pending_seconds{endpoint="voss",queue="reviews"}`]; got != 9000 {
+		t.Errorf("first admitted endpoint = %v, want 9000", got)
+	}
+	if got := series[`switchboard_queue_oldest_pending_seconds{endpoint="`+Other+`",queue="reviews"}`]; got != 100 {
+		t.Errorf("endpoint past the cap = %v, want 100 under %q", got, Other)
+	}
 }
 
 // A nil *Metrics or a nil source registers nothing and does not panic.
@@ -267,10 +339,13 @@ func TestRegisterQueueStatsNilSafe(t *testing.T) {
 func TestQueueCollectorConcurrentScrapes(t *testing.T) {
 	m := New(Options{QueueCap: 3})
 	stats := make([]store.QueueStat, 0, 8)
+	owners := make([]store.QueueOwnerOldest, 0, 8)
 	for i := range 8 {
-		stats = append(stats, store.QueueStat{Queue: fmt.Sprintf("q%d", i), Pending: int64(i)})
+		q := fmt.Sprintf("q%d", i)
+		stats = append(stats, store.QueueStat{Queue: q, Pending: int64(i)})
+		owners = append(owners, store.QueueOwnerOldest{Queue: q, Endpoint: "e"})
 	}
-	src := &fakeQueueStats{stats: stats}
+	src := &fakeQueueStats{stats: stats, owners: owners}
 	m.RegisterQueueStats(src)
 	var wg sync.WaitGroup
 	for range 8 {
