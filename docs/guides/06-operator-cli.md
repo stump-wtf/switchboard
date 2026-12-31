@@ -160,11 +160,13 @@ switchboard endpoint vend queue-watcher --queue inbox --verbs queue-operator
 ```
 
 That is `queue_stats` (depth by state, the age of the oldest pending row, the pause state and a
-stalled-or-quiet verdict per queue, plus the leases outstanding on it), `pause_queue`,
-`resume_queue`, `drain_queue`, `requeue_todo` and `release_lease`. The family is never in the default
-grant and no consumer verb implies it, so a worker credential cannot reach any of it; name the verbs
-individually if the supervisor should read without being able to change anything (`--verbs
-queue_stats`). Pause, drain and resume are the same per-queue pause the Board sets
+stalled-or-quiet verdict per queue, plus the leases outstanding on it), `get_todo` (any todo in the
+endpoint's granted queues across its human's endpoints, with its lease, result and full attempt
+history), `pause_queue`, `resume_queue`, `drain_queue`, `requeue_todo` and `release_lease`. The
+family is never in the default grant and no consumer verb implies it, so a worker credential cannot
+reach any of it; name the verbs individually if the supervisor should read without being able to
+change anything (`--verbs queue_stats`, which also switches `get_todo` to that tenant-scoped read).
+Pause, drain and resume are the same per-queue pause the Board sets
 ([ADR-0048](/decisions/ADR-0048-per-queue-pause)), and every state-changing call writes an audit line
 naming who acted and why. See [ADR-0056](/decisions/ADR-0056-operator-queue-supervision-over-mcp).
 

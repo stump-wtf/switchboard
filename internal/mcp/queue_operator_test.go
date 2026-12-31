@@ -50,6 +50,7 @@ type supervisionFake struct {
 	retries    []string
 	releases   map[string]string
 	humans     []string
+	opReads    int
 }
 
 func newSupervisionFake() *supervisionFake {
@@ -102,6 +103,12 @@ func (f *supervisionFake) seenHumans() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.humans...)
+}
+
+func (f *supervisionFake) operatorReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.opReads
 }
 
 func (f *supervisionFake) QueueLivenessForHuman(_ context.Context, human string, queues []string) ([]store.QueueLiveness, error) {
@@ -161,6 +168,37 @@ func (f *supervisionFake) GetTodoItem(_ context.Context, human, id string) (stor
 		return store.TodoItem{}, store.ErrNotFound
 	}
 	return store.TodoItem{Todo: item}, nil
+}
+
+// GetTodoOperatorOwned is the human-scoped read get_todo takes once an endpoint holds a QueueRead
+// verb: unlike GetTodoItem it returns the full todo, including routing and work order.
+func (f *supervisionFake) GetTodoOperatorOwned(_ context.Context, human, id string) (store.Todo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.humans = append(f.humans, human)
+	f.opReads++
+	item, ok := f.items[id]
+	if !ok {
+		return store.Todo{}, store.ErrNotFound
+	}
+	return item, nil
+}
+
+func (f *supervisionFake) TodoAttemptsOperatorOwned(_ context.Context, human, id string, limit int) ([]store.Attempt, int, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.humans = append(f.humans, human)
+	if _, ok := f.items[id]; !ok {
+		return nil, 0, 0, store.ErrNotFound
+	}
+	all := f.attempts[id]
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	return append([]store.Attempt(nil), all[:min(limit, len(all))]...), len(all), 0, nil
 }
 
 func (f *supervisionFake) RetryTodoOperatorOwned(_ context.Context, _, id string) (store.Todo, error) {
@@ -514,6 +552,79 @@ func TestReleaseLeaseHandsBackAnotherHoldersLease(t *testing.T) {
 	}
 }
 
+// The todo-history half of the report: get_todo under a QueueRead grant (queue_stats) reads a todo
+// another consumer's endpoint owns in the same human's tenant, with its lease and full attempt
+// history; the queue grant still narrows the read, and an ungranted queue answers the same
+// not_found as a never-minted id.
+func TestOperatorGetTodoReadsAnotherEndpointsHistory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	f := newSupervisionFake()
+	lease := time.Now().Add(2 * time.Minute)
+	f.items["td_other"] = store.Todo{
+		ID: "td_other", EndpointID: endpointIDFor("consumer-b"), Queue: "inbox",
+		Title: "held by a consumer", State: "claimed", Owner: "agent:ag-9", Attempt: 2,
+		MaxAttempts: 5, LeaseExpiresAt: &lease, Result: []byte(`{"error":"tests red"}`),
+	}
+	t0 := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	end := t0.Add(time.Minute)
+	f.attempts["td_other"] = []store.Attempt{
+		{Seq: 2, Attempt: 2, ClaimerKind: "endpoint", Claimant: "consumer-b/run-2", ClaimedAt: t0.Add(time.Minute)},
+		{Seq: 1, Attempt: 1, ClaimerKind: "endpoint", ClaimedAt: t0, EndedAt: &end,
+			Outcome: "failed", Disposition: "retry_scheduled", Summary: "ignored"},
+	}
+	f.items["td_elsewhere"] = supervisionItem("td_elsewhere", "elsewhere", "failed", "")
+	cs, _ := supervisionSession(t, ctx, f, []string{"inbox"}, QueueOperatorVerbs())
+
+	if _, ok := toolNames(t, ctx, cs)["get_todo"]; !ok {
+		t.Fatal("the queue-operator grant does not advertise get_todo")
+	}
+	var got getTodoOut
+	callOK(t, ctx, cs, "get_todo", map[string]any{"id": "td_other"}, &got)
+	if got.ID != "td_other" || got.State != "claimed" || got.Owner != "agent:ag-9" || got.LeaseExpiresAt == "" {
+		t.Fatalf("get_todo = %+v, want the sibling endpoint's held todo and its lease", got)
+	}
+	if len(got.Attempts) != 2 || got.AttemptsTotal != 2 || got.Attempts[0].Seq != 2 {
+		t.Fatalf("attempts = %+v (total %d), want the full history newest first", got.Attempts, got.AttemptsTotal)
+	}
+	if r, _ := got.Result.(map[string]any); r["error"] != "tests red" {
+		t.Fatalf("result = %v, want the stored result", got.Result)
+	}
+	callOK(t, ctx, cs, "get_todo", map[string]any{"id": "td_other", "attempts_limit": 1}, &got)
+	if len(got.Attempts) != 1 || got.AttemptsTotal != 2 {
+		t.Fatalf("attempts_limit 1 = %d attempts (total %d), want 1 of 2", len(got.Attempts), got.AttemptsTotal)
+	}
+
+	random := callRaw(t, ctx, cs, "get_todo", map[string]any{"id": "td_never_minted"})
+	if !strings.Contains(random, codeNotFound+":") {
+		t.Fatalf("never-minted id = %s, want not_found", random)
+	}
+	if foreign := callRaw(t, ctx, cs, "get_todo", map[string]any{"id": "td_elsewhere"}); foreign != random {
+		t.Fatalf("get_todo on an ungranted queue = %s\nwant the never-minted bytes %s", foreign, random)
+	}
+	if humans := f.seenHumans(); len(humans) == 0 || humans[0] != "h-1" {
+		t.Errorf("operator get_todo read humans = %v, want the endpoint's own human h-1", humans)
+	}
+}
+
+// A consumer credential holding every consumer verb keeps the endpoint-scoped get_todo of
+// SPEC-0034: it cannot read a sibling endpoint's todo, and it never reaches the operator seam.
+func TestConsumerGetTodoCannotReadSiblingEndpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	f := newSupervisionFake()
+	f.putTodo(store.Todo{ID: "td_sibling", EndpointID: endpointIDFor("consumer-b"),
+		Queue: "inbox", Title: "sibling work", State: "pending"})
+	cs, _ := supervisionSession(t, ctx, f, []string{"inbox"}, AllVerbs())
+
+	callErr(t, ctx, cs, "get_todo", map[string]any{"id": "td_sibling"}, codeNotFound)
+	if n := f.operatorReads(); n != 0 {
+		t.Errorf("a consumer get_todo reached the operator seam %d times", n)
+	}
+}
+
 // Every state-changing supervision call leaves one audit line naming the endpoint, the human behind
 // the credential, the target and the reason — and never the credential itself.
 func TestSupervisionAuditLines(t *testing.T) {
@@ -581,8 +692,12 @@ func TestSupervisionToolSchemas(t *testing.T) {
 			t.Fatalf("the family grant does not advertise %s", verb)
 		}
 	}
+	if names["get_todo"] == nil {
+		t.Fatal("the queue-operator grant does not advertise get_todo")
+	}
 	cases := map[string][]string{
 		"queue_stats":   {`"queue"`, `"stalled_after_seconds"`, `"lease_limit"`},
+		"get_todo":      {`"id"`, `"attempts_limit"`},
 		"pause_queue":   {`"queue"`, `"reason"`},
 		"resume_queue":  {`"queue"`},
 		"drain_queue":   {`"queue"`, `"wait_seconds"`},

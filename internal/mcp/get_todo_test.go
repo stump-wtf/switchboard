@@ -299,3 +299,49 @@ func TestGetTodoDeadLetterOverRealStore(t *testing.T) {
 		t.Fatalf("B's get_todo on A's todo = %s\nwant the never-minted bytes %s", foreign, random)
 	}
 }
+
+// ADR-0056: an endpoint holding queue_stats reads a todo another consumer endpoint in the same
+// human's tenant owns, with its lease and attempt history. A consumer endpoint on the same human
+// keeps the endpoint scope, and an operator endpoint of another human sees the never-minted bytes.
+func TestOperatorGetTodoAcrossEndpointsOverRealStore(t *testing.T) {
+	pool, ctx := routeTestPool(t)
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	f := newRouteFixture(t, ctx, pool)
+
+	epA1, csA1 := getTodoDBSession(t, ctx, f, f.agentA1, "opget-a-12121212",
+		[]string{"list_todos", "claim"})
+	td, _, err := f.st.CreateTodo(ctx, store.CreateTodoParams{EndpointID: epA1, Queue: "reviews",
+		Title: "lane work", Payload: []byte(`{"issue":582}`), IdempotencyKey: "opget-582"})
+	if err != nil {
+		t.Fatalf("seed todo: %v", err)
+	}
+	var claimed claimOut
+	callOK(t, ctx, csA1, "claim", map[string]any{"id": td.ID}, &claimed)
+	if claimed.State != "claimed" || claimed.Owner == "" || claimed.LeaseExpiresAt == "" {
+		t.Fatalf("claim = %+v, want a live lease", claimed)
+	}
+
+	// Agent A2 shares human A's tenant but is a different endpoint: holding queue_stats lets it
+	// read the claimed todo and its history.
+	_, csA2 := getTodoDBSession(t, ctx, f, f.agentA2, "opget-a2-23232323", []string{"queue_stats"})
+	var got getTodoOut
+	callOK(t, ctx, csA2, "get_todo", map[string]any{"id": td.ID}, &got)
+	if got.ID != td.ID || got.State != "claimed" || got.Owner == "" || got.LeaseExpiresAt == "" {
+		t.Fatalf("operator get_todo = %+v, want the claimed todo with its lease", got)
+	}
+	if len(got.Attempts) != 1 || got.AttemptsTotal != 1 || got.Attempts[0].Seq != 1 {
+		t.Fatalf("attempts = %+v (total %d), want the open claim attempt", got.Attempts, got.AttemptsTotal)
+	}
+
+	// The same human's consumer endpoint without a QueueRead verb stays endpoint-scoped.
+	_, csA2Consumer := getTodoDBSession(t, ctx, f, f.agentA2, "opget-a2c-24242424", []string{"list_todos"})
+	callErr(t, ctx, csA2Consumer, "get_todo", map[string]any{"id": td.ID}, codeNotFound)
+
+	// Another human's operator endpoint cannot see human A's todo.
+	_, csB := getTodoDBSession(t, ctx, f, f.agentB, "opget-b-34343434", []string{"queue_stats"})
+	random := callRaw(t, ctx, csB, "get_todo", map[string]any{"id": "td_never_minted_0000"})
+	if foreign := callRaw(t, ctx, csB, "get_todo", map[string]any{"id": td.ID}); foreign != random {
+		t.Fatalf("B operator get_todo on A's todo = %s\nwant the never-minted bytes %s", foreign, random)
+	}
+}

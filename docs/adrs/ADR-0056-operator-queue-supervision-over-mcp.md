@@ -39,6 +39,13 @@ per-endpoint verb grant (`verbs.go`) as a family:
 | `QueueReadVerbs` | `queue_stats` |
 | `QueueControlVerbs` | `pause_queue`, `resume_queue`, `drain_queue`, `requeue_todo`, `release_lease` |
 
+The single-todo history read is the existing `get_todo` tool rather than a second tool of the same
+name. Holding a `QueueReadVerbs` grant (`queue_stats`) switches `get_todo` to the human-scoped,
+queue-grant-narrowed read below, so a supervisor reads a todo another consumer's endpoint owns. A
+consumer grant holds no QueueRead verb, so its `get_todo` keeps the endpoint scope of SPEC-0034
+REQ-8 and cannot reach a sibling endpoint's work; every other supervision verb stays absent from
+consumer credentials.
+
 The family is **not** in `AllVerbs()`, **not** in `DefaultVendVerbs()`, and implied by nothing: no
 grant a consumer can name without saying so ("all", `todo`, `webhook-admin`, the plain default)
 resolves to any of them, and the friend-grantable list does not carry them. A vend reaches them only
@@ -63,6 +70,11 @@ Board's reads carry:
   zero row for a granted queue that has never carried work, and `paused` read from `queue_pause`.
 - `OutstandingLeasesForHuman(ownerHumanID, queues, limit)` — the live claims, holder and expiry,
   soonest-expiring first, clamped at 200.
+
+`get_todo` under a QueueRead grant reads the todo with `GetTodoOperatorOwned` and its attempts with
+`TodoAttemptsOperatorOwned`, both scoped to the endpoint's human, then enforces the endpoint's queue
+grant just as the control verbs do; an ungranted queue and another tenant's todo both answer the
+same `not_found` as a never-minted id.
 
 Per-todo verbs read the target with `GetTodoItem(ownerHumanID, id)` before any write, then enforce
 the queue grant on the row it names: another tenant's todo is `not_found`, not `forbidden`, for the

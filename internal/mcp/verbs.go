@@ -130,9 +130,11 @@ func StreamingVerbs() []string { return []string{"streaming"} }
 
 // QueueReadVerbs returns the read half of the operator queue-supervision surface in display order:
 // the one call that answers "is this queue stalled or just quiet", with the leases outstanding on
-// it. It is NOT part of AllVerbs and no consumer verb implies it: an endpoint holds it only when a
-// vend names it or its preset, which is what keeps a worker credential from reading the whole
-// lane's health while it cannot touch its state. Governing: ADR-0056.
+// it. Holding one also switches get_todo to its human-scoped form (ADR-0056), so a read-only
+// supervisor reads a todo another consumer's endpoint owns without gaining any control verb. It is
+// NOT part of AllVerbs and no consumer verb implies it: an endpoint holds it only when a vend names
+// it or its preset, which is what keeps a worker credential from reading the whole lane's health
+// while it cannot touch its state. Governing: ADR-0056.
 func QueueReadVerbs() []string { return []string{"queue_stats"} }
 
 // QueueControlVerbs returns the state-changing half of the same surface in display order: quiesce a
