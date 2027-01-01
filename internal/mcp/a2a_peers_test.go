@@ -9,6 +9,8 @@ import (
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/stump-wtf/switchboard/internal/store"
 )
 
 // fakePeerManager stands in for the operator API's peer paths and records what the verbs asked.
@@ -17,6 +19,7 @@ type fakePeerManager struct {
 	humanIDs []string
 	reg      PeerRegistered
 	refresh  PeerRefreshed
+	removed  []string // the refs remove_a2a_peer was asked to remove
 	err      error
 }
 
@@ -40,6 +43,15 @@ func (f *fakePeerManager) ListPeers(_ context.Context, humanID string) ([]Peer, 
 func (f *fakePeerManager) RefreshPeer(_ context.Context, humanID, _ string) (PeerRefreshed, error) {
 	f.humanIDs = append(f.humanIDs, humanID)
 	return f.refresh, f.err
+}
+
+func (f *fakePeerManager) RemovePeer(_ context.Context, humanID, ref string) (PeerRemoved, error) {
+	f.humanIDs = append(f.humanIDs, humanID)
+	f.removed = append(f.removed, ref)
+	if f.err != nil {
+		return PeerRemoved{}, f.err
+	}
+	return PeerRemoved{EndpointID: "ep-1", Slug: ref}, nil
 }
 
 var allPeerVerbs = A2APeerVerbs()
@@ -76,6 +88,7 @@ func TestA2APeerVerbsAreGrantedPerEndpoint(t *testing.T) {
 	callErr(t, ctx, cs, "register_a2a_peer", map[string]any{"card_url": "https://p.example/card"}, codeForbidden)
 	callErr(t, ctx, cs, "list_a2a_peers", map[string]any{}, codeForbidden)
 	callErr(t, ctx, cs, "refresh_a2a_peer", map[string]any{"ref": "ep-1"}, codeForbidden)
+	callErr(t, ctx, cs, "remove_a2a_peer", map[string]any{"ref": "ep-1"}, codeForbidden)
 	if len(pm.humanIDs) != 0 {
 		t.Fatalf("an ungranted peer verb reached the manager: %v", pm.humanIDs)
 	}
@@ -240,6 +253,44 @@ func TestRefreshA2APeerReportsTheOutcome(t *testing.T) {
 	}
 	if raw := callRaw(t, ctx, cs, "refresh_a2a_peer", map[string]any{"ref": "p"}); strings.Contains(raw, "last_refresh") {
 		t.Errorf("an absent outcome was rendered: %s", raw)
+	}
+}
+
+// remove_a2a_peer deletes within the calling endpoint's owner scope; a ref that resolves to
+// nothing (unknown, someone else's, already removed) is not_found, and an empty ref is refused
+// before the manager is reached.
+func TestRemoveA2APeerActsOnTheOwnerAndReportsNotFound(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pm := &fakePeerManager{}
+	cs := peerSession(t, ctx, allPeerVerbs, pm)
+	var out removeA2APeerOut
+	callOK(t, ctx, cs, "remove_a2a_peer", map[string]any{"ref": " kagent "}, &out)
+	if !out.Removed || out.EndpointID != "ep-1" || out.Slug != "kagent" {
+		t.Fatalf("remove = %+v", out)
+	}
+	if len(pm.humanIDs) != 1 || pm.humanIDs[0] == "" {
+		t.Fatalf("remove was not scoped to the caller's owner: %v", pm.humanIDs)
+	}
+	if len(pm.removed) != 1 || pm.removed[0] != "kagent" {
+		t.Fatalf("ref reached the manager as %v, want the trimmed ref", pm.removed)
+	}
+	// An empty ref never reaches the manager.
+	callErr(t, ctx, cs, "remove_a2a_peer", map[string]any{"ref": "  "}, codeInvalidArgument)
+	if len(pm.removed) != 1 {
+		t.Errorf("an empty ref reached the manager: %v", pm.removed)
+	}
+	// Already gone / not the caller's: the manager's ErrNotFound is codeNotFound, fixed prose.
+	pm.err = store.ErrNotFound
+	msg := callErr(t, ctx, cs, "remove_a2a_peer", map[string]any{"ref": "nope"}, codeNotFound)
+	if !strings.Contains(msg, "no peer by that name or id belongs to you") {
+		t.Errorf("not-found message = %q", msg)
+	}
+	// An internal failure is generic and carries none of its own text.
+	pm.err = errors.New("store: connection refused secret=xyz")
+	msg = callErr(t, ctx, cs, "remove_a2a_peer", map[string]any{"ref": "ep-1"}, codeInternal)
+	if strings.Contains(msg, "xyz") || strings.Contains(msg, "connection refused") {
+		t.Errorf("an internal error's text reached the caller: %q", msg)
 	}
 }
 

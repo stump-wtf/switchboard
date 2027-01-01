@@ -1,11 +1,13 @@
 package mcp
 
 // This file is the SPEC-0039 A2A peer verb registry served over MCP: register_a2a_peer,
-// list_a2a_peers and refresh_a2a_peer. They are a thin MCP skin over the operator API's own peer
-// paths (internal/server): registration fetches the Agent Card through the SSRF guard and validates
-// it before anything is minted, a refresh re-fetches through the same guard and keeps the old card
-// on failure, and a listing never carries a secret. The peer manager is handed in by the router, so
-// the verbs and the API cannot disagree about what a registration or a refresh is.
+// list_a2a_peers, refresh_a2a_peer and remove_a2a_peer. They are a thin MCP skin over the operator
+// API's own peer paths (internal/server): registration fetches the Agent Card through the SSRF
+// guard and validates it before anything is minted, a refresh re-fetches through the same guard
+// and keeps the old card on failure, a removal deletes the endpoint (credential, card and auth
+// descriptor with it), and a listing never carries a secret. The peer manager is handed in by the
+// router, so the verbs and the API cannot disagree about what a registration, a refresh or a
+// removal is.
 //
 // Scope: every verb acts only within the caller's owner scope (the human who vended the calling
 // endpoint) and on that human's peers; the verb allowlist (scopeGuard) answers an ungranted verb
@@ -124,6 +126,12 @@ type PeerRefreshed struct {
 	Changed bool
 }
 
+// PeerRemoved is a committed removal: the peer that was deleted.
+type PeerRemoved struct {
+	EndpointID string
+	Slug       string
+}
+
 // PeerManager is the operator API's peer surface, scoped to a human. Every error that is the
 // caller's to read wraps ErrPeerRefused (safe text) or is ErrPeerUnavailable; anything else is
 // internal and the verbs answer a generic message.
@@ -133,6 +141,10 @@ type PeerManager interface {
 	// RefreshPeer re-fetches one peer's card, by endpoint id or slug. A failed fetch is not an
 	// error here: it comes back as Changed = false with the outcome.
 	RefreshPeer(ctx context.Context, humanID, ref string) (PeerRefreshed, error)
+	// RemovePeer deletes one peer outright, by endpoint id or slug: its endpoint, stored
+	// credential, cached card and auth descriptor. A peer that is not the caller's, or is already
+	// gone, is store.ErrNotFound (codeNotFound on the wire).
+	RemovePeer(ctx context.Context, humanID, ref string) (PeerRemoved, error)
 }
 
 // SetPeerManager installs the peer manager. Until it is called, a granted peer verb answers
@@ -252,6 +264,16 @@ type refreshA2APeerOut struct {
 	TokenURL string `json:"token_url,omitempty" jsonschema:"the oidc scheme's token endpoint, when the peer uses oidc"`
 }
 
+type removeA2APeerIn struct {
+	Ref string `json:"ref" jsonschema:"the peer's endpoint id or slug"`
+}
+
+type removeA2APeerOut struct {
+	EndpointID string `json:"endpoint_id" jsonschema:"the removed peer's endpoint id"`
+	Slug       string `json:"slug" jsonschema:"the removed peer's slug"`
+	Removed    bool   `json:"removed" jsonschema:"true: the peer, its credential and its grants are gone"`
+}
+
 // registerA2APeerTools installs the endpoint's allowlisted peer verbs; tools/list advertises
 // exactly the allowlist.
 func (h *Handler) registerA2APeerTools(srv *sdk.Server, ep store.AuthEndpoint) {
@@ -274,6 +296,13 @@ func (h *Handler) registerA2APeerTools(srv *sdk.Server, ep store.AuthEndpoint) {
 			Name:        "refresh_a2a_peer",
 			Description: "Re-fetch a peer's Agent Card from its URL. If the fetch fails the old card is kept and the outcome says why.",
 		}, h.refreshA2APeerTool(ep))
+	}
+	if hasScope(ep.ScopeVerbs, "remove_a2a_peer") {
+		sdk.AddTool(srv, &sdk.Tool{
+			Name: "remove_a2a_peer",
+			Description: "Remove a peer outright by endpoint id or slug: its endpoint, stored credential, cached card and auth descriptor are deleted. " +
+				"Todos pinned to it are erased with it; routing rules that named it match nothing afterwards. Removing an already-removed peer is not found.",
+		}, h.removeA2APeerTool(ep))
 	}
 }
 
@@ -345,6 +374,27 @@ func (h *Handler) refreshA2APeerTool(ep store.AuthEndpoint) sdk.ToolHandlerFor[r
 			Enabled: out.Enabled, DisabledReason: out.DisabledReason, LastRefresh: out.LastRefresh,
 			ClientID: out.ClientID, TokenURL: out.TokenURL,
 		}, nil
+	}
+}
+
+func (h *Handler) removeA2APeerTool(ep store.AuthEndpoint) sdk.ToolHandlerFor[removeA2APeerIn, removeA2APeerOut] {
+	return func(ctx context.Context, _ *sdk.CallToolRequest, in removeA2APeerIn) (*sdk.CallToolResult, removeA2APeerOut, error) {
+		pm, err := h.peerManagerOrDefault()
+		if err != nil {
+			return nil, removeA2APeerOut{}, err
+		}
+		ref := strings.TrimSpace(in.Ref)
+		if ref == "" {
+			return nil, removeA2APeerOut{}, &toolError{codeInvalidArgument, "ref must name a peer by endpoint id or slug"}
+		}
+		res, err := pm.RemovePeer(ctx, ep.OwnerHumanID, ref)
+		if err != nil {
+			if peerErr(err).(*toolError).code == codeInternal {
+				h.log.Error("mcp remove_a2a_peer failed", "slug", ep.Slug)
+			}
+			return nil, removeA2APeerOut{}, peerErr(err)
+		}
+		return nil, removeA2APeerOut{EndpointID: res.EndpointID, Slug: res.Slug, Removed: true}, nil
 	}
 }
 

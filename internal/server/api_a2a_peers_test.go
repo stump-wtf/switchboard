@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -25,6 +26,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/stump-wtf/switchboard/internal/a2a"
+	"github.com/stump-wtf/switchboard/internal/cred"
 	"github.com/stump-wtf/switchboard/internal/push"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
@@ -145,6 +147,10 @@ type peerReg struct {
 	Class      string `json:"class"`
 	Code       string `json:"code"`
 	Error      string `json:"error"`
+	// ExistingPeerID and ExistingPeerSlug ride the 409 duplicate-name answer so a rerun can
+	// reconcile with the peer that already holds the name.
+	ExistingPeerID   string `json:"existing_peer_id"`
+	ExistingPeerSlug string `json:"existing_peer_slug"`
 }
 
 const goodCardBody = `{"card_url":"http://` + peerHost + `/.well-known/agent-card.json",` +
@@ -507,7 +513,10 @@ func TestAPIRegisterPeerIsRateLimitedPerHuman(t *testing.T) {
 	rl.SetClock(func() time.Time { return frozen })
 	g := newPeerRig(t, func(d *routerDeps) { d.writeRL = rl }, record)
 	for i := 0; i < burst+2; i++ {
-		rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody)
+		// A distinct name per call: the same name twice in one human's live peers is a 409 by
+		// design (SPEC-0039 REQ "Peer Registration"), which would mask the 429 being tested.
+		body := fmt.Sprintf(`{"name":"rl-peer-%d",`, i) + strings.TrimPrefix(goodCardBody, "{")
+		rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, body)
 		if i < burst {
 			if rec.Code != http.StatusCreated {
 				t.Fatalf("register %d: %d %s", i, rec.Code, rec.Body.String())
@@ -536,6 +545,150 @@ func TestAPIPeersAreScopedToTheirOwner(t *testing.T) {
 	}
 	if _, err := g.st.PeerAuthForHuman(g.ctx, got.Endpoint.ID, other.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("another operator opens the descriptor: %v", err)
+	}
+	// Removal is owner-scoped the same way, and leaves the peer untouched for its owner.
+	if r := apiCall(t, g.r, http.MethodDelete, "/api/v1/peers/"+got.Endpoint.ID, otherBearer, ""); r.Code != http.StatusNotFound {
+		t.Errorf("another operator removes the peer: %d", r.Code)
+	}
+	if peers, err := g.st.ListA2APeers(g.ctx, g.owner.ID); err != nil || len(peers) != 1 {
+		t.Errorf("the failed removal touched the owner's peer: %+v, %v", peers, err)
+	}
+}
+
+// DELETE /api/v1/peers/{ref}: the credential, descriptor and card go with the row, the todo and
+// webhook route cascades leave nothing for the relay or routing rules to reach, a rerun is 404,
+// the rate limit is the write bucket's, and no log line ever carries a card URL or a secret.
+// Governing: SPEC-0039 REQ "Peer Removal".
+func TestAPIRemovePeerDeletesThePeerAndEverythingKeyedToIt(t *testing.T) {
+	g := newPeerRig(t, nil, record)
+	rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register: %d %s", rec.Code, rec.Body.String())
+	}
+	var got peerReg
+	decodePeer(t, rec.Body.Bytes(), &got)
+
+	// One todo pinned to the peer's endpoint: removal erases it (ADR-0022).
+	if _, _, err := g.st.CreateTodo(g.ctx, store.CreateTodoParams{
+		EndpointID: got.Endpoint.ID, Queue: "inbox", Source: "operator", Kind: "manual",
+		Title: "in-flight", Payload: []byte(`{}`), IdempotencyKey: "remove-api-1",
+	}); err != nil {
+		t.Fatalf("create todo on the peer: %v", err)
+	}
+
+	rec = apiCall(t, g.r, http.MethodDelete, "/api/v1/peers/"+got.Endpoint.ID, g.bearer, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("remove: %d %s", rec.Code, rec.Body.String())
+	}
+	var removed struct {
+		EndpointID string `json:"endpoint_id"`
+		Slug       string `json:"slug"`
+		Removed    bool   `json:"removed"`
+	}
+	decodePeer(t, rec.Body.Bytes(), &removed)
+	if !removed.Removed || removed.EndpointID != got.Endpoint.ID || removed.Slug != got.Endpoint.Slug {
+		t.Fatalf("remove = %+v", removed)
+	}
+
+	if peers, err := g.st.ListA2APeers(g.ctx, g.owner.ID); err != nil || len(peers) != 0 {
+		t.Errorf("after removal, peers = %+v, %v", peers, err)
+	}
+	if _, err := g.st.EndpointByCredHash(g.ctx, cred.Hash(got.Endpoint.Token)); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the removed peer's credential still resolves: %v", err)
+	}
+	if _, err := g.st.PeerAuthForHuman(g.ctx, got.Endpoint.ID, g.owner.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the removed peer's descriptor still opens: %v", err)
+	}
+	if todos, err := g.st.ListTodos(g.ctx, got.Endpoint.ID, []string{"inbox"}, "", 10); err != nil || len(todos) != 0 {
+		t.Errorf("todos after removal = %+v, %v", todos, err)
+	}
+	// By slug too, and a rerun (unknown to the owner now) is the same 404 as a foreign peer.
+	if r := apiCall(t, g.r, http.MethodDelete, "/api/v1/peers/"+got.Endpoint.Slug, g.bearer, ""); r.Code != http.StatusNotFound {
+		t.Errorf("removing the removed peer: %d %s, want 404", r.Code, r.Body.String())
+	}
+	if r := apiCall(t, g.r, http.MethodDelete, "/api/v1/peers/whatever", g.bearer, ""); r.Code != http.StatusNotFound ||
+		!strings.Contains(r.Body.String(), "no peer by that name or id belongs to you") {
+		t.Errorf("removing an unknown ref: %d %s", r.Code, r.Body.String())
+	}
+	if r := apiCall(t, g.r, http.MethodDelete, "/api/v1/peers/"+got.Endpoint.ID, "", ""); r.Code != http.StatusUnauthorized {
+		t.Errorf("anonymous remove: %d, want 401", r.Code)
+	}
+
+	// The write bucket: removal draws from the same per-human bucket the other writes do.
+	rl := newRateLimiter(5, 1)
+	rl.SetClock(func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
+	g2 := newPeerRig(t, func(d *routerDeps) { d.writeRL = rl }, record)
+	regRec := apiCall(t, g2.r, http.MethodPost, "/api/v1/peers", g2.bearer, goodCardBody)
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register (rate limit rig): %d %s", regRec.Code, regRec.Body.String())
+	}
+	var again peerReg
+	decodePeer(t, regRec.Body.Bytes(), &again)
+	r := apiCall(t, g2.r, http.MethodDelete, "/api/v1/peers/"+again.Endpoint.ID, g2.bearer, "")
+	if r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
+		t.Errorf("a write-bucket removal: %d %v, want 429 with Retry-After", r.Code, r.Header())
+	}
+
+	// Ids only, on every line: never the card URL, never a secret.
+	if log := g.log.String(); strings.Contains(log, peerHost) || strings.Contains(log, "/.well-known") ||
+		strings.Contains(log, "peer-secret-token-7f3a") || strings.Contains(log, got.Endpoint.Token) {
+		t.Errorf("the removal logged a URL or a secret:\n%s", log)
+	}
+}
+
+// Registering a name one of the caller's peers already holds is a 409 that names the existing
+// peer, not a second peer; the same card URL under another name is still a distinct registration.
+// Governing: SPEC-0039 REQ "Peer Registration".
+func TestAPIRegisterPeerRefusesADuplicateName(t *testing.T) {
+	g := newPeerRig(t, nil, record)
+	rec := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody)
+	var first peerReg
+	decodePeer(t, rec.Body.Bytes(), &first)
+
+	// The card names kagent-gateway; goodCardBody carries no name, so the same body re-registered
+	// resolves to the same name — the rerun-safety case the issue is about.
+	rec = apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate-name register: %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	var got peerReg
+	decodePeer(t, rec.Body.Bytes(), &got)
+	if got.Code != "conflict" || !strings.Contains(got.Error, "already registered") ||
+		got.ExistingPeerID != first.Endpoint.ID || got.ExistingPeerSlug != first.Endpoint.Slug {
+		t.Fatalf("conflict = %+v, want the existing peer's handles", got)
+	}
+	if peers, err := g.st.ListA2APeers(g.ctx, g.owner.ID); err != nil || len(peers) != 1 {
+		t.Fatalf("after the refusal, peers = %+v, %v; want only the first", peers, err)
+	}
+
+	// Case-insensitive, and named explicitly.
+	rec = apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer,
+		`{"name":"KAGENT-GATEWAY",`+strings.TrimPrefix(goodCardBody, "{"))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("case-variant duplicate: %d %s, want 409", rec.Code, rec.Body.String())
+	}
+
+	// The same card URL under a different name is a distinct peer, not a duplicate.
+	rec = apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer,
+		`{"name":"same-card-other-name",`+strings.TrimPrefix(goodCardBody, "{"))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("same card URL, different name: %d %s, want 201", rec.Code, rec.Body.String())
+	}
+	var second peerReg
+	decodePeer(t, rec.Body.Bytes(), &second)
+	if second.Endpoint.ID == first.Endpoint.ID {
+		t.Errorf("the same card URL under another name reused the first peer's endpoint")
+	}
+	if peers, err := g.st.ListA2APeers(g.ctx, g.owner.ID); err != nil || len(peers) != 2 {
+		t.Errorf("peers = %+v, %v; want 2 distinct registrations", peers, err)
+	}
+
+	// Removing the first peer frees its name; the rerun then succeeds as a fresh registration.
+	if r := apiCall(t, g.r, http.MethodDelete, "/api/v1/peers/"+first.Endpoint.ID, g.bearer, ""); r.Code != http.StatusOK {
+		t.Fatalf("remove: %d %s", r.Code, r.Body.String())
+	}
+	if r := apiCall(t, g.r, http.MethodPost, "/api/v1/peers", g.bearer, goodCardBody); r.Code != http.StatusCreated {
+		t.Errorf("register after removal freed the name: %d %s", r.Code, r.Body.String())
 	}
 }
 

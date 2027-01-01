@@ -119,6 +119,47 @@ key header.
 - Per-call auth supplied by routing rules: puts secrets in jq-sandbox params and webhook payloads.
   Rejected — rules choose *which* peer, the peer record owns *how* to call it.
 
+### Removal is a hard delete, not a revoke
+
+**Choice**: `DELETE /api/v1/peers/{ref}` and `remove_a2a_peer` call `store.RemoveA2APeer`, which
+deletes the peer's `endpoints` row (transport-guarded, owner-scoped) and garbage-collects the backing
+`agents` row when nothing else refers to it. Everything keyed to the endpoint goes with it by the
+existing `ON DELETE CASCADE`s: credential, sealed descriptor, card cache, todos, webhook routes,
+endpoint_webhooks, OAuth tokens and codes, notify hooks, relay health, scope widenings, events.
+**Rationale**: the retire command that motivates this
+([stumpcloud/stumpcloud#861](https://gitea.stump.rocks/stumpcloud/stumpcloud/issues/861)) must be
+rerun-safe and must actually stop a decommissioned peer's credential from existing. A revoke flips
+state and dead-letters; the row, its credential hash and its descriptor survive. That is the right
+answer for "stop using this worker for now" and the wrong answer for "this peer is gone." Operators
+who want the dead-letter record revoke first and remove second — the spec says so, and removal accepts
+a revoked peer.
+**Alternatives considered**:
+- Revoke-only as the operator route: leaves a stored credential and descriptor for a retired host,
+  and a rerun has nothing to be idempotent against. Rejected by the issue's own done-when.
+- Soft delete (`deleted_at` on `endpoints`): every target-resolution query gains a predicate, and
+  SPEC-0007's endpoint lifecycle has never needed one. Rejected.
+
+### Name is the uniqueness key, not the card URL
+
+**Choice**: within one owner, a peer name is unique case-insensitively across every non-removed peer
+(active, disabled or revoked); the Agent Card URL is not unique at all. The check and the insert share
+one transaction serialized by `pg_advisory_xact_lock(hashtextextended(owner_id, 0))`, and a refusal is
+409 `conflict` carrying `existing_peer_id` and `existing_peer_slug`.
+**Rationale**: the card URL is deliberately not a key — SPEC-0039's Concurrency Safety already says two
+registrations of one URL are two peers, because a runtime can publish several cards for one host, or a
+card can move while registrations must stay distinct. Name uniqueness is what a rerun actually needs to
+be safe, and it is the field routing and humans read. Holding the name through a revoke (rather than
+freeing it) is what makes "retire, then re-register" an explicit act instead of a silent duplicate.
+There is no unique index to lean on: `agents.name` is shared with personas and has no per-owner
+constraint, so the advisory lock is the race guard, chosen over a migration that would add one.
+**Alternatives considered**:
+- Return the existing peer on a duplicate name: idempotent for the caller but silently keeps the old
+  credential and card of a peer the operator meant to replace. Rejected — the rerun should fail loudly
+  and then remove-or-rename, with 409 telling it which id to act on.
+- Unique index on `(owner_human_id, lower(name))` for `transport = 'a2a'` agents: would be the durable
+  answer, but it reaches into `agents`, a table personas share, for a peer-only rule. Deferred; the
+  lock gives the same guarantee at the one entry point that writes peer rows.
+
 ## Architecture
 
 ```mermaid
@@ -187,6 +228,9 @@ flowchart LR
    no backfill needed since the default covers every existing row.
 2. Store layer: registration transaction (agent + endpoint + card cache), refresh, health counters.
 3. MCP verb family + operator web UI rows, grouped with the notify-hook verbs under outbound HTTP.
+   The JSON API carries removal (`DELETE /api/v1/peers/{ref}`); a remove button on the web peer page is
+   deliberately not part of it — a destructive form on a page whose other actions are read-only wants
+   the same confirm-and-reason affordance the endpoint-revoke form uses, which is a web-story of its own.
 4. The relay itself lands in [SPEC-0040](../agent-relay/spec.md)'s stories; until then an `a2a`
    peer's todos are pull-only like any endpoint without a session, and the commit hook simply has
    nothing to ring.

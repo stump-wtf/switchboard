@@ -1,16 +1,18 @@
 package server
 
-// The three peer verbs over the REAL router: register_a2a_peer, list_a2a_peers and
-// refresh_a2a_peer ride the operator API's own paths (internal/mcp.PeerManager is the router's
-// apiHandler), so a card URL goes through the guarded fetch, the descriptor is sealed, and a read
-// surface never carries a secret. The verb-layer tests in internal/mcp use a fake manager; this is
-// the seam between the two. Governing: SPEC-0039 REQ "Peer Registration", REQ "Card Cache and
-// Refresh", REQ "Peer Health and Visibility".
+// The peer verbs over the REAL router: register_a2a_peer, list_a2a_peers, refresh_a2a_peer and
+// remove_a2a_peer ride the operator API's own paths (internal/mcp.PeerManager is the router's
+// apiHandler), so a card URL goes through the guarded fetch, the descriptor is sealed, a read
+// surface never carries a secret, and a removed peer is gone from the listing and from the store.
+// The verb-layer tests in internal/mcp use a fake manager; this is the seam between the two.
+// Governing: SPEC-0039 REQ "Peer Registration", REQ "Card Cache and Refresh", REQ "Peer Health
+// and Visibility", REQ "Peer Removal".
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/stump-wtf/switchboard/internal/cred"
 	mcpsrv "github.com/stump-wtf/switchboard/internal/mcp"
+	"github.com/stump-wtf/switchboard/internal/store"
 )
 
 func TestPeerVerbsRideTheAPIPathsAndKeepTheSecretOffReads(t *testing.T) {
@@ -35,7 +38,7 @@ func TestPeerVerbsRideTheAPIPathsAndKeepTheSecretOffReads(t *testing.T) {
 	// The rig already minted the owner's session; mintSession derives its token from the subject.
 	session := "test-session-test|peer-owner"
 	c := newWizClient(t, g.r, session)
-	verbs := []string{"list_todos", "register_a2a_peer", "list_a2a_peers", "refresh_a2a_peer"}
+	verbs := []string{"list_todos", "register_a2a_peer", "list_a2a_peers", "refresh_a2a_peer", "remove_a2a_peer"}
 	token := quickVendToken(t, c, "peer-bot", []string{"inbox"}, verbs)
 	ep, err := g.st.EndpointByCredHash(g.ctx, cred.Hash(token))
 	if err != nil {
@@ -132,12 +135,36 @@ func TestPeerVerbsRideTheAPIPathsAndKeepTheSecretOffReads(t *testing.T) {
 		}
 	}
 
+	// remove: the peer, its stored credential and its name are gone; a rerun answers not_found.
+	removed, _, isErr := call(granted, "remove_a2a_peer", map[string]any{"ref": reg.Slug})
+	var rm struct {
+		EndpointID string `json:"endpoint_id"`
+		Slug       string `json:"slug"`
+		Removed    bool   `json:"removed"`
+	}
+	if isErr || json.Unmarshal([]byte(removed), &rm) != nil {
+		t.Fatalf("remove_a2a_peer: %s", removed)
+	}
+	if !rm.Removed || rm.EndpointID != reg.EndpointID || rm.Slug != reg.Slug {
+		t.Fatalf("remove_a2a_peer = %s", removed)
+	}
+	if _, err := g.st.EndpointByCredHash(g.ctx, cred.Hash(reg.Token)); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the removed peer's credential still resolves: %v", err)
+	}
+	if after, _, isErr := call(granted, "list_a2a_peers", map[string]any{}); isErr || strings.Contains(after, reg.EndpointID) {
+		t.Errorf("list_a2a_peers after removal = %s", after)
+	}
+	if _, text, isErr := call(granted, "remove_a2a_peer", map[string]any{"ref": reg.Slug}); !isErr || !strings.Contains(text, "not_found") {
+		t.Errorf("removing an already-removed peer = %q (isErr=%v), want not_found", text, isErr)
+	}
+
 	// An endpoint that was not granted the family is refused before any path runs.
 	ungranted := mcpSessionOver(t, ctx, ts.URL+"/mcp/"+plainEP.Slug, plain)
 	for tool, args := range map[string]map[string]any{
 		"refresh_a2a_peer":  {"ref": reg.Slug},
 		"list_a2a_peers":    {},
 		"register_a2a_peer": {"card_url": "http://" + peerHost + "/card"},
+		"remove_a2a_peer":   {"ref": reg.Slug},
 	} {
 		if _, text, isErr := call(ungranted, tool, args); !isErr || !strings.Contains(text, "forbidden") {
 			t.Errorf("an ungranted endpoint ran %s: %s", tool, text)

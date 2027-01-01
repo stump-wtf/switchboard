@@ -52,6 +52,14 @@ The registration MUST also be reachable as an MCP verb family — `register_a2a_
 `list_a2a_peers`, `refresh_a2a_peer`, `remove_a2a_peer` — grantable per endpoint like the notify-hook
 verbs, and in the operator web UI.
 
+A human's peer names MUST be unique, compared case-insensitively among that human's peers in any state
+(an active or revoked peer still holds its name until it is removed). A registration carrying a name
+one of the caller's peers already holds MUST fail with `conflict` (HTTP 409) naming the existing peer
+(`existing_peer_id`, `existing_peer_slug`) and MUST persist nothing, so a rerun of a provisioning
+command never leaves two active peers with one name. The Agent Card URL is NOT a uniqueness key: the
+same card URL registered under distinct names creates distinct peers (see Concurrency Safety). Checking
+and inserting MUST be atomic per owner so concurrent registrations of one name leave exactly one peer.
+
 #### Scenario: Registration creates agent and endpoint together
 
 - **WHEN** a human registers a peer with a valid card URL and grants it the queues `inbox` and `deploys`
@@ -69,6 +77,72 @@ verbs, and in the operator web UI.
   exempts it
 - **THEN** the call fails with `invalid_argument` naming the rejected address class, and nothing is
   stored
+
+#### Scenario: Registering a name already in use is refused
+
+- **WHEN** a human registers a peer named `deploy-bot` and then registers again with the name
+  `DEPLOY-BOT` (or `deploy-bot`)
+- **THEN** the second registration fails with `conflict`, carries the existing peer's id and slug, and
+  the human still has exactly one peer by that name
+
+#### Scenario: Same card URL under a different name is a distinct peer
+
+- **WHEN** a human registers the same Agent Card URL a second time under a different name
+- **THEN** the registration succeeds and the human has two peers, each with its own endpoint and
+  credential
+
+### Requirement: Peer Removal
+
+An owning human MUST be able to remove a peer through the operator API
+(`DELETE /api/v1/peers/{ref}`, where `{ref}` is the endpoint id or slug) and the MCP verb
+`remove_a2a_peer`. Removal is a **hard delete** of the peer endpoint: the stored credential, the sealed
+auth descriptor, the cached card, and the relay health row MUST be gone, and the backing agent MUST be
+garbage-collected when no endpoint, persona, or friend edge still refers to it. A removed peer MUST NOT
+authenticate, appear in `list_a2a_peers`, or receive any further relayed todos, and its name MUST be
+free to register again. Removing a peer in any state (active, disabled, revoked) MUST succeed; a
+reference that does not belong to the caller, is not a peer, or was already removed MUST answer
+`not_found`.
+
+The consequences of the hard delete follow [ADR-0022](../../../adrs/ADR-0022-endpoint-lifecycle-and-revocation.md)
+for every endpoint:
+
+- **In-flight todos** pinned to the removed peer are erased with it (their rows cascade). An operator
+  who needs visible dead-letter records MUST revoke the peer (`revoke_endpoint`) before removing it;
+  revocation flips the endpoint to revoked and dead-letters its pending todos, after which removal
+  deletes the endpoint and those dead-lettered todos with it.
+- **Rules, webhook routes, and notify hooks naming the peer** cascade away or stop resolving: webhook
+  routes targeting the endpoint are deleted with it, and routing rules run against the live resolved
+  targets (active, vouched endpoints only), so a rule whose `endpoints` named the removed peer simply no
+  longer matches it. The rule text itself is not rewritten.
+- **OAuth tokens, authorization codes, and scope widenings** for the endpoint cascade away.
+
+Removal MUST reuse the existing revoked-endpoint teardown so any live MCP session attached to the
+peer is torn down.
+
+#### Scenario: Removal deletes credential and stops relays
+
+- **WHEN** a human removes a peer via `DELETE /api/v1/peers/{ref}`
+- **THEN** the response carries `{"endpoint_id", "slug", "removed": true}`, the peer's credential hash no
+  longer resolves to an endpoint, the sealed descriptor and card cache are gone, the peer is absent from
+  `list_a2a_peers` (and from the MCP verb), and no further todo can be minted or relayed to it
+
+#### Scenario: Removing a peer twice answers not_found
+
+- **WHEN** a rerun of the provisioning command issues `DELETE /api/v1/peers/{ref}` for a peer already
+  removed (by endpoint id, or by the slug of a removed peer)
+- **THEN** the call answers 404 `not_found` with fixed prose, and the response never echoes the
+  reference or any stored secret
+
+#### Scenario: A removed name can be registered again
+
+- **WHEN** a human removes a peer named `deploy-bot` and then registers `deploy-bot` again
+- **THEN** the registration succeeds as a fresh peer with a new endpoint id and credential
+
+#### Scenario: A revoked peer can be removed
+
+- **WHEN** a human revokes a peer and then calls `DELETE /api/v1/peers/{ref}`
+- **THEN** the removal succeeds and the peer's endpoint and agent are gone, as the retire path
+  (`revoke`, then remove) expects
 
 ### Requirement: Peer Is an Endpoint
 
@@ -188,9 +262,11 @@ All error-producing operations in this capability MUST follow structured error h
 Registration and refresh MUST follow safe concurrency patterns:
 
 - Context propagation MUST be used for cancellation and timeout signaling across every outbound fetch.
-- Concurrent `register_a2a_peer` calls for the same card URL by the same human MUST each create their
-  own peer (peers are distinct registrations, not a URL-keyed singleton), and concurrent refreshes of
-  one peer MUST last-write-wins on the cache without corrupting it.
+- Concurrent `register_a2a_peer` calls for the same card URL by the same human under distinct names
+  MUST each create their own peer (peers are distinct registrations, not a URL-keyed singleton);
+  concurrent calls for the same name MUST leave exactly one peer, with the others refused
+  `conflict` (serialized per owner with a transaction-scoped advisory lock); and concurrent refreshes
+  of one peer MUST last-write-wins on the cache without corrupting it.
 - Race safety MUST be ensured for the peer's health counters under concurrent relay outcomes; shared
   state MUST be protected by appropriate synchronization or eliminated via message passing.
 - Concurrent tests for this capability MUST run with race detection enabled in CI.
@@ -223,6 +299,7 @@ Peer, endpoint, and card-cache writes MUST follow structured data access pattern
 | Endpoint | Auth | Justification |
 |----------|------|----------------|
 | `register_a2a_peer` / `list_a2a_peers` / `refresh_a2a_peer` / `remove_a2a_peer` (MCP) | Required | Vended-endpoint bearer credential; verbs act only within the caller's owner scope. |
+| `DELETE /api/v1/peers/{ref}` (operator API) | Required | Human session behind `oauthGuard`, owner-scoped; deleting a peer destroys a credential and cascades its todos, so it shares the operator write route's per-human rate limit. |
 | Peer management in the operator web UI | Required | Authenticated human owner only; mutates a scoped identity surface. |
 | Card fetch (outbound GET to the peer's card URL) | Per the card's security scheme | Switchboard acts as an HTTP client; the peer's declared scheme, if any, is applied with the stored descriptor. |
 

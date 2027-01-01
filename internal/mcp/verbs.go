@@ -103,13 +103,14 @@ func NotifyHookVerbs() []string {
 }
 
 // A2APeerVerbs returns the SPEC-0039 A2A peer surface in display order: register an external
-// A2A agent by its Agent Card URL, list the caller's owner's peers, and re-fetch a peer's card.
+// A2A agent by its Agent Card URL, list the caller's owner's peers, re-fetch a peer's card, and
+// remove a peer outright (its credential, card and auth descriptor with it).
 // Like the notify-hook verbs they make Switchboard fetch tenant-chosen URLs, so they are grantable
 // per endpoint, never part of AllVerbs or any default grant, and listed with the outbound group.
-// (remove_a2a_peer lands with the removal story.)
-// Governing: SPEC-0039 REQ "Peer Registration", REQ "Card Cache and Refresh"; ADR-0059.
+// Governing: SPEC-0039 REQ "Peer Registration", REQ "Card Cache and Refresh", REQ "Peer Removal";
+// ADR-0059.
 func A2APeerVerbs() []string {
-	return []string{"register_a2a_peer", "list_a2a_peers", "refresh_a2a_peer"}
+	return []string{"register_a2a_peer", "list_a2a_peers", "refresh_a2a_peer", "remove_a2a_peer"}
 }
 
 // StreamingVerbs returns the reserved SPEC-0018 A2A streaming capability token in display order:

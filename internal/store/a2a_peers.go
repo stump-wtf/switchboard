@@ -42,6 +42,16 @@ const (
 // condition and never the secret.
 var ErrInvalidPeerAuthDescriptor = errors.New("store: invalid peer auth descriptor")
 
+// ErrPeerNameTaken is a registration that would give one human two peers with the same name,
+// compared case-insensitively. Names are how operators and routing rules refer to a peer, so two
+// peers answering to one name make every rule that names it ambiguous. The check is in
+// RegisterA2APeer's transaction under a per-owner advisory lock, so two concurrent registrations of
+// one name cannot both pass it. A revoked peer still holds its name (it is still listed and still
+// resolvable by it); only REMOVING the peer (RemoveA2APeer, a hard delete) frees the name.
+// Governing: SPEC-0039 REQ "Peer Registration" (a rerun never leaves duplicates), REQ "Peer
+// Removal".
+var ErrPeerNameTaken = errors.New("store: a peer with that name is already registered")
+
 // PeerAuthInput is a descriptor as the registration caller hands it over: plaintext secret, once.
 type PeerAuthInput struct {
 	Scheme string
@@ -137,8 +147,10 @@ type RegisterPeerParams struct {
 // endpoint with transport = a2a — in ONE transaction, so a bad write can leave neither half: a
 // half-registered peer cannot exist. The card's shape is validated before anything is written by
 // the registration caller (internal/a2a.CardFetcher); here the cache envelope and the descriptor
-// are. Governing: SPEC-0039 REQ "Peer Registration", REQ "Database Operation Standards"; ADR-0008
-// (URL + credential = the grant, minted atomically).
+// are. A name that one of the caller's live peers already carries is refused with ErrPeerNameTaken
+// (see the duplicate-name note there and the lock below). Governing: SPEC-0039 REQ "Peer
+// Registration", REQ "Database Operation Standards"; ADR-0008 (URL + credential = the grant, minted
+// atomically).
 func (s *Store) RegisterA2APeer(ctx context.Context, p RegisterPeerParams) (VendResult, error) {
 	auth, err := s.sealPeerAuth(p.Auth)
 	if err != nil {
@@ -159,6 +171,34 @@ func (s *Store) RegisterA2APeer(ctx context.Context, p RegisterPeerParams) (Vend
 		return VendResult{}, fmt.Errorf("store: register peer begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed; rolls back on any early return
+
+	// One peer per name per human while it exists (SPEC-0039 REQ "Peer Registration"). agents.name
+	// carries no unique constraint — personas and plain agents share the column — so the lock is
+	// what makes this check-then-insert race-safe: it serializes concurrent registrations by the
+	// same owner until commit or rollback, and two different humans never contend. A caller
+	// rerunning a vend therefore gets ErrPeerNameTaken instead of a second peer. Every peer row
+	// holds its name, revoked or not; removing it (RemoveA2APeer) is what frees the name. The card
+	// URL is deliberately NOT a uniqueness key: the same card registered under two names is two
+	// distinct peers.
+	if p.Name != "" {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, p.OwnerHumanID); err != nil {
+			return VendResult{}, fmt.Errorf("store: register peer name lock: %w", err)
+		}
+		var taken bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM agents ag
+				JOIN endpoints e ON e.agent_id = ag.id
+				WHERE ag.owner_human_id = $1
+				  AND e.transport = $2
+				  AND lower(ag.name) = lower($3))`,
+			p.OwnerHumanID, TransportA2A, p.Name).Scan(&taken); err != nil {
+			return VendResult{}, fmt.Errorf("store: register peer name check: %w", err)
+		}
+		if taken {
+			return VendResult{}, fmt.Errorf("%w: %q", ErrPeerNameTaken, p.Name)
+		}
+	}
 
 	// The card and the descriptor ride the agent from its first row, so the cache is never seen
 	// absent on a peer. runtime_meta is NULLABLE, so a non-peer agent is unaffected.
@@ -187,6 +227,72 @@ func (s *Store) RegisterA2APeer(ctx context.Context, p RegisterPeerParams) (Vend
 		return VendResult{}, fmt.Errorf("store: register peer commit: %w", err)
 	}
 	return VendResult{AgentName: p.Name, Endpoint: ep}, nil
+}
+
+// RemoveA2APeer deletes a peer outright — its endpoint row, and the backing agent when nothing else
+// still refers to it — and returns the agent id the endpoint belonged to (for the caller's session
+// teardown and log line). Hard delete, not a state flip: the operator's removal must take the
+// stored credential, the sealed auth descriptor and the cached card WITH IT, not merely disable
+// them, so that a removed peer is unrecoverably gone and a rerun of the removal cannot resurrect or
+// duplicate anything. A peer in any state (active or revoked) can be removed; a peer that is
+// already gone, unknown, malformed, or someone else's is ErrNotFound.
+//
+// What goes with the row is what the schema's ON DELETE CASCADE clauses already promise (the same
+// doctrine as DeleteEndpoint and SPEC-0007): its todos are erased (ADR-0022: a todo has no home
+// without its endpoint), its OAuth tokens and codes, its webhook self-management rows and the
+// webhook_routes that fanned someone else's deliveries into it, its notify hooks, its relay health,
+// scope widenings and events. Routing rules need no rewriting: jq rules are evaluated on every
+// delivery against the LIVE target set (ResolveWebhookTargets), so a rule that named this peer
+// simply matches nothing once the row is gone. In-flight todos are erased, not dead-lettered;
+// an operator who wants them to survive as failed rows revokes the endpoint first
+// (RevokeEndpoint dead-letters them) and only then removes it.
+//
+// The transport predicate keeps this method to peers: it cannot delete a vended worker endpoint
+// (those are revoked then deleted through the endpoint API's own paths). The agent is GC'd only
+// when it backs no remaining endpoint, persona or friend edge, mirroring DeleteEndpoint so an
+// authored persona is never collaterally destroyed.
+// Governing: SPEC-0039 REQ "Peer Removal"; ADR-0059; ADR-0022; SPEC-0007 REQ "Database Operation
+// Standards".
+func (s *Store) RemoveA2APeer(ctx context.Context, endpointID, ownerHumanID string) (agentID string, err error) {
+	if !isUUID(endpointID) || !isUUID(ownerHumanID) {
+		return "", ErrNotFound
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("store: remove peer begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed; rolls back on any early return
+
+	err = tx.QueryRow(ctx, `
+		DELETE FROM endpoints
+		WHERE id = $1 AND transport = $2
+		  AND agent_id IN (SELECT id FROM agents WHERE owner_human_id = $3)
+		RETURNING agent_id::text`,
+		endpointID, TransportA2A, ownerHumanID,
+	).Scan(&agentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: remove peer endpoint: %w", err)
+	}
+
+	// GC the now-possibly-orphaned backing agent — the same three guards as DeleteEndpoint.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM agents AS a
+		WHERE a.id = $1 AND a.owner_human_id = $2
+		  AND NOT EXISTS (SELECT 1 FROM endpoints    e WHERE e.agent_id = a.id)
+		  AND NOT EXISTS (SELECT 1 FROM personas     p WHERE p.agent_id = a.id)
+		  AND NOT EXISTS (SELECT 1 FROM friend_edges f WHERE f.from_agent_id = a.id)`,
+		agentID, ownerHumanID,
+	); err != nil {
+		return "", fmt.Errorf("store: remove peer gc agent: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("store: remove peer commit: %w", err)
+	}
+	return agentID, nil
 }
 
 // A2APeer is one registered peer as its owner sees it: the endpoint it IS, and what the card and

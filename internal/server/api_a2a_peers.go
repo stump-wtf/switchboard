@@ -145,6 +145,18 @@ func (a *apiHandler) RegisterPeer(w http.ResponseWriter, r *http.Request) {
 	out, err := a.registerPeer(r.Context(), human.ID, in)
 	var refused *peerRefusal
 	if errors.As(err, &refused) {
+		if refused.conflict {
+			// The name is one of the caller's own LIVE peers': answer 409 and hand back the
+			// existing peer's handles so a rerun can reconcile instead of guessing (SPEC-0039
+			// REQ "Peer Registration": a rerun never leaves two active peers).
+			extra := map[string]any{}
+			if existing, ok := a.peerByName(r.Context(), human.ID, refused.name); ok {
+				extra["existing_peer_id"] = existing.EndpointID
+				extra["existing_peer_slug"] = existing.Slug
+			}
+			writeAPIError(w, http.StatusConflict, "conflict", refused.msg, extra)
+			return
+		}
 		extra := map[string]any{}
 		if refused.class != "" {
 			extra["class"] = refused.class
@@ -165,10 +177,14 @@ func (a *apiHandler) RegisterPeer(w http.ResponseWriter, r *http.Request) {
 
 // peerRefusal is a registration the caller's own input made impossible (a refused card, a bad
 // descriptor, an out-of-range grant): safe to show them verbatim, nothing written. It is the
-// operator API's invalid_argument and the board form's error line.
+// operator API's invalid_argument and the board form's error line. conflict marks the one refusal
+// that is about a peer that already exists rather than bad input — the API answers 409, the board
+// shows the same prose as a form error — and name is the taken name, for locating that peer.
 type peerRefusal struct {
-	msg   string
-	class string // the card failure's class, for a caller telling them apart
+	msg      string
+	class    string // the card failure's class, for a caller telling them apart
+	conflict bool
+	name     string
 }
 
 func (e *peerRefusal) Error() string { return e.msg }
@@ -249,6 +265,11 @@ func (a *apiHandler) registerPeer(ctx context.Context, humanID string, in regist
 	})
 	if err != nil {
 		switch {
+		case errors.Is(err, store.ErrPeerNameTaken):
+			return registerPeerOut{}, &peerRefusal{
+				msg:      fmt.Sprintf("a peer named %q is already registered; remove it or pick another name", name),
+				conflict: true, name: name,
+			}
 		case errors.Is(err, store.ErrInvalidCardCache), errors.Is(err, store.ErrInvalidPeerAuthDescriptor),
 			errors.Is(err, store.ErrReservedQueue):
 			return registerPeerOut{}, &peerRefusal{msg: err.Error()}
@@ -273,9 +294,10 @@ func (a *apiHandler) registerPeer(ctx context.Context, humanID string, in regist
 }
 
 // peerManager adapts the operator API's peer paths to the MCP verb family (mcp.PeerManager), so
-// register_a2a_peer, list_a2a_peers and refresh_a2a_peer ARE the API's behaviour and guards:
-// the guarded card fetch before anything is minted, the one registration transaction, the
-// guarded refresh, and no secret on any read. Governing: SPEC-0039 REQ "Peer Registration".
+// register_a2a_peer, list_a2a_peers, refresh_a2a_peer and remove_a2a_peer ARE the API's behaviour
+// and guards: the guarded card fetch before anything is minted, the one registration transaction,
+// the guarded refresh, the owner-scoped removal, and no secret on any read.
+// Governing: SPEC-0039 REQ "Peer Registration", REQ "Peer Removal".
 type peerManager struct{ a *apiHandler }
 
 // peerManagerFor is the MCP verbs' view of this handler.
@@ -329,6 +351,16 @@ func (m peerManager) RefreshPeer(ctx context.Context, humanID, ref string) (mcp.
 		return mcp.PeerRefreshed{}, err
 	}
 	return mcp.PeerRefreshed{Peer: peerFromAPI(peerOutFrom(after, m.a.base)), Changed: res.Changed}, nil
+}
+
+// RemovePeer is the API's removal path (removePeerForHuman); an unknown or foreign ref is
+// store.ErrNotFound, which the verb maps to not_found.
+func (m peerManager) RemovePeer(ctx context.Context, humanID, ref string) (mcp.PeerRemoved, error) {
+	peer, err := m.a.removePeerForHuman(ctx, humanID, ref)
+	if err != nil {
+		return mcp.PeerRemoved{}, err
+	}
+	return mcp.PeerRemoved{EndpointID: peer.EndpointID, Slug: peer.Slug}, nil
 }
 
 // mapPeerErr turns the API's own errors into the verb's: a refusal or "unavailable" is the
@@ -513,6 +545,76 @@ func (a *apiHandler) RefreshPeer(w http.ResponseWriter, r *http.Request) {
 	out := peerOutFrom(after, a.base)
 	out.Refreshed = res.Changed
 	writeJSON(w, http.StatusOK, out)
+}
+
+// RemovePeer is DELETE /api/v1/peers/{ref}: remove one of the caller's peers outright. The
+// endpoint goes, and with it the stored credential, the sealed auth descriptor and the cached
+// card (store.RemoveA2APeer) — a removed peer cannot authenticate, receive relays or be listed
+// again, and its name is free to register again. The answer is 200 with the removed peer's
+// handles; unknown, foreign and already-removed refs are the same 404 as GET, so removal doubles
+// as a non-disclosure surface like the other peer routes. There is no state=revoked intermediate
+// to undo: see store.RemoveA2APeer for what cascades and what the routing rules do.
+//
+// Governing: SPEC-0039 REQ "Peer Removal"; SPEC-0023 (the operator API's error shape).
+func (a *apiHandler) RemovePeer(w http.ResponseWriter, r *http.Request) {
+	human, _ := operatorFromContext(r.Context())
+	peer, err := a.removePeerForHuman(r.Context(), human.ID, chi.URLParam(r, "ref"))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writePeerNotFound(w)
+		return
+	case err != nil:
+		a.fail(w, "remove peer", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"endpoint_id": peer.EndpointID, "slug": peer.Slug, "removed": true})
+}
+
+// removePeerForHuman is the one removal path the API and the remove_a2a_peer verb share: resolve
+// the ref among the human's own peers, delete it, then give the router its chance to tear down
+// live sessions on the endpoint. A missing ref, another human's peer, and a removal that lost a
+// race are all store.ErrNotFound — never a distinguishable answer.
+func (a *apiHandler) removePeerForHuman(ctx context.Context, humanID, ref string) (store.A2APeer, error) {
+	peers, err := a.st.ListA2APeers(ctx, humanID)
+	if err != nil {
+		return store.A2APeer{}, err
+	}
+	var peer store.A2APeer
+	found := false
+	for _, p := range peers {
+		if p.EndpointID == ref || p.Slug == ref {
+			peer, found = p, true
+			break
+		}
+	}
+	if !found {
+		return store.A2APeer{}, store.ErrNotFound
+	}
+	if _, err := a.st.RemoveA2APeer(ctx, peer.EndpointID, humanID); err != nil {
+		return store.A2APeer{}, err // store.ErrNotFound when a concurrent removal got there first
+	}
+	if a.endpointRevoked != nil {
+		a.endpointRevoked(peer.EndpointID)
+	}
+	// Ids only: never the card URL, never a secret — both are gone with the row.
+	a.log.Info("api peer removed", "human", humanID, "endpoint_id", peer.EndpointID)
+	return peer, nil
+}
+
+// peerByName resolves the caller's peer carrying name, case-insensitively — the row that made a
+// re-registration of the same name a 409. Every listed peer holds its name until removed.
+func (a *apiHandler) peerByName(ctx context.Context, humanID, name string) (store.A2APeer, bool) {
+	peers, err := a.st.ListA2APeers(ctx, humanID)
+	if err != nil {
+		return store.A2APeer{}, false
+	}
+	for _, p := range peers {
+		if strings.EqualFold(p.Name, name) {
+			return p, true
+		}
+	}
+	return store.A2APeer{}, false
 }
 
 // findPeer resolves a peer by endpoint id or slug among the caller's own.

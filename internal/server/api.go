@@ -190,6 +190,9 @@ func (a *apiHandler) Routes() chi.Router {
 		// same write bucket, same 64 KiB cap (SPEC-0039 "Rate Limiting", "Request Body Size Limits").
 		r.Post("/peers", a.RegisterPeer)
 		r.Post("/peers/{ref}/refresh", a.RefreshPeer)
+		// Removing a peer is the destructive half of the same story: the write bucket, the caller's
+		// own peer only, and the credential and card go with the row (SPEC-0039 REQ "Peer Removal").
+		r.Delete("/peers/{ref}", a.RemovePeer)
 	})
 	a.webhookRoutes(r)
 	return r

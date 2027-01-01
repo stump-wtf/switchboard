@@ -13,6 +13,19 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ## [Unreleased]
 
+### Added
+
+- **An A2A peer can be removed, and registering one name twice is refused rather than left to make
+  duplicates.** `DELETE /api/v1/peers/{ref}` (endpoint id or slug) and the `remove_a2a_peer` MCP verb
+  hard-delete the peer endpoint and its backing agent, so its credential, sealed auth descriptor,
+  card cache and relay health are gone and no further todo is relayed to it; todos and webhook routes
+  pinned to it cascade with it (revoke first if dead-letter records are wanted), and its name is free
+  to register again. A `POST /api/v1/peers` (or `register_a2a_peer`) whose name one of the caller's
+  peers already carries — case-insensitively, revoked ones included — is refused with 409 `conflict`
+  naming `existing_peer_id` and `existing_peer_slug`, so a rerun of a provisioning command never
+  leaves two active peers with one name; the same card URL under a distinct name is still a distinct
+  peer, and concurrent registrations of one name are serialized to leave exactly one (#701).
+
 ### Changed
 
 - **The oldest-pending queue gauge names its owner.** `switchboard_queue_oldest_pending_seconds` now carries an
