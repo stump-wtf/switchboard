@@ -13,6 +13,16 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ## [Unreleased]
 
+### Added
+
+- **An operator can read a todo's full history across a lane's consumer endpoints.** The operator
+  read verb `queue_stats` now also switches `get_todo` to the tenant-scoped read the supervision
+  surface uses: it reads any todo its human owns in the endpoint's granted queues — another
+  consumer's claimed todo included — with its lease, result and full attempt history. A consumer
+  credential holds no `queue_stats` grant and keeps the endpoint-scoped `get_todo` of SPEC-0034,
+  so it still cannot read a sibling endpoint's todo. See
+  [ADR-0056](docs/adrs/ADR-0056-operator-queue-supervision-over-mcp.md).
+
 ### Changed
 
 - **The oldest-pending queue gauge names its owner.** `switchboard_queue_oldest_pending_seconds` now carries an
