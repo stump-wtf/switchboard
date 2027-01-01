@@ -1408,7 +1408,7 @@ func (s *Store) ClaimTodoOperatorOwned(ctx context.Context, ownerHumanID, id, ow
 					OR (state='claimed' AND lease_expires_at < now() AND attempt < max_attempts)
 					OR (state='failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
 						AND attempt < max_attempts))
-					AND `+relayA2AClaimGuard+`+`+operatorOwns+`$1)
+					AND `+relayA2AClaimGuard+` `+operatorOwns+`$1)
 			FOR UPDATE
 		)`+claimTail, append([]any{ownerHumanID, id}, claimArgs(owner, ClaimOpts{TTL: ttl}, "owner", "")...)...)
 	t, err := scanTodo(row, &takeover, &ca.Seq, &ca.AttemptsTotal, &closedOld)
