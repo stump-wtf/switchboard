@@ -52,6 +52,7 @@ type callbackFixture struct {
 	ep    string
 	td    store.Todo
 	token string
+	logs  *auditLog
 }
 
 // relayCallbackToken is the fixture's token: 22 base64url characters, the shape of a 128-bit
@@ -61,6 +62,13 @@ const relayCallbackToken = "VVVVVVVVVVVVVVVVVVVVVVU"
 // newCallbackFixture vends the endpoint and the relay-held todo.
 func newCallbackFixture(t *testing.T) *callbackFixture {
 	t.Helper()
+	// The router's log is captured, not discarded: the callback logs why a frame failed, and the
+	// 500's body deliberately says nothing about it. Without this a store error under database
+	// contention reads as a bare `{"outcome":"error"}` and the run says nothing more (ci / ci,
+	// run 24917).
+	logs := &auditLog{}
+	routerLogSink = logs
+	t.Cleanup(func() { routerLogSink = nil })
 	r, st, ctx := newDBRouter(t)
 	h, err := st.UpsertHuman(ctx, "https://id.example.com", "relay-cb|human", "cb", "cb@example.test")
 	if err != nil {
@@ -93,7 +101,7 @@ func newCallbackFixture(t *testing.T) *callbackFixture {
 	if err := st.SetRelayCallback(ctx, ep.ID, td.ID, cred.Hash(relayCallbackToken), "task-9"); err != nil {
 		t.Fatalf("record token: %v", err)
 	}
-	return &callbackFixture{r: r, st: st, ctx: ctx, ep: ep.ID, td: td, token: relayCallbackToken}
+	return &callbackFixture{r: r, st: st, ctx: ctx, ep: ep.ID, td: td, token: relayCallbackToken, logs: logs}
 }
 
 func (f *callbackFixture) post(path, body string) *httptest.ResponseRecorder {
@@ -123,7 +131,8 @@ func TestRelayCallbackUnknownTokenOnTheRouteTable(t *testing.T) {
 	// and no credential changes them.
 	withSession := f.post("/relay/"+relayCallbackToken, `{"kind":"status-update","taskId":"task-9","status":{"state":"working"}}`)
 	if withSession.Code != http.StatusOK || !strings.Contains(withSession.Body.String(), `"progress"`) {
-		t.Fatalf("a working frame on the mounted route: %d %s", withSession.Code, withSession.Body)
+		t.Fatalf("a working frame on the mounted route: %d %s\nrouter log:\n%s",
+			withSession.Code, withSession.Body, f.logs.text())
 	}
 }
 
@@ -132,7 +141,7 @@ func TestRelayCallbackAppliesThroughTheMountedRoute(t *testing.T) {
 	f := newCallbackFixture(t)
 	w := f.post("/relay/"+f.token, `{"kind":"status-update","taskId":"task-9","status":{"state":"completed"},"final":true}`)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"applied"`) || !strings.Contains(w.Body.String(), `"done"`) {
-		t.Fatalf("status = %d body %s", w.Code, w.Body)
+		t.Fatalf("status = %d body %s\nrouter log:\n%s", w.Code, w.Body, f.logs.text())
 	}
 	got, err := f.st.GetTodo(f.ctx, f.ep, f.td.ID)
 	if err != nil || got.State != "done" {

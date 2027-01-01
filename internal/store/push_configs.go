@@ -31,7 +31,9 @@ import (
 )
 
 // pushConfigTimeout bounds one push-config call — read or write — so a stuck connection cannot hold
-// a transaction open indefinitely. Mirrors relay_frame.go's frameTimeout.
+// a transaction open indefinitely. Shaped like relay_frame.go's frameTimeout but kept tighter: these
+// are single-row calls with no row lock held against a lease, so they have no reason to wait out a
+// loaded database the way a frame does.
 const pushConfigTimeout = 5 * time.Second
 
 // PushConfig is one registered A2A push-notification webhook for a task. id is server-assigned;
