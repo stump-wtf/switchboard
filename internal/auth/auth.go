@@ -44,9 +44,13 @@ const (
 
 // sessionStore is the slice of the data layer the authenticator needs (human upsert + sessions).
 // *store.Store satisfies it; the narrow interface keeps the OIDC flow testable without PostgreSQL.
-// Governing: SPEC-0008 REQ "Human Upsert Keyed on OIDC Subject", REQ "Server-Side Session Establishment".
+// Governing: SPEC-0008 REQ "Human Upsert Keyed on Issuer and Subject", REQ "Server-Side Session
+// Establishment".
 type sessionStore interface {
-	UpsertHuman(ctx context.Context, subject, displayName, email string) (store.Human, error)
+	// UpsertHuman keys the human on (issuer, subject): the same subject at two
+	// issuers is two humans (ADR-0038, SPEC-0033 REQ "Closing the Audited
+	// Surfaces", scenario "Same subject at two issuers").
+	UpsertHuman(ctx context.Context, issuer, subject, displayName, email string) (store.Human, error)
 	// CreateSession records the session with its provenance (issuer + provider
 	// subject); SessionHuman returns them so the issuer gate can read provenance
 	// from the live session (SPEC-0021 REQ "Session Parity and Provenance").
@@ -204,7 +208,7 @@ func (a *Authenticator) Login(w http.ResponseWriter, r *http.Request) {
 // bad state, before any token exchange (SPEC-0021 REQ "GitHub OAuth Callback
 // Exchange", scenario "Invalid or replayed state").
 // Governing: SPEC-0008 REQ "Callback Verification", REQ "Human Upsert Keyed on
-// OIDC Subject", SPEC-0021.
+// Issuer and Subject", SPEC-0021.
 func (a *Authenticator) Callback(w http.ResponseWriter, r *http.Request) {
 	c, err := r.Cookie(stateCookie)
 	if err != nil {
@@ -279,7 +283,8 @@ var ErrProvenanceUnavailable = errors.New("auth: provenance verification unavail
 
 // VerifyProvenance verifies an OIDC-signed provenance assertion — the requesting human's ID token —
 // against the SAME trusted issuer switchboard authenticates its own humans with, and returns the
-// attested subject (OIDC `sub`) plus display name/email for the legible pending-request row. This is the
+// attested issuer and subject (OIDC `iss` and `sub`, the human's key) plus display name/email for the
+// legible pending-request row. This is the
 // A2A friend-request credential: the request carries the requesting human's signed identity in-band,
 // NOT the agent's self-assertion of who owns it (ADR-0010). The verifier checks issuer, audience,
 // expiry, and signature; it deliberately does NOT enforce an amr/acr assurance claim because the one
@@ -292,23 +297,25 @@ var ErrProvenanceUnavailable = errors.New("auth: provenance verification unavail
 // verifier validates the JWT signature locally, so there is no per-request SSRF surface.
 // Governing: ADR-0010 (verifiable OIDC-signed provenance), ADR-0011 (trust the passkey-only issuer,
 // step-up deferred), SPEC-0010 REQ "Verifiable OIDC-Signed Provenance".
-func (a *Authenticator) VerifyProvenance(ctx context.Context, rawIDToken string) (subject, name, email string, err error) {
+func (a *Authenticator) VerifyProvenance(ctx context.Context, rawIDToken string) (issuer, subject, name, email string, err error) {
 	if a.verifier == nil {
-		return "", "", "", ErrProvenanceUnavailable
+		return "", "", "", "", ErrProvenanceUnavailable
 	}
 	idToken, err := a.verifier.Verify(ctx, rawIDToken)
 	if err != nil {
-		return "", "", "", fmt.Errorf("auth: provenance verify: %w", err)
+		return "", "", "", "", fmt.Errorf("auth: provenance verify: %w", err)
 	}
 	if idToken.Subject == "" {
-		return "", "", "", errors.New("auth: provenance token has empty subject")
+		return "", "", "", "", errors.New("auth: provenance token has empty subject")
 	}
 	var claims struct {
 		Name  string `json:"name"`
 		Email string `json:"email"`
 	}
 	_ = idToken.Claims(&claims)
-	return idToken.Subject, claims.Name, claims.Email, nil
+	// The verifier is pinned to the configured issuer, so Issuer is never empty; the pair is the
+	// human's key exactly as a login's is.
+	return idToken.Issuer, idToken.Subject, claims.Name, claims.Email, nil
 }
 
 // DevLogin mints a session for a fixed local human, bypassing OIDC. Guarded by SWITCHBOARD_DEV_LOGIN:
@@ -321,7 +328,7 @@ func (a *Authenticator) DevLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	a.log.Warn("DEV LOGIN used — OIDC bypassed; never enable SWITCHBOARD_DEV_LOGIN in production")
 	if err := a.establishSession(r.Context(), w, identity{
-		Issuer: "dev", Subject: "local", HumanSubject: "dev|local",
+		Issuer: "dev", Subject: "local",
 		Name: "Local Dev", Email: "dev@localhost",
 	}); err != nil {
 		http.Error(w, "dev login failed", http.StatusInternalServerError)
@@ -346,9 +353,16 @@ func (a *Authenticator) Logout(w http.ResponseWriter, r *http.Request) {
 // establishSession mints a session for the authenticated identity, recording
 // its provenance (iss + provider sub) on the session row so the issuer gate is
 // auditable (SPEC-0021 REQ "Session Parity and Provenance"). The human is
-// upserted keyed on the provider-namespaced subject.
+// upserted keyed on (issuer, subject): an OIDC `sub` is unique only within its
+// issuer, so a second issuer presenting an existing human's `sub` gets a human
+// of its own and reaches nothing of the first one's (ADR-0038, SPEC-0033 REQ
+// "Closing the Audited Surfaces", scenario "Same subject at two issuers"). An
+// identity with no issuer or no subject establishes nothing.
 func (a *Authenticator) establishSession(ctx context.Context, w http.ResponseWriter, id identity) error {
-	h, err := a.store.UpsertHuman(ctx, id.HumanSubject, id.Name, id.Email)
+	if id.Issuer == "" || id.Subject == "" {
+		return errors.New("auth: identity has no issuer or subject")
+	}
+	h, err := a.store.UpsertHuman(ctx, id.Issuer, id.Subject, id.Name, id.Email)
 	if err != nil {
 		return err
 	}

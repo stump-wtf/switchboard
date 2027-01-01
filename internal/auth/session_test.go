@@ -34,7 +34,7 @@ func newSessionAuth(fs *fakeStore, baseURL string) *Authenticator {
 func establish(t *testing.T, a *Authenticator) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	if err := a.establishSession(context.Background(), rec, identity{Issuer: "https://id.example", Subject: testSubject, HumanSubject: testSubject, Name: testName, Email: testEmail}); err != nil {
+	if err := a.establishSession(context.Background(), rec, identity{Issuer: "https://id.example", Subject: testSubject, Name: testName, Email: testEmail}); err != nil {
 		t.Fatalf("establishSession: %v", err)
 	}
 	c := cookieByName(t, rec.Result(), sessionCookie)
@@ -98,7 +98,7 @@ func TestSessionStoresOnlyTokenHash(t *testing.T) {
 	a := newSessionAuth(fs, "http://127.0.0.1:8080")
 
 	rec := httptest.NewRecorder()
-	if err := a.establishSession(context.Background(), rec, identity{Issuer: "https://id.example", Subject: testSubject, HumanSubject: testSubject, Name: testName, Email: testEmail}); err != nil {
+	if err := a.establishSession(context.Background(), rec, identity{Issuer: "https://id.example", Subject: testSubject, Name: testName, Email: testEmail}); err != nil {
 		t.Fatalf("establishSession: %v", err)
 	}
 	c := cookieByName(t, rec.Result(), sessionCookie)
@@ -165,7 +165,7 @@ func TestRequireHumanExpiredSessionRedirectsAndClears(t *testing.T) {
 	a := newSessionAuth(fs, "http://127.0.0.1:8080")
 
 	// Mint a session that is already past its expiry.
-	hu, err := fs.UpsertHuman(context.Background(), testSubject, testName, testEmail)
+	hu, err := fs.UpsertHuman(context.Background(), "https://id.example", testSubject, testName, testEmail)
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
@@ -378,4 +378,78 @@ func TestLoginMintsFreshSessionTokenNoFixation(t *testing.T) {
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, requestWithSession(planted))
 	requireRedirectToLogin(t, rec2, *called)
+}
+
+// F15 at the session-establishment seam: the human is keyed on (issuer, subject), so the same
+// subject presented by a second issuer gets a human of its own — the session lands there, never on
+// the first human — and a login at either issuer returns to that issuer's human. An identity with
+// no issuer or no subject establishes nothing: the store's empty-issuer rows are the ones migration
+// 0047 could not attribute, and no login may reach them.
+// Governing: ADR-0038, SPEC-0033 REQ "Closing the Audited Surfaces", scenario "Same subject at two
+// issuers".
+func TestEstablishSessionKeysHumanOnIssuerAndSubject(t *testing.T) {
+	fs := newFakeStore()
+	a := newSessionAuth(fs, "http://127.0.0.1:8080")
+
+	login := func(issuer string) store.Human {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		if err := a.establishSession(context.Background(), rec, identity{Issuer: issuer, Subject: testSubject, Name: testName, Email: testEmail}); err != nil {
+			t.Fatalf("establishSession(%s): %v", issuer, err)
+		}
+		c := cookieByName(t, rec.Result(), sessionCookie)
+		if c == nil || c.Value == "" {
+			t.Fatalf("establishSession(%s) must set a session cookie", issuer)
+		}
+		h, err := fs.SessionHuman(context.Background(), hashToken(c.Value))
+		if err != nil {
+			t.Fatalf("session human (%s): %v", issuer, err)
+		}
+		return h
+	}
+
+	first := login("https://id.example.com")
+	second := login("https://other.example.net")
+	if len(fs.humans) != 2 {
+		t.Fatalf("the same subject at two issuers must be two humans; humans=%v", fs.humans)
+	}
+	if second.ID == first.ID {
+		t.Fatalf("a second issuer presenting %q landed on the first human", testSubject)
+	}
+	if first.Issuer != "https://id.example.com" || second.Issuer != "https://other.example.net" {
+		t.Fatalf("each human must carry its own issuer: %+v %+v", first, second)
+	}
+	issuerOf := map[string]string{first.ID: "https://id.example.com", second.ID: "https://other.example.net"}
+	if len(fs.sessions) != 2 {
+		t.Fatalf("sessions = %d, want one per login", len(fs.sessions))
+	}
+	for hash, s := range fs.sessions {
+		if issuerOf[s.humanID] == "" || s.issuer != issuerOf[s.humanID] || s.sub != testSubject {
+			t.Fatalf("session %s must record its own human's issuer and the subject: %+v", hash, s)
+		}
+	}
+	// Returning to the first issuer is still the first human.
+	if again := login("https://id.example.com"); again.ID != first.ID {
+		t.Fatalf("returning to the first issuer must be the first human, got %+v", again)
+	}
+	if len(fs.humans) != 2 {
+		t.Fatalf("a returning login must not create a human; humans=%v", fs.humans)
+	}
+
+	// Nothing without an issuer or without a subject.
+	for _, id := range []identity{
+		{Subject: testSubject, Name: testName, Email: testEmail},
+		{Issuer: "https://id.example.com", Name: testName, Email: testEmail},
+	} {
+		rec := httptest.NewRecorder()
+		if err := a.establishSession(context.Background(), rec, id); err == nil {
+			t.Fatalf("establishSession with (%q, %q) must fail", id.Issuer, id.Subject)
+		}
+		if c := cookieByName(t, rec.Result(), sessionCookie); c != nil && c.Value != "" {
+			t.Fatalf("a refused identity must not set a session cookie: %+v", c)
+		}
+	}
+	if len(fs.humans) != 2 || len(fs.sessions) != 3 {
+		t.Fatalf("a refused identity must write nothing: humans=%d sessions=%d", len(fs.humans), len(fs.sessions))
+	}
 }

@@ -121,7 +121,8 @@ erDiagram
     agents ||--o{ endpoints : "vends (scoped)"
     humans {
         uuid id PK
-        text oidc_subject UK
+        text issuer "UK with oidc_subject"
+        text oidc_subject
     }
     agents {
         uuid id PK

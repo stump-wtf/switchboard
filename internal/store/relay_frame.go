@@ -65,7 +65,13 @@ type RelayFrameResult struct {
 }
 
 // frameTimeout bounds one frame's transaction, so a stuck connection cannot hold the row lock.
-const frameTimeout = 5 * time.Second
+// It is a ceiling on a wedged or busy database, not a budget for a healthy one: at 5s the callback
+// 500'd in ci / ci on a runner contending for one shared Postgres (`go test -race` across every
+// package at once) while the same suite passed unloaded, so the bound was the failure, not the
+// frame. 30s matches presenceEvaluateTimeout, the other store-touching bound in this shape, and
+// stays far under the 5m default lease a progress frame extends, so a stalled frame still expires
+// its claim long before the lease does.
+const frameTimeout = 30 * time.Second
 
 // ApplyRelayFrame applies f to the todo id in endpointID's scope, under the claim held by owner
 // (the relay claimant). ttl is the lease a progress frame extends the claim by; 0 skips the

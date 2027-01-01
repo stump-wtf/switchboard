@@ -169,7 +169,7 @@ func newRouteFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool) *rou
 
 func mustHuman(t *testing.T, ctx context.Context, st *store.Store, subject, name string) string {
 	t.Helper()
-	h, err := st.UpsertHuman(ctx, subject, name, subject+"@example.test")
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", subject, name, subject+"@example.test")
 	if err != nil {
 		t.Fatalf("upsert human %s: %v", subject, err)
 	}

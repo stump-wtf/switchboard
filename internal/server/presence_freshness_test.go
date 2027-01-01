@@ -100,7 +100,7 @@ func newPresenceInstance(t *testing.T, refreshInterval time.Duration) (context.C
 	pi := &presenceInstance{h: h, st: st, peer: store.New(pool), pool: pool}
 
 	// One human, one agent, one endpoint, and a live session on it on this instance.
-	hu, err := st.UpsertHuman(ctx, "presence|fresh", "Presence Fresh", "fresh@example.test")
+	hu, err := st.UpsertHuman(ctx, "https://id.example.com", "presence|fresh", "Presence Fresh", "fresh@example.test")
 	if err != nil {
 		t.Fatalf("human: %v", err)
 	}

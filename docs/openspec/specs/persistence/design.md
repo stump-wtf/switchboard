@@ -116,7 +116,8 @@ erDiagram
 
   humans {
     uuid id PK
-    text oidc_subject UK
+    text issuer "UK with oidc_subject"
+    text oidc_subject
     text display_name
     text email
     timestamptz created_at

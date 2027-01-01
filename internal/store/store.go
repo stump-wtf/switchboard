@@ -349,40 +349,63 @@ func (s *Store) fireDoorbell(t Todo) {
 	(*fn)(t)
 }
 
-// Human is an authenticated principal (provider subject: Pocket ID OIDC today,
-// GitHub OAuth per ADR-0026). Issuer/ProviderSub are the session's recorded
-// provenance (SPEC-0021 REQ "Session Parity and Provenance") — blank on a
-// session created before provenance existed.
+// ErrInvalidIdentity is returned by UpsertHuman for an empty issuer or subject: a human is keyed on
+// both, and a blank issuer is what migration 0047 writes for a row of unknown provenance, which no
+// login may reach.
+var ErrInvalidIdentity = errors.New("store: human issuer and subject are required")
+
+// Human is an authenticated principal: a provider subject at an issuer (Pocket ID OIDC today,
+// GitHub OAuth per ADR-0026). Issuer and OIDCSubject are the key the human is upserted on
+// (SPEC-0033 REQ "Closing the Audited Surfaces", scenario "Same subject at two issuers"; ADR-0038):
+// the operator-form issuer (`https://id.example.com`, `github.com`) and the bare subject, so the
+// same subject at two issuers is two humans. Issuer is empty only on a row migration 0047 could not
+// attribute. SessionIssuer/ProviderSub are the live session's recorded provenance (SPEC-0021 REQ
+// "Session Parity and Provenance"), set by SessionHuman only — blank on a session created before
+// provenance existed.
 type Human struct {
-	ID          string
-	OIDCSubject string
-	DisplayName string
-	Email       string
-	CreatedAt   time.Time
-	Issuer      string
-	ProviderSub string
+	ID            string
+	Issuer        string
+	OIDCSubject   string
+	DisplayName   string
+	Email         string
+	CreatedAt     time.Time
+	SessionIssuer string
+	ProviderSub   string
 }
 
-// UpsertHuman inserts or updates a human keyed on the OIDC subject, returning the current row.
-func (s *Store) UpsertHuman(ctx context.Context, subject, displayName, email string) (Human, error) {
+// UpsertHuman inserts or updates a human keyed on (issuer, subject), returning the current row. An
+// empty issuer or subject is ErrInvalidIdentity and writes nothing.
+func (s *Store) UpsertHuman(ctx context.Context, issuer, subject, displayName, email string) (Human, error) {
+	if issuer == "" || subject == "" {
+		return Human{}, ErrInvalidIdentity
+	}
 	var h Human
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO humans (oidc_subject, display_name, email)
-		VALUES ($1, NULLIF($2, ''), NULLIF($3, ''))
-		ON CONFLICT (oidc_subject) DO UPDATE
+		INSERT INTO humans (issuer, oidc_subject, display_name, email)
+		VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''))
+		ON CONFLICT (issuer, oidc_subject) DO UPDATE
 			SET display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), humans.display_name),
 			    email        = COALESCE(NULLIF(EXCLUDED.email, ''), humans.email)
-		RETURNING id::text, oidc_subject, COALESCE(display_name, ''), COALESCE(email, ''), created_at`,
-		subject, displayName, email,
-	).Scan(&h.ID, &h.OIDCSubject, &h.DisplayName, &h.Email, &h.CreatedAt)
+		RETURNING id::text, issuer, oidc_subject, COALESCE(display_name, ''), COALESCE(email, ''), created_at`,
+		issuer, subject, displayName, email,
+	).Scan(&h.ID, &h.Issuer, &h.OIDCSubject, &h.DisplayName, &h.Email, &h.CreatedAt)
 	return h, err
+}
+
+// CountIssuerlessHumans counts the human rows migration 0047 could not attribute (an empty issuer).
+// No login can reach one, so a nonzero count at startup means humans are stranded until the
+// operator attributes them by hand (docs/guides/15-upgrading.md).
+func (s *Store) CountIssuerlessHumans(ctx context.Context) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM humans WHERE issuer = ''`).Scan(&n)
+	return n, err
 }
 
 // CreateSession records a server-side session (the caller stores the hash of the opaque cookie token)
 // together with its login provenance: the trusted issuer and the provider-side subject
-// (SPEC-0021 REQ "Session Parity and Provenance"). Both are empty for a session minted before
-// provenance existed; a migration backfills nothing — provenance is recorded at establishment and
-// only there.
+// (SPEC-0021 REQ "Session Parity and Provenance"), in the operator form of the human's own key
+// (`https://id.example.com`, `github.com`). Both are empty for a session minted before provenance
+// existed; a migration backfills nothing — provenance is recorded at establishment and only there.
 func (s *Store) CreateSession(ctx context.Context, tokenHash, humanID string, ttl time.Duration, issuer, providerSub string) error {
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO sessions (token_hash, human_id, expires_at, issuer, provider_sub) VALUES ($1, $2, now() + $3::interval, $4, $5)`,
@@ -392,16 +415,16 @@ func (s *Store) CreateSession(ctx context.Context, tokenHash, humanID string, tt
 }
 
 // SessionHuman returns the human for a live (unexpired) session, or ErrNotFound, along with the
-// session's recorded provenance.
+// session's recorded provenance in SessionIssuer/ProviderSub.
 func (s *Store) SessionHuman(ctx context.Context, tokenHash string) (Human, error) {
 	var h Human
 	err := s.pool.QueryRow(ctx, `
-		SELECT h.id::text, h.oidc_subject, COALESCE(h.display_name, ''), COALESCE(h.email, ''), h.created_at,
+		SELECT h.id::text, h.issuer, h.oidc_subject, COALESCE(h.display_name, ''), COALESCE(h.email, ''), h.created_at,
 		       COALESCE(s.issuer, ''), COALESCE(s.provider_sub, '')
 		FROM sessions s JOIN humans h ON h.id = s.human_id
 		WHERE s.token_hash = $1 AND s.expires_at > now()`,
 		tokenHash,
-	).Scan(&h.ID, &h.OIDCSubject, &h.DisplayName, &h.Email, &h.CreatedAt, &h.Issuer, &h.ProviderSub)
+	).Scan(&h.ID, &h.Issuer, &h.OIDCSubject, &h.DisplayName, &h.Email, &h.CreatedAt, &h.SessionIssuer, &h.ProviderSub)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Human{}, ErrNotFound
 	}

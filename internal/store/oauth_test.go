@@ -73,7 +73,7 @@ func TestOAuthSchemaHashLookupsUnique(t *testing.T) {
 func TestOAuthEndpointCascade(t *testing.T) {
 	s, ctx := testStore(t)
 
-	h, err := s.UpsertHuman(ctx, "pocket|oauth", "Joe", "")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|oauth", "Joe", "")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}

@@ -14,7 +14,7 @@ import (
 func TestEndpointOwnerResolvesOwningHuman(t *testing.T) {
 	s, ctx := testStore(t)
 
-	h, err := s.UpsertHuman(ctx, "pocket|owner", "Owner", "owner@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|owner", "Owner", "owner@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}

@@ -141,12 +141,14 @@ func (g *githubProvider) Finish(ctx context.Context, st oidcState, code string) 
 	if name == "" {
 		name = profile.Login
 	}
+	// The immutable numeric id is the subject; "github.com" is the issuer, in the
+	// operator form of SPEC-0033 REQ "Operator and User Profiles" (`github.com|42`),
+	// so a GitHub account and an OIDC subject of the same digits are two humans.
 	return identity{
-		Issuer:       "https://github.com/",
-		Subject:      fmt.Sprintf("%d", profile.ID),
-		HumanSubject: fmt.Sprintf("github.com|%d", profile.ID),
-		Name:         name,
-		Email:        email,
+		Issuer:  "github.com",
+		Subject: fmt.Sprintf("%d", profile.ID),
+		Name:    name,
+		Email:   email,
 	}, nil
 }
 

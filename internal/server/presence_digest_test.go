@@ -87,7 +87,7 @@ func newDigestFixture(t *testing.T, opts ...digestInstanceOpt) (context.Context,
 		t.Fatalf("truncate: %v", err)
 	}
 	st := store.New(pool)
-	hu, err := st.UpsertHuman(ctx, "digest|two-instances", "Digest Two", "digest@example.test")
+	hu, err := st.UpsertHuman(ctx, "https://id.example.com", "digest|two-instances", "Digest Two", "digest@example.test")
 	if err != nil {
 		t.Fatalf("human: %v", err)
 	}

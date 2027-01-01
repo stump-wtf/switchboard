@@ -16,7 +16,7 @@ import (
 // code needs to hang off.
 func oauthCodeFixture(t *testing.T, s *Store, ctx context.Context, subject, agentName, credHash, slug, clientID string) (Human, Endpoint) {
 	t.Helper()
-	h, err := s.UpsertHuman(ctx, subject, "Joe", "joe@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", subject, "Joe", "joe@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestEndpointBySlugOwned(t *testing.T) {
 		t.Fatalf("scope = %v / %v", got.ScopeQueues, got.ScopeVerbs)
 	}
 
-	other, err := s.UpsertHuman(ctx, "pocket|other4", "Mallory", "")
+	other, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|other4", "Mallory", "")
 	if err != nil {
 		t.Fatalf("upsert other: %v", err)
 	}

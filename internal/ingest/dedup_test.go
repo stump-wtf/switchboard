@@ -103,7 +103,7 @@ func ingestTestPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 // Governing: ADR-0022, SPEC-0003 REQ "Endpoint Ownership (Tenant Isolation)".
 func seedEndpoint(t *testing.T, st *store.Store, ctx context.Context, label string, queues []string) (store.Human, store.Endpoint) {
 	t.Helper()
-	h, err := st.UpsertHuman(ctx, "pocket|"+label, "Joe "+label, "")
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", "pocket|"+label, "Joe "+label, "")
 	if err != nil {
 		t.Fatalf("upsert human (%s): %v", label, err)
 	}

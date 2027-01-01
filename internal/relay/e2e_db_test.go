@@ -62,7 +62,7 @@ func e2ePool(t *testing.T) (*pgxpool.Pool, context.Context) {
 // the transport marker, and a cached card whose `url` is the work intake.
 func e2eEndpoint(t *testing.T, ctx context.Context, st *store.Store, label string, peer bool) (humanID, agentID, endpointID string) {
 	t.Helper()
-	h, err := st.UpsertHuman(ctx, "e2e|"+label, label, label+"@example.test")
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", "e2e|"+label, label, label+"@example.test")
 	if err != nil {
 		t.Fatalf("human: %v", err)
 	}

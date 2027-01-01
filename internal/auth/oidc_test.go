@@ -3,7 +3,7 @@
 // exchange, ID-token signature + nonce verification, human upsert, session establishment).
 // A fake IdP (discovery + JWKS + token endpoint, RS256-signed ID tokens) stands in for Pocket ID so
 // every scenario runs hermetically. Governing: SPEC-0008 REQ "OIDC Relying-Party Login",
-// REQ "Callback Verification", REQ "Human Upsert Keyed on OIDC Subject".
+// REQ "Callback Verification", REQ "Human Upsert Keyed on Issuer and Subject".
 package auth
 
 import (
@@ -170,12 +170,17 @@ func signJWT(t *testing.T, key *rsa.PrivateKey, claims map[string]any) string {
 
 // --- fake session store -------------------------------------------------------------------------
 
-// fakeStore is an in-memory sessionStore: upsert keyed on OIDC subject, sessions keyed on token hash.
-// Sessions carry an expiry so tests can prove expired sessions are not honored, mirroring the real
-// store's `expires_at > now()` admission check.
+// idKey is a human's key in fakeStore: the (issuer, subject) pair the real store's unique index
+// holds (migration 0047), so the fake keeps the same subject at two issuers apart exactly as
+// PostgreSQL does. Governing: ADR-0038, SPEC-0033 REQ "Closing the Audited Surfaces".
+type idKey struct{ issuer, subject string }
+
+// fakeStore is an in-memory sessionStore: upsert keyed on (issuer, subject), sessions keyed on token
+// hash. Sessions carry an expiry so tests can prove expired sessions are not honored, mirroring the
+// real store's `expires_at > now()` admission check.
 type fakeStore struct {
 	mu       sync.Mutex
-	humans   map[string]store.Human // by OIDC subject
+	humans   map[idKey]store.Human
 	sessions map[string]fakeSession // token hash -> session
 	// sessionErr, when non-nil, is returned by SessionHuman ahead of any lookup — it models a
 	// transient store failure (e.g. a DB blip) that is NOT store.ErrNotFound.
@@ -190,15 +195,19 @@ type fakeSession struct {
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{humans: map[string]store.Human{}, sessions: map[string]fakeSession{}}
+	return &fakeStore{humans: map[idKey]store.Human{}, sessions: map[string]fakeSession{}}
 }
 
-func (f *fakeStore) UpsertHuman(_ context.Context, subject, displayName, email string) (store.Human, error) {
+func (f *fakeStore) UpsertHuman(_ context.Context, issuer, subject, displayName, email string) (store.Human, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	h, ok := f.humans[subject]
+	if issuer == "" || subject == "" {
+		return store.Human{}, store.ErrInvalidIdentity
+	}
+	k := idKey{issuer, subject}
+	h, ok := f.humans[k]
 	if !ok {
-		h = store.Human{ID: fmt.Sprintf("human-%d", len(f.humans)+1), OIDCSubject: subject, CreatedAt: time.Now()}
+		h = store.Human{ID: fmt.Sprintf("human-%d", len(f.humans)+1), Issuer: issuer, OIDCSubject: subject, CreatedAt: time.Now()}
 	}
 	if displayName != "" {
 		h.DisplayName = displayName
@@ -206,7 +215,7 @@ func (f *fakeStore) UpsertHuman(_ context.Context, subject, displayName, email s
 	if email != "" {
 		h.Email = email
 	}
-	f.humans[subject] = h
+	f.humans[k] = h
 	return h, nil
 }
 
@@ -582,10 +591,13 @@ func TestCallbackHappyPathEstablishesSession(t *testing.T) {
 		t.Fatalf("state cookie must be cleared on success: %+v", cleared)
 	}
 
-	// The human is upserted keyed on the OIDC subject with profile fields from the token.
-	h, ok := fs.humans[testSubject]
+	// The human is upserted keyed on (issuer, subject) with profile fields from the token.
+	h, ok := fs.humans[idKey{idp.srv.URL, testSubject}]
 	if !ok {
-		t.Fatalf("human must be upserted keyed on the OIDC subject; humans=%v", fs.humans)
+		t.Fatalf("human must be upserted keyed on (issuer, subject); humans=%v", fs.humans)
+	}
+	if h.Issuer != idp.srv.URL || h.OIDCSubject != testSubject {
+		t.Fatalf("human must carry its key: %+v", h)
 	}
 	if h.DisplayName != testName || h.Email != testEmail {
 		t.Fatalf("profile fields must come from the ID token: %+v", h)
@@ -630,9 +642,9 @@ func TestReturningHumanNotDuplicated(t *testing.T) {
 	}
 
 	login()
-	first := fs.humans[testSubject]
+	first := fs.humans[idKey{idp.srv.URL, testSubject}]
 	login()
-	second := fs.humans[testSubject]
+	second := fs.humans[idKey{idp.srv.URL, testSubject}]
 
 	if len(fs.humans) != 1 {
 		t.Fatalf("returning login must not create a second human record: %d humans", len(fs.humans))

@@ -243,7 +243,7 @@ func TestListenTodoReadyDeliversNotification(t *testing.T) {
 // which is what the LISTEN loop does with it. Before the re-queue hook existed this rang once.
 func TestRequeuedRetryRingsInsideTheGateWindow(t *testing.T) {
 	_, st, ctx := newDBRouter(t)
-	h, err := st.UpsertHuman(ctx, "pocket|requeue-ring", "Requeue", "")
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", "pocket|requeue-ring", "Requeue", "")
 	if err != nil {
 		t.Fatalf("human: %v", err)
 	}

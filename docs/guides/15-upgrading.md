@@ -12,6 +12,48 @@ To find your version, run `switchboard version`, or read the `X-Switchboard-Vers
 header from `/healthz` (e.g. `curl -sI http://127.0.0.1:8080/healthz | grep -i switchboard-version`).
 Newer builds also report it over MCP as `serverInfo.version`.
 
+## Upgrading past v0.15.0 (unreleased): humans are keyed on issuer and subject
+
+:::warning Humans the migration cannot attribute cannot sign in until you attribute them
+Migration `0047_human_issuer` gives every human an issuer. It takes the issuer from the human's
+newest session that recorded provenance. A human with no such session — someone who has not signed
+in since provenance was recorded (migration `0020_session_provenance`), or a friend-request
+requester, who never holds a session — gets an empty issuer, and no login reaches an empty-issuer
+human: its owner signs in to a fresh human with none of their agents, endpoints or todos. Nothing is
+deleted. Check after upgrading and attribute those rows with the statement below.
+:::
+
+**Who is affected:** a deployment with humans who have not signed in since session provenance
+existed, or with friend requesters. Check after upgrading with this read-only query:
+
+```sql
+SELECT id, oidc_subject, display_name, email, created_at FROM humans WHERE issuer = '' ORDER BY created_at;
+```
+
+The server also logs `humans without an issuer cannot sign in` at startup, with the count, while any
+such row exists.
+
+**What to do after upgrading:** for each row, confirm which issuer that person signed in through —
+your OIDC issuer URL, exactly as `SWITCHBOARD_OIDC_ISSUER` spells it — and attribute it. Check first
+that the person has not signed in since the upgrade: a second row with the same subject and the real
+issuer means they have, and the statement fails on the unique key until the two are merged.
+
+```sql
+UPDATE humans SET issuer = '<your OIDC issuer URL>' WHERE id = '<id from the query above>';
+```
+
+**What the migration changes, for the record:**
+
+- GitHub humans were keyed on `github.com|<id>`; that is now issuer `github.com`, subject `<id>`.
+  GitHub session provenance is written the same way (`sessions.issuer` of `https://github.com/`
+  becomes `github.com`), so the `<issuer>|<subject>` operator format reads `github.com|42`
+  everywhere.
+- The unique key on `humans` is `(issuer, oidc_subject)`. The old unique constraint on
+  `oidc_subject` alone is gone: the same subject may now appear at two issuers, as two humans.
+
+**Verify:** the query above returns only rows you then attribute, and the server logs no
+`humans without an issuer` warning at startup.
+
 ## Upgrading past v0.5.0 (unreleased): Stripe and Slack webhooks await their signing secret
 
 :::warning Existing `stripe` and `slack` webhooks stop accepting deliveries until you paste the

@@ -290,7 +290,7 @@ func TestReleaseTodoReturnsToPending(t *testing.T) {
 func TestAgentNameByID(t *testing.T) {
 	s, ctx := testStore(t)
 
-	h, err := s.UpsertHuman(ctx, "sub", "Joe", "joe@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "sub", "Joe", "joe@example.com")
 	if err != nil {
 		t.Fatalf("human: %v", err)
 	}

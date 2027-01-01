@@ -142,18 +142,19 @@ func TestGitHubLoginHappyPath(t *testing.T) {
 	if len(fs.humans) != 1 {
 		t.Fatalf("want one human upserted, got %v", fs.humans)
 	}
-	// Human keyed on the provider-namespaced subject so a Pocket ID sub can
-	// never collide with a GitHub account id.
-	hu, ok := fs.humans["github.com|583231"]
+	// Human keyed on ("github.com", "<account id>") — issuer and bare subject, the operator form
+	// `github.com|583231` — so an OIDC subject equal to the digits is another human (ADR-0038,
+	// SPEC-0033 REQ "Closing the Audited Surfaces", scenario "Same subject at two issuers").
+	hu, ok := fs.humans[idKey{"github.com", "583231"}]
 	if !ok {
-		t.Fatalf("human must be keyed on the namespaced subject, got %v", fs.humans)
+		t.Fatalf("human must be keyed on (github.com, 583231), got %v", fs.humans)
 	}
 	if hu.Email != "octocat@example.com" || hu.DisplayName != "The Octocat" {
 		t.Fatalf("human profile: got %+v", hu)
 	}
 	// Session provenance: issuer + provider sub recorded (session parity).
 	for _, s := range fs.sessions {
-		if s.issuer != "https://github.com/" || s.sub != "583231" {
+		if s.issuer != "github.com" || s.sub != "583231" {
 			t.Fatalf("session provenance: got issuer=%q sub=%q, want github issuer and 583231", s.issuer, s.sub)
 		}
 	}

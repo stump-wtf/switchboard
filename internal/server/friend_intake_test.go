@@ -43,6 +43,9 @@ type fakeFriendStore struct {
 
 	personaCalled bool
 	created       *store.CreateFriendRequestParams // non-nil once CreateFriendRequest is called
+
+	// upsertedIssuer/upsertedSubject are the (issuer, subject) key the handler asked for.
+	upsertedIssuer, upsertedSubject string
 }
 
 func (f *fakeFriendStore) PublishedPersonaByID(_ context.Context, _ string) (store.Persona, error) {
@@ -50,7 +53,8 @@ func (f *fakeFriendStore) PublishedPersonaByID(_ context.Context, _ string) (sto
 	return f.persona, f.personaErr
 }
 
-func (f *fakeFriendStore) UpsertHuman(_ context.Context, _, _, _ string) (store.Human, error) {
+func (f *fakeFriendStore) UpsertHuman(_ context.Context, issuer, subject, _, _ string) (store.Human, error) {
+	f.upsertedIssuer, f.upsertedSubject = issuer, subject
 	return f.human, f.humanErr
 }
 
@@ -65,12 +69,13 @@ func (f *fakeFriendStore) CreateFriendRequest(_ context.Context, p store.CreateF
 }
 
 type fakeVerifier struct {
+	issuer               string
 	subject, name, email string
 	err                  error
 }
 
-func (f fakeVerifier) VerifyProvenance(_ context.Context, _ string) (string, string, string, error) {
-	return f.subject, f.name, f.email, f.err
+func (f fakeVerifier) VerifyProvenance(_ context.Context, _ string) (string, string, string, string, error) {
+	return f.issuer, f.subject, f.name, f.email, f.err
 }
 
 // friendRouter builds the production route table with a faked friend-intake store + verifier. Every
@@ -130,10 +135,13 @@ func okStore() *fakeFriendStore {
 // --- tests ---------------------------------------------------------------------------------------
 
 // Valid provenance → a PENDING incoming edge is recorded with the attested subject as from_human,
-// provenance_verified true, and to_human resolved from the published target persona's owner.
+// provenance_verified true, and to_human resolved from the published target persona's owner. The
+// requester is upserted on the attested (issuer, subject), never the subject alone: a subject at
+// another issuer must not land on this requester's row (ADR-0038, SPEC-0033 REQ "Closing the Audited
+// Surfaces", scenario "Same subject at two issuers").
 func TestFriendIntakeValidProvenanceRecordsEdge(t *testing.T) {
 	fs := okStore()
-	r := friendRouter(t, fs, fakeVerifier{subject: "pocket|alice", name: "Alice"})
+	r := friendRouter(t, fs, fakeVerifier{issuer: "https://id.example.com", subject: "pocket|alice", name: "Alice"})
 
 	rec := postIntake(t, r, validBody)
 	if rec.Code != http.StatusAccepted {
@@ -141,6 +149,9 @@ func TestFriendIntakeValidProvenanceRecordsEdge(t *testing.T) {
 	}
 	if fs.created == nil {
 		t.Fatal("expected a pending edge to be recorded")
+	}
+	if fs.upsertedIssuer != "https://id.example.com" || fs.upsertedSubject != "pocket|alice" {
+		t.Errorf("requester upserted on (%q, %q), want the attested (issuer, subject)", fs.upsertedIssuer, fs.upsertedSubject)
 	}
 	if !fs.created.ProvenanceVerified {
 		t.Error("edge must be recorded with provenance_verified = true")

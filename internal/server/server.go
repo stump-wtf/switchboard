@@ -97,6 +97,20 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 			)
 		}
 	}
+	// A human migration 0047 could not attribute is keyed on issuer '', which no login can reach:
+	// its owner signs in to a fresh human and finds none of their own agents, endpoints or todos. Said
+	// at boot, with the repair, rather than noticed as missing data (ADR-0038, SPEC-0033 REQ "Closing
+	// the Audited Surfaces", scenario "Same subject at two issuers").
+	if n, err := st.CountIssuerlessHumans(ctx); err != nil {
+		log.Warn("could not check for humans without an issuer at startup", "err", err)
+	} else if n > 0 {
+		log.Warn("humans without an issuer cannot sign in",
+			"humans", n,
+			"reason", "migration 0047 found no session provenance to attribute them to",
+			"impact", "their agents, endpoints and todos are in the database but no login reaches them",
+			"fix", "docs/guides/15-upgrading.md — attribute each row: UPDATE humans SET issuer = '<issuer>' WHERE id = '<id>'",
+		)
+	}
 	// The ingest Hub is the accept-path's lossy, in-process new-todo doorbell (ingest.Hub); the
 	// production channel push to live MCP sessions flows through the store doorbell hook wired below.
 	// (The stdio adapter and the /agent REST surface — and their agentapi.Hub — were retired in the

@@ -75,7 +75,7 @@ func seedEndpoint(t testing.TB, s *Store, ctx context.Context, label string, que
 	n := seedEndpointCounter.Add(1)
 	uniq := fmt.Sprintf("%s-%d", label, n)
 
-	h, err := s.UpsertHuman(ctx, "pocket|"+uniq, label, uniq+"@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|"+uniq, label, uniq+"@example.com")
 	if err != nil {
 		t.Fatalf("seed human (%s): %v", label, err)
 	}
@@ -98,12 +98,15 @@ func seedEndpoint(t testing.TB, s *Store, ctx context.Context, label string, que
 func TestHumanAgentVend(t *testing.T) {
 	s, ctx := testStore(t)
 
-	h, err := s.UpsertHuman(ctx, "pocket|abc", "Joe", "joe@stump.rocks")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|abc", "Joe", "joe@stump.rocks")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
-	// Upsert is idempotent on subject.
-	h2, err := s.UpsertHuman(ctx, "pocket|abc", "Joe Stump", "")
+	// Upsert is idempotent on (issuer, subject), and the row carries its key.
+	if h.Issuer != "https://id.example.com" || h.OIDCSubject != "pocket|abc" {
+		t.Fatalf("upsert must return the key: %+v", h)
+	}
+	h2, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|abc", "Joe Stump", "")
 	if err != nil || h2.ID != h.ID {
 		t.Fatalf("re-upsert should return same id: %v (%s vs %s)", err, h2.ID, h.ID)
 	}
@@ -186,7 +189,7 @@ func TestHumanAgentVend(t *testing.T) {
 func TestSessionLifecycle(t *testing.T) {
 	s, ctx := testStore(t)
 
-	h, err := s.UpsertHuman(ctx, "pocket|sess", "Sess Human", "sess@example.com")
+	h, err := s.UpsertHuman(ctx, "https://id.example.com", "pocket|sess", "Sess Human", "sess@example.com")
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
@@ -200,8 +203,11 @@ func TestSessionLifecycle(t *testing.T) {
 	if err != nil || got.ID != h.ID {
 		t.Fatalf("live session must resolve to its human: %+v, %v", got, err)
 	}
-	if got.Issuer != "https://id.example" || got.ProviderSub != "sub-live" {
-		t.Fatalf("session must record provenance: got issuer=%q sub=%q", got.Issuer, got.ProviderSub)
+	if got.SessionIssuer != "https://id.example" || got.ProviderSub != "sub-live" {
+		t.Fatalf("session must record provenance: got issuer=%q sub=%q", got.SessionIssuer, got.ProviderSub)
+	}
+	if got.Issuer != "https://id.example.com" || got.OIDCSubject != "pocket|sess" {
+		t.Fatalf("session must resolve to the human's own key: got (%q, %q)", got.Issuer, got.OIDCSubject)
 	}
 
 	// An expired session is not honored.
@@ -223,6 +229,112 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 	if _, err := s.SessionHuman(ctx, "livehash"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted session must be ErrNotFound, got %v", err)
+	}
+}
+
+// F15: a human is keyed on (issuer, subject), never the bare subject. An OIDC `sub` is unique only
+// within its issuer, so the same subject presented by a second issuer is a second human that reaches
+// nothing of the first one's: the first keeps its agent and endpoint, the second starts with none,
+// and a session minted for one resolves to that one alone. A GitHub account id and an OIDC subject
+// of the same digits are likewise two humans. An empty issuer or subject writes nothing: an empty
+// issuer is migration 0047's marker for a row of unknown provenance, which no login may reach.
+// Governing: ADR-0038, SPEC-0033 REQ "Closing the Audited Surfaces", scenario "Same subject at two
+// issuers".
+func TestHumanKeyedOnIssuerAndSubject(t *testing.T) {
+	s, ctx := testStore(t)
+
+	const sub = "abc-123"
+	first, err := s.UpsertHuman(ctx, "https://id.example.com", sub, "Alice", "alice@example.com")
+	if err != nil {
+		t.Fatalf("upsert first human: %v", err)
+	}
+	// The first human's resources: an agent with a vended endpoint.
+	ag, err := s.CreateAgent(ctx, first.ID, "alice-bot", "")
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	slug, err := MintSlug(ag.Name)
+	if err != nil {
+		t.Fatalf("mint slug: %v", err)
+	}
+	ep, err := s.CreateEndpoint(ctx, ag.ID, "credhash-f15", "sbk_f15", slug, []string{"reviews"}, []string{"list_todos"})
+	if err != nil {
+		t.Fatalf("vend endpoint: %v", err)
+	}
+
+	// A second issuer presents the same sub: a separate human, with the same profile fields, that
+	// is not the first one.
+	second, err := s.UpsertHuman(ctx, "https://other.example.net", sub, "Alice", "alice@example.com")
+	if err != nil {
+		t.Fatalf("upsert second human: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Fatalf("a second issuer presenting %q landed on the first human (%s); resources would be shared", sub, first.ID)
+	}
+	if second.Issuer != "https://other.example.net" || second.OIDCSubject != sub {
+		t.Fatalf("second human must carry its own key: %+v", second)
+	}
+	if owner, err := s.EndpointOwner(ctx, ep.ID); err != nil || owner != first.ID {
+		t.Fatalf("endpoint owner = %q, %v; want the first human", owner, err)
+	}
+	if agents, err := s.ListAgents(ctx, second.ID); err != nil || len(agents) != 0 {
+		t.Fatalf("second human must reach none of the first's agents: %v, %v", agents, err)
+	}
+	if agents, err := s.ListAgents(ctx, first.ID); err != nil || len(agents) != 1 || agents[0].ID != ag.ID {
+		t.Fatalf("first human must keep its agent: %v, %v", agents, err)
+	}
+
+	// Logging in again at either issuer updates that human in place — never the other.
+	again, err := s.UpsertHuman(ctx, "https://id.example.com", sub, "Alice Example", "")
+	if err != nil || again.ID != first.ID || again.DisplayName != "Alice Example" {
+		t.Fatalf("returning login at the first issuer must update the first human: %+v, %v", again, err)
+	}
+	if other, err := s.UpsertHuman(ctx, "https://other.example.net", sub, "", "alice@other.example.net"); err != nil || other.ID != second.ID {
+		t.Fatalf("returning login at the second issuer must update the second human: %+v, %v", other, err)
+	}
+	if unchanged, err := s.UpsertHuman(ctx, "https://id.example.com", sub, "", ""); err != nil || unchanged.Email != "alice@example.com" {
+		t.Fatalf("the second issuer's login must not touch the first human's profile: %+v, %v", unchanged, err)
+	}
+
+	// A session minted for the second human resolves to it, carrying its key and provenance.
+	if err := s.CreateSession(ctx, "f15hash", second.ID, time.Hour, "https://other.example.net", sub); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	got, err := s.SessionHuman(ctx, "f15hash")
+	if err != nil || got.ID != second.ID {
+		t.Fatalf("session must resolve to the second human: %+v, %v", got, err)
+	}
+	if got.Issuer != "https://other.example.net" || got.SessionIssuer != "https://other.example.net" || got.ProviderSub != sub {
+		t.Fatalf("session must carry the second human's key and provenance: %+v", got)
+	}
+
+	// The provider-namespaced spellings the migration split are the same rule: a GitHub account id
+	// and an OIDC subject of the same digits are two humans.
+	gh, err := s.UpsertHuman(ctx, "github.com", "42", "Octocat", "octocat@example.com")
+	if err != nil {
+		t.Fatalf("upsert github human: %v", err)
+	}
+	oidc, err := s.UpsertHuman(ctx, "https://id.example.com", "42", "Forty-Two", "42@example.com")
+	if err != nil || oidc.ID == gh.ID {
+		t.Fatalf("an OIDC subject equal to a GitHub account id must be another human: %+v, %v", oidc, err)
+	}
+	if gh.Issuer != "github.com" || gh.OIDCSubject != "42" {
+		t.Fatalf("github human must be keyed (github.com, 42): %+v", gh)
+	}
+
+	// No issuer or no subject: refused, nothing written.
+	n, err := s.CountIssuerlessHumans(ctx)
+	if err != nil || n != 0 {
+		t.Fatalf("issuerless humans = %d, %v; want 0", n, err)
+	}
+	for _, c := range [][2]string{{"", sub}, {"https://id.example.com", ""}} {
+		if _, err := s.UpsertHuman(ctx, c[0], c[1], "Nobody", ""); !errors.Is(err, ErrInvalidIdentity) {
+			t.Fatalf("upsert with (%q, %q) must be ErrInvalidIdentity, got %v", c[0], c[1], err)
+		}
+	}
+	var humans int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM humans`).Scan(&humans); err != nil || humans != 4 {
+		t.Fatalf("humans = %d, %v; want exactly the four keyed above", humans, err)
 	}
 }
 

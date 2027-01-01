@@ -60,7 +60,7 @@ func queueTestStore(t *testing.T) (*store.Store, *pgxpool.Pool, context.Context)
 // id todos are pinned to (todos.endpoint_id is NOT NULL; ADR-0022).
 func queueSeedEndpoint(t *testing.T, st *store.Store, ctx context.Context, label string, queues ...string) string {
 	t.Helper()
-	h, err := st.UpsertHuman(ctx, "pocket|"+label, label, "")
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", "pocket|"+label, label, "")
 	if err != nil {
 		t.Fatalf("seed human: %v", err)
 	}

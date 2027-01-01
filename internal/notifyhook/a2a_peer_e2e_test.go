@@ -74,7 +74,7 @@ func TestNotifyHookDispatchOnPeerEndpoint(t *testing.T) {
 	}
 	st := store.New(pool, store.WithSecretCipher(box))
 
-	h, err := st.UpsertHuman(ctx, "peer-hook|owner", "Peer Hook Owner", "owner@example.test")
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", "peer-hook|owner", "Peer Hook Owner", "owner@example.test")
 	if err != nil {
 		t.Fatalf("human: %v", err)
 	}

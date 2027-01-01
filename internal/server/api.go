@@ -680,9 +680,15 @@ func remoteIP(r *http.Request) string {
 }
 
 // operatorName is the readable half of a hand-off's attribution: display name, else email, else
-// the OIDC subject. The human id follows it in verify_detail, so the name is a courtesy, not the key.
+// the human's `<issuer>|<subject>` (the SPEC-0033 operator form; a subject alone no longer names a
+// human once two issuers can issue the same one). The human id follows it in verify_detail, so the
+// name is a courtesy, not the key.
 func operatorName(h store.Human) string {
-	for _, s := range []string{h.DisplayName, h.Email, h.OIDCSubject} {
+	subject := h.OIDCSubject
+	if h.Issuer != "" {
+		subject = h.Issuer + "|" + h.OIDCSubject
+	}
+	for _, s := range []string{h.DisplayName, h.Email, subject} {
 		if s != "" {
 			return s
 		}

@@ -173,7 +173,7 @@ func newDBRouterFullDeps(t *testing.T, mutate func(*routerDeps)) (chi.Router, *s
 // an opaque token"); the test mints against that stored-hash contract.
 func mintSession(t *testing.T, st *store.Store, ctx context.Context, subject, name, email string) (store.Human, string) {
 	t.Helper()
-	h, err := st.UpsertHuman(ctx, subject, name, email)
+	h, err := st.UpsertHuman(ctx, "https://id.example.com", subject, name, email)
 	if err != nil {
 		t.Fatalf("upsert human: %v", err)
 	}
