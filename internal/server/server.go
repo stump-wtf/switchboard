@@ -254,7 +254,8 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// very guard the relay failed against.
 	peerGuard := newPeerGuard(cfg, log)
 	cardRefresher := newPeerRefresher(st, peerGuard, nil, cfg, log)
-	relayTrigger := startRelayWorker(ctx, cfg, relayPoster(cfg.BaseURL, hookValidator, st), st, mtr, log,
+	relaySender := relayPoster(cfg.BaseURL, hookValidator, st)
+	relayTrigger := startRelayWorker(ctx, cfg, relaySender, st, mtr, log,
 		refreshAfterRelayFailure(cardRefresher, log), cardRefresher)
 	// The A2A push delivery dispatcher (SPEC-0019) is the third subscriber to the store's
 	// committed-transition hook, beside the web board and the A2A task streams added above. It is
@@ -292,7 +293,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// The sweep's receiver list is Receivers, not AttachedEndpoints: only endpoints with a session
 	// here AND effectively in, so an out endpoint's todos are neither selected nor charged while
 	// its agent is away (SPEC-0022 REQ-5 "Held Doorbells", ADR-0027).
-	go reaper(ctx, st, log, mcph.CloseEndpointSessions, mcph.PublishTodoReady, mcph.Receivers, reapInterval)
+	go reaper(ctx, &relayReapStore{Store: st, poster: relaySender}, log, mcph.CloseEndpointSessions, mcph.PublishTodoReady, mcph.Receivers, reapInterval)
 	// Retention pruner: the periodic task SPEC-0004 mandates so events and terminal todos cannot
 	// grow unbounded. Same lifecycle pattern as the reaper — context-managed, exits on shutdown.
 	go pruner(ctx, st, log, pruneInterval)

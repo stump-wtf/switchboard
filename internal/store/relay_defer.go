@@ -41,6 +41,7 @@ func (s *Store) DeferRelay(ctx context.Context, endpointID, id, owner string, r 
 	row := s.pool.QueryRow(ctx, `
 		WITH upd AS (
 			UPDATE todos SET state='pending', owner=NULL, lease_expires_at=NULL, updated_at=now(),
+				a2a_task_id=NULL, relay_token_hash=NULL,
 				attempt = GREATEST(attempt - 1, 0),
 				relay_deferrals = relay_deferrals + CASE WHEN $7::boolean THEN 1 ELSE 0 END,
 				relay_after = CASE WHEN $7::boolean

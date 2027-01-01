@@ -67,6 +67,33 @@ todos interrupted indefinitely). They are read while
 the service runs, so a change needs no restart. See
 [Attempt history](/guides/attempt-history#retention).
 
+### A2A relay leases
+
+An A2A endpoint's relay claim uses its configured default lease, or the server default of **5 minutes**
+when the endpoint has no default. A peer that accepts work but sends no progress frames can therefore
+outlive that lease. Before the reaper requeues such a claim, switchboard asks the peer for its stored
+task with `tasks/get` (A2A 1.0: `GetTask`). A `submitted` or `working` response heartbeats the claim;
+a terminal response is applied through the normal relay-frame transition. A timeout, transport error,
+malformed answer, or unfamiliar state does not prove that the task died: the exact fenced claim gets
+a bounded retry lease (15 minutes) instead of being requeued immediately. Once the claim has reached
+the lease package's 24-hour maximum age, an unusable query falls back to the same exact-claim
+requeue/dead-letter path as an ordinary lease expiry. The ordinary sweep excludes relay A2A claims so
+it cannot requeue one between the task list and the query. The separate interrupt-lease reaper still
+recovers `input-required` and `auth-required` rows after their interrupt TTL; reconciliation applies
+to expired `claimed` leases.
+
+A peer without a working task-query method still needs a lease that covers its longest silent turn;
+otherwise an accepted task can be relayed again after the retry window and maximum-age fallback.
+Set the endpoint default to cover that turn, for example:
+
+```bash
+switchboard endpoint edit SLUG --lease-ttl 1h
+```
+
+The lease is a recovery bound, not a requirement to send progress frames. Peers that support task
+queries get the silent-peer reconciliation path above; peers without it remain at-least-once after
+the bounded retry and maximum-age fallback.
+
 :::danger `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` and `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` expose those ranges to every tenant
 Notify hooks and A2A peer card fetches (registering a peer, refreshing its card, and relaying work
 to the card's URL) refuse private, loopback, link-local, unique-local, CGNAT and multicast targets,

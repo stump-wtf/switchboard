@@ -13,6 +13,14 @@ governs: [SPEC-0040]
 > behalf before its first `message/send`. The store's terminal and interrupt transitions are legal
 > only from `claimed`, so without this a peer's `completed` frame had no legal transition and a
 > silent peer was never recovered. The "Mechanics" bullet and two "Confirmation" lines carry it.
+>
+> **Amended 2026-12-31, with silent-task reconciliation (#702).** Push remains the normal return
+> path. At lease expiry, switchboard may make one bounded `tasks/get`/`GetTask` query for a claim that
+> already has a task id: an active response renews the claim, a terminal response uses the same guarded
+> frame transition, and an uncertain response receives a bounded retry lease rather than an immediate
+> requeue. Once the claim reaches the maximum lease age, an unusable query falls back to the ordinary
+> exact-claim transition. The ordinary sweep excludes relay A2A claims so it cannot win the list/query
+> race. This is not continuous client polling, and it does not make an unsupported query a delivery.
 
 ## Context and Problem Statement
 
@@ -39,9 +47,11 @@ pushed into the peer, and how does the peer's finished work close the todo?**
 * **One trigger, many wakes.** The store's committed-transition hook already drives the doorbell, the
   notify hooks and A2A streaming. Relay must fire from the same hook, on the same sender gate, not a
   second transition-detection path.
-* **Server push, not client poll.** The peer is a server behind its card `url`; switchboard is the
-  client. The relay POSTs `message/send` — A2A's intake — so the peer's gateway creates the Session and
-  runs the turn without polling.
+* **Server push first, bounded reconciliation at lease expiry.** The peer is a server behind its card
+  `url`; switchboard is the client. The relay POSTs `message/send` — A2A's intake — so the peer's
+  gateway creates the Session and runs the turn without continuous polling. A single task query at
+  lease expiry is the fallback for a peer that accepted work but went silent, not a second delivery
+  path.
 * **The loop must close.** A relay that fires and forgets leaves the todo `pending` forever while the
   peer finished minutes ago. The peer's task-state updates must be able to transition the todo, and
   A2A's own push-notification mechanism is the standard way to receive them.
@@ -87,6 +97,17 @@ and `PushNotificationConfig` is the native, durable way to get state back withou
   the loop closable at all — including for a peer that lives entirely on A2A and never presents the
   credential. `working` and artifact frames heartbeat the claim; a relay whose every attempt fails
   releases it, back to `pending`.
+* **Silent-task reconciliation.** Before the ordinary expired-lease sweep, an expired relay claim with
+  a stored task id is fenced with a short probe lease and queried with `tasks/get` or A2A 1.0
+  `GetTask`, using the same authentication and SSRF rules as the send. `submitted` and `working`
+  responses heartbeat the same claim; terminal and interrupt responses go through the guarded relay
+  frame path. A stale response cannot overwrite a newer callback or attempt. Query errors, malformed
+  responses, unfamiliar states, and peers without the method do not count as completion: the exact
+  fenced claim receives a 15-minute retry lease, with an exact-claim requeue/dead-letter fallback once
+  the claim reaches the 24-hour maximum age. The ordinary sweep excludes relay A2A claims, closing the
+  list/query expiry race. An endpoint whose peer cannot answer queries should configure a default lease
+  longer than its silent turn (see the self-hosting guide). The separate interrupt-lease reaper retains
+  its existing recovery behavior for interrupted rows.
 * **Closing the loop.** Callback frames transition the todo through the same state machine every
   worker uses: `completed` → `done` (with the terminal task's artifacts recorded in the todo's
   result), `failed` → `failed` (retry backoff applies, and a retry re-fires the relay with a fresh
@@ -94,8 +115,10 @@ and `PushNotificationConfig` is the native, durable way to get state back withou
   callback is authenticated by the per-relay token in its path, exactly like a self-managed webhook's
   ingest URL is its credential.
 * **Requeues re-fire.** A todo returned to `pending` by lease expiry or retry backoff fires the relay
-  again, with the attempt number carried so the peer can tell a fresh run from a re-run. Dedup rests on
-  the todo's idempotency key and the message id, never on exactly-once delivery.
+  again, with the attempt number carried so the peer can tell a fresh run from a re-run. The silent-task
+  query runs first when it can establish that the original task is still active; a genuinely dead or
+  unreconcilable claim still re-fires. Dedup rests on the todo's idempotency key and the message id,
+  never on exactly-once delivery.
 * **Delivery is best-effort and off the ingest path.** The notify-hook delivery pattern applies
   wholesale: bounded in-process queue, drop-and-count on overflow, 5-second attempt timeout, at most
   three attempts on ~1s/~5s jittered backoff, no persisted pending deliveries, per-peer health with
@@ -116,8 +139,10 @@ and `PushNotificationConfig` is the native, durable way to get state back withou
 * Bad, because switchboard now terminates A2A JSON-RPC as a client: two URL surfaces (the peer's card
   `url`, and switchboard's own callback route) and an auth descriptor per peer to keep correct. The SSRF
   guard runs at registration and before every dial; the callback route is token-gated like any ingest.
-* Bad, because a peer that accepts the relay but never calls back leaves the todo `pending` until its
-  lease expires. Mitigated by the requeue re-fire and by relay health being visible per peer.
+* Bad, because a peer that accepts the relay but never calls back can outlive its lease. The bounded
+  task query reconciles peers that answer it; other peers use the bounded retry and maximum-age requeue
+  re-fire, so their operator must size the endpoint lease for the silent turn and relay health remains
+  visible per peer.
 * Bad, because `message/send` semantics differ between A2A implementations (some block until the task
   finishes, some return immediately). Mitigated by treating the response as advisory: the recorded task
   id and the push callback are the source of truth, and a slow responder is bounded by the attempt
@@ -129,7 +154,9 @@ and `PushNotificationConfig` is the native, durable way to get state back withou
   card `url` carrying the summary text part and the payload data part, and the todo records the
   returned task id.
 * The same todo returned to `pending` by lease expiry produces a second relay with `attempt ≥ 1`; a
-  redelivery that dedups onto the live todo produces none.
+  redelivery that dedups onto the live todo produces none. If the accepted task instead answers
+  `working` after silence, reconciliation renews the claim and produces no second relay; a later
+  `completed` response finishes that one todo as `done` with exactly one relay.
 * A callback frame of `completed` transitions the todo to `done` with the terminal artifacts in its
   result; `failed` routes it through retry backoff; an unknown token on the callback route 404s.
 * A todo the relay could not claim — already held by a session that pulled it with the peer's
@@ -181,7 +208,7 @@ sequenceDiagram
   Note over P: peer gateway creates Session,<br/>runs the turn
   P->>C: TaskStatusUpdateEvent / TaskArtifactUpdateEvent frames<br/>(per-relay token)
   C->>T: completed → done (artifacts in result)<br/>failed → retry · input-required → interrupt
-  Note over T: lease expiry re-queues →<br/>relay re-fires with attempt ≥ 1
+  Note over T: lease expiry → task query →<br/>active: renew · terminal: close · uncertain: retry
 ```
 
 ## More Information

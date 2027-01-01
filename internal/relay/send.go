@@ -229,79 +229,14 @@ func (s *Poster) Send(ctx context.Context, r Relay, attempt int) (status int, er
 	return s.post(ctx, r, reqBody)
 }
 
-// post validates, dials and reads one attempt.
+// post validates, dials and reads one send attempt, then applies the send-specific parts of the
+// answer. postJSON is the shared transport for sends and task queries; only a send records the
+// callback token or interprets the response as a delivery.
 func (s *Poster) post(ctx context.Context, r Relay, body *a2a.SendRequest) (int, error) {
-	if len(r.URL) > MaxCardURLLen {
-		return 0, fmt.Errorf("%w: card url is over the length limit", ErrRejectedSSRF)
-	}
-	if u, perr := url.Parse(r.URL); perr != nil || u.Host == "" || u.User != nil {
-		// Parsed here first so a parse failure is never reported with the URL in its text.
-		return 0, fmt.Errorf("%w: card url is not an absolute URL without userinfo", ErrRejectedSSRF)
-	}
-	target, err := s.Validator.Resolve(ctx, r.URL)
+	status, read, err := s.postJSON(ctx, r, body, true)
 	if err != nil {
-		if errors.Is(err, push.ErrResolve) {
-			// A host that does not resolve at attempt time is a network error (REQ-4).
-			return 0, fmt.Errorf("%w: resolving the peer host", ErrRetryable)
-		}
-		return 0, fmt.Errorf("%w", ErrRejectedSSRF)
+		return status, err
 	}
-	// After the guard approved the address and before the dial: a peer that calls back while it is
-	// still answering must resolve. The dial below is pinned to target's addresses, so nothing can
-	// slip between the check and the connection.
-	if err := s.recordCallbackToken(ctx, r); err != nil {
-		return 0, err
-	}
-	encoded, err := json.Marshal(body)
-	if err != nil {
-		return 0, fmt.Errorf("%w: encode request", ErrPermanent)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.URL.String(), bytes.NewReader(encoded))
-	if err != nil {
-		return 0, fmt.Errorf("%w: build request", ErrPermanent)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "switchboard/"+buildinfo.Get().Version)
-	if a2a.IsV10(r.ProtocolVersion) {
-		// The 1.0 wire stamps every request with the version it speaks (#679).
-		req.Header.Set(a2a.HeaderA2AVersion, a2a.ProtocolVersionV10)
-	}
-	auth, err := s.Store.RelayPeerAuth(ctx, r.EndpointID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return 0, fmt.Errorf("%w: peer is gone", ErrPermanent)
-		}
-		return 0, fmt.Errorf("%w: read peer auth", ErrRetryable)
-	}
-	descriptor, derr := a2a.NewPeerAuth(auth.Scheme, auth.Header, auth.Secret, auth.ClientID, auth.TokenURL)
-	if derr != nil {
-		return 0, fmt.Errorf("%w: peer auth descriptor", ErrPermanent)
-	}
-	if err := a2a.ApplyPeerAuth(ctx, req.Header, descriptor); err != nil {
-		return 0, fmt.Errorf("%w: peer auth descriptor", ErrPermanent)
-	}
-
-	// One client per attempt: no proxy, no redirects, and a dialer pinned to the approved addresses.
-	client := &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: &http.Transport{
-			Proxy:             nil,
-			DisableKeepAlives: true,
-			TLSClientConfig:   s.TLSConfig,
-			DialContext:       s.pinnedDial(target),
-		},
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return 0, err
-		}
-		return 0, classifyTransport(ctx, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	read, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
-	status := resp.StatusCode
 	if status >= 200 && status < 300 {
 		// The store writes below outlive the attempt: a streaming peer can hold the answer open until
 		// the attempt's own deadline, and what it said by then still has to be recorded.
@@ -323,6 +258,85 @@ func (s *Poster) post(ctx context.Context, r Relay, body *a2a.SendRequest) (int,
 		return status, nil
 	}
 	return status, nil
+}
+
+// postJSON validates, dials and reads one JSON-RPC request. The token write is optional because a
+// tasks/get query has no callback to register. The response is bounded exactly as a send response
+// is, and the same pinned dial, authentication and redirect rules apply to both operations.
+func (s *Poster) postJSON(ctx context.Context, r Relay, body any, recordToken bool) (int, []byte, error) {
+	if len(r.URL) > MaxCardURLLen {
+		return 0, nil, fmt.Errorf("%w: card url is over the length limit", ErrRejectedSSRF)
+	}
+	if u, perr := url.Parse(r.URL); perr != nil || u.Host == "" || u.User != nil {
+		// Parsed here first so a parse failure is never reported with the URL in its text.
+		return 0, nil, fmt.Errorf("%w: card url is not an absolute URL without userinfo", ErrRejectedSSRF)
+	}
+	target, err := s.Validator.Resolve(ctx, r.URL)
+	if err != nil {
+		if errors.Is(err, push.ErrResolve) {
+			// A host that does not resolve at attempt time is a network error (REQ-4).
+			return 0, nil, fmt.Errorf("%w: resolving the peer host", ErrRetryable)
+		}
+		return 0, nil, fmt.Errorf("%w", ErrRejectedSSRF)
+	}
+	// After the guard approved the address and before the dial: a peer that calls back while it is
+	// still answering must resolve. The dial below is pinned to target's addresses, so nothing can
+	// slip between the check and the connection.
+	if recordToken {
+		if err := s.recordCallbackToken(ctx, r); err != nil {
+			return 0, nil, err
+		}
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: encode request", ErrPermanent)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.URL.String(), bytes.NewReader(encoded))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: build request", ErrPermanent)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "switchboard/"+buildinfo.Get().Version)
+	if a2a.IsV10(r.ProtocolVersion) {
+		// The 1.0 wire stamps every request with the version it speaks (#679).
+		req.Header.Set(a2a.HeaderA2AVersion, a2a.ProtocolVersionV10)
+	}
+	auth, err := s.Store.RelayPeerAuth(ctx, r.EndpointID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return 0, nil, fmt.Errorf("%w: peer is gone", ErrPermanent)
+		}
+		return 0, nil, fmt.Errorf("%w: read peer auth", ErrRetryable)
+	}
+	descriptor, derr := a2a.NewPeerAuth(auth.Scheme, auth.Header, auth.Secret, auth.ClientID, auth.TokenURL)
+	if derr != nil {
+		return 0, nil, fmt.Errorf("%w: peer auth descriptor", ErrPermanent)
+	}
+	if err := a2a.ApplyPeerAuth(ctx, req.Header, descriptor); err != nil {
+		return 0, nil, fmt.Errorf("%w: peer auth descriptor", ErrPermanent)
+	}
+
+	// One client per request: no proxy, no redirects, and a dialer pinned to the approved addresses.
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			TLSClientConfig:   s.TLSConfig,
+			DialContext:       s.pinnedDial(target),
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return 0, nil, err
+		}
+		return 0, nil, classifyTransport(ctx, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	read, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
+	return resp.StatusCode, read, nil
 }
 
 // rpcError classifies the JSON-RPC error a 2xx carried (SPEC-0040 REQ-4).

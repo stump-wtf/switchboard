@@ -337,7 +337,7 @@ func (s *Store) ReapInterrupted(ctx context.Context) (int64, error) {
 						'error', 'interrupt_expired',
 						'detail', 'the todo waited past the interrupt TTL for input or auth that never arrived')
 					ELSE result END,
-				updated_at = now()
+				a2a_task_id = NULL, relay_token_hash = NULL, updated_at = now()
 			WHERE state IN ('input-required', 'auth-required') AND queue <> 'quarantine'
 			  AND interrupted_at < now() - $1::interval
 			RETURNING todos.*

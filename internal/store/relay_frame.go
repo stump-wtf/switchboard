@@ -72,6 +72,20 @@ const frameTimeout = 5 * time.Second
 // heartbeat. The todo is endpoint-scoped like every agent-facing write. Returns ErrNotFound when
 // no such todo is in the scope.
 func (s *Store) ApplyRelayFrame(ctx context.Context, endpointID, id, owner string, f RelayFrame, ttl time.Duration) (RelayFrameResult, error) {
+	return s.applyRelayFrame(ctx, endpointID, id, owner, f, ttl, nil)
+}
+
+// ApplyRelayFrameForClaim applies f only if the todo still has the exact claim expected was read
+// from. A task query can take longer than a callback or another attempt's heartbeat, so the claim
+// snapshot is checked under the row lock before any transition or audit row is written.
+func (s *Store) ApplyRelayFrameForClaim(ctx context.Context, expected Todo, f RelayFrame, ttl time.Duration) (RelayFrameResult, error) {
+	if f.TaskID != "" && f.TaskID != expected.A2ATaskID {
+		return RelayFrameResult{}, ErrConflict
+	}
+	return s.applyRelayFrame(ctx, expected.EndpointID, expected.ID, expected.Owner, f, ttl, &expected)
+}
+
+func (s *Store) applyRelayFrame(ctx context.Context, endpointID, id, owner string, f RelayFrame, ttl time.Duration, expected *Todo) (RelayFrameResult, error) {
 	if err := endpointScope(endpointID); err != nil {
 		return RelayFrameResult{}, err
 	}
@@ -90,6 +104,9 @@ func (s *Store) ApplyRelayFrame(ctx context.Context, endpointID, id, owner strin
 	}
 	if err != nil {
 		return RelayFrameResult{}, fmt.Errorf("store: apply relay frame to todo %s: lock: %w", id, err)
+	}
+	if expected != nil && !sameRelayClaim(*expected, locked) {
+		return RelayFrameResult{}, ErrConflict
 	}
 	before := locked.State
 	held := locked.Owner == owner && (before == "claimed" || IsInterruptState(before))
@@ -284,4 +301,26 @@ func isTerminalState(s string) bool {
 		return true
 	}
 	return false
+}
+
+// sameRelayClaim identifies the claim a reconciler read, not merely the todo. In particular the
+// lease timestamp changes on every heartbeat, so a delayed task response cannot extend or finish a
+// newer claim after a callback has already made progress.
+func sameRelayClaim(want, got Todo) bool {
+	if want.ID != got.ID || want.EndpointID != got.EndpointID || want.State != got.State ||
+		want.Owner != got.Owner || want.Attempt != got.Attempt || want.A2ATaskID != got.A2ATaskID {
+		return false
+	}
+	switch {
+	case want.LeaseExpiresAt == nil || got.LeaseExpiresAt == nil:
+		return want.LeaseExpiresAt == nil && got.LeaseExpiresAt == nil
+	case !want.LeaseExpiresAt.Equal(*got.LeaseExpiresAt):
+		return false
+	}
+	switch {
+	case want.ClaimedAt == nil || got.ClaimedAt == nil:
+		return want.ClaimedAt == nil && got.ClaimedAt == nil
+	default:
+		return want.ClaimedAt.Equal(*got.ClaimedAt)
+	}
 }
