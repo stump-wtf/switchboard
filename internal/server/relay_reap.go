@@ -24,7 +24,7 @@ func (s *relayReapStore) ReapExpired(ctx context.Context) (int64, error) {
 		return s.Store.ReapExpired(ctx)
 	}
 	reconcileErr := relay.ReconcileExpired(ctx, s.Store, s.poster)
-	n, sweepErr := s.Store.ReapExpiredSkippingRelayA2A(ctx)
+	n, sweepErr := s.ReapExpiredSkippingRelayA2A(ctx)
 	// A reconciliation failure must not disable crash recovery for every other todo. Run the
 	// ordinary sweep regardless and preserve both errors for the reaper's log.
 	return n, errors.Join(reconcileErr, sweepErr)
