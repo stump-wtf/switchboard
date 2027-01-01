@@ -150,6 +150,11 @@ var attemptCapSQL = fmt.Sprintf(`GREATEST(COALESCE((SELECT CASE WHEN value ~ '^[
 // The `closed` and `pruned` arms read only `cand`, never `upd`, so nothing depends on the
 // unspecified order Postgres runs data-modifying CTEs in. The one-open-attempt rule is the deferred
 // exclusion constraint, checked at commit, which sees the close and the open together.
+// relayA2AClaimGuard keeps direct claim scans from taking over a relay-owned task without first
+// giving the lease reconciler a chance to ask the peer. Pending and failed rows pass; a claimed
+// relay row passes only when it has no stored A2A task identity.
+const relayA2AClaimGuard = `(state <> 'claimed' OR owner IS DISTINCT FROM 'relay' OR COALESCE(a2a_task_id, '') = '')`
+
 var claimTail = `,
 		cap AS (SELECT ` + attemptCapSQL + ` AS n),
 		closed AS (
@@ -168,7 +173,10 @@ var claimTail = `,
 			UPDATE todos SET state='claimed', owner=$3, lease_expires_at=now()+$4::interval,
 				attempt=attempt+1, attempts_total=attempts_total+1,
 				attempts_pruned=attempts_pruned+(SELECT count(*) FROM pruned),
-				claimed_at=now(), next_retry_at=NULL, relay_after=NULL, updated_at=now()
+				claimed_at=now(), next_retry_at=NULL, relay_after=NULL,
+				-- A task and its callback belong to the claim that produced them. Never let a new
+				-- claimant inherit either identity from an earlier attempt.
+				a2a_task_id=NULL, relay_token_hash=NULL, updated_at=now()
 			FROM cand WHERE todos.id = cand.cand_id
 			RETURNING todos.*, cand.prior_state
 		),

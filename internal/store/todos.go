@@ -749,6 +749,7 @@ func (s *Store) ClaimTodoWith(ctx context.Context, endpointID, id, owner string,
 					OR (state='claimed' AND lease_expires_at < now() AND attempt < max_attempts)
 					OR (state='failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
 						AND attempt < max_attempts))
+				AND `+relayA2AClaimGuard+`
 				-- A paused queue hands out nothing (ADR-0048): the rows stay pending and the pause
 				-- is read in the same statement that locks the candidate, so no claim races a pause.
 				AND NOT EXISTS (SELECT 1 FROM queue_pause qp WHERE qp.queue = todos.queue)
@@ -827,6 +828,7 @@ func (s *Store) ClaimNextWith(ctx context.Context, endpointID string, queues []s
 					OR (state='claimed' AND lease_expires_at < now() AND attempt < max_attempts)
 					OR (state='failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
 						AND attempt < max_attempts))
+				AND `+relayA2AClaimGuard+`
 				-- A paused queue hands out nothing (ADR-0048): claim_next finds no candidate while
 				-- paused, and the read is inside the locking pick, so a pause cannot be raced past.
 				AND NOT EXISTS (SELECT 1 FROM queue_pause qp WHERE qp.queue = todos.queue)
@@ -1405,7 +1407,8 @@ func (s *Store) ClaimTodoOperatorOwned(ctx context.Context, ownerHumanID, id, ow
 				AND (state='pending'
 					OR (state='claimed' AND lease_expires_at < now() AND attempt < max_attempts)
 					OR (state='failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
-						AND attempt < max_attempts))`+operatorOwns+`$1)
+						AND attempt < max_attempts))
+					AND `+relayA2AClaimGuard+` `+operatorOwns+`$1)
 			FOR UPDATE
 		)`+claimTail, append([]any{ownerHumanID, id}, claimArgs(owner, ClaimOpts{TTL: ttl}, "owner", "")...)...)
 	t, err := scanTodo(row, &takeover, &ca.Seq, &ca.AttemptsTotal, &closedOld)
@@ -1509,18 +1512,52 @@ func (s *Store) HeartbeatTodoOperatorOwned(ctx context.Context, ownerHumanID, id
 // outcome (pending = re-surfaced, failed = dead-lettered) so the UI can announce reaper re-surfaces.
 // Governing: SPEC-0013 REQ "Live Updates and Toasts" (reaper re-surface is visible).
 func (s *Store) ReapExpired(ctx context.Context) (int64, error) {
+	return s.reapExpiredAndInterrupted(ctx,
+		`state='claimed' AND queue <> 'quarantine' AND lease_expires_at < now()`)
+}
+
+// ReapExpiredSkippingRelayA2A is the production reaper's ordinary sweep after A2A reconciliation.
+// Relay claims with a stored task id are handled by ReconcileExpired instead; leaving them out of
+// this sweep closes the window where a claim could expire between listing and reaping without ever
+// being queried. Other claims retain the ordinary crash-safety behavior.
+func (s *Store) ReapExpiredSkippingRelayA2A(ctx context.Context) (int64, error) {
+	return s.reapExpiredAndInterrupted(ctx, `state='claimed' AND queue <> 'quarantine'
+		AND lease_expires_at < now()
+		AND (owner IS DISTINCT FROM 'relay' OR COALESCE(a2a_task_id, '') = '')`)
+}
+
+func (s *Store) reapExpiredAndInterrupted(ctx context.Context, predicate string, args ...any) (int64, error) {
+	n, err := s.reapExpired(ctx, predicate, args...)
+	if err != nil {
+		return 0, err
+	}
+	// The interrupt half of the same crash-safety duty: a row paused on the client keeps its owner and
+	// lease on purpose, so the lease predicate never sees it and a holder that dies mid-interrupt would
+	// otherwise park the todo forever (ADR-0046). It rides this sweep rather than its own tick so crash
+	// recovery stays one mechanism with one interval and one log line.
+	interrupted, err := s.ReapInterrupted(ctx)
+	if err != nil {
+		return n, err
+	}
+	return n + interrupted, nil
+}
+
+// reapExpired applies the ordinary lease transition to rows matching predicate. The predicate is
+// private to the store's reaper paths; callers provide values separately as query arguments.
+func (s *Store) reapExpired(ctx context.Context, predicate string, args ...any) (int64, error) {
 	// The reaped rows' open attempts close reaped in the same statement: requeued below the cap,
 	// dead_lettered at it (SPEC-0034 REQ-3). The sweep reads no attempt out (REQ-10).
 	rows, err := s.pool.Query(ctx, `
 		WITH upd AS (
 			UPDATE todos SET
 				state = CASE WHEN attempt >= max_attempts THEN 'failed' ELSE 'pending' END,
-				owner = NULL, lease_expires_at = NULL, updated_at = now()
-			WHERE state='claimed' AND queue <> 'quarantine' AND lease_expires_at < now()
+				owner = NULL, lease_expires_at = NULL,
+				a2a_task_id = NULL, relay_token_hash = NULL, updated_at = now()
+			WHERE `+predicate+`
 			RETURNING todos.*
 		),
 		`+closedArmUnreported("reaped", `CASE WHEN upd.state = 'failed' THEN 'dead_lettered' ELSE 'requeued' END`)+`
-		`+reapedSelect)
+		`+reapedSelect, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -1558,15 +1595,7 @@ func (s *Store) ReapExpired(ctx context.Context) (int64, error) {
 			s.countAttemptClosed(t.Queue, "reaped")
 		}
 	}
-	// The interrupt half of the same crash-safety duty: a row paused on the client keeps its owner and
-	// lease on purpose, so the predicate above never sees it and a holder that dies mid-interrupt would
-	// otherwise park the todo forever (ADR-0046). It rides this sweep rather than its own tick so crash
-	// recovery stays one mechanism with one interval and one log line.
-	interrupted, err := s.ReapInterrupted(ctx)
-	if err != nil {
-		return int64(len(reaped)), err
-	}
-	return int64(len(reaped)) + interrupted, nil
+	return int64(len(reaped)), nil
 }
 
 // classifyMiss distinguishes "todo absent" (ErrNotFound) from "todo present but not in the expected

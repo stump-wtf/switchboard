@@ -96,8 +96,11 @@ flood to one relay and make an unknown token a clean 404.
 **Alternatives considered**:
 - One global callback route with the todo id in the body: loses the unguessable-path credential and
   lets any caller mutate any todo by guessing ids. Rejected.
-- Polling `tasks/get` after the relay: adds latency and a poller per peer; push is the A2A-native
-  answer and SPEC-0019 already specifies the delivery semantics. Rejected for v1.
+- Continuous polling `tasks/get` after the relay: adds latency and a poller per peer; push is the
+  A2A-native answer and SPEC-0019 already specifies the delivery semantics. Rejected. **Amended for
+  #702:** one bounded query at lease expiry is retained as a silent-task fallback, with a short probe
+  lease and an exact-claim ordinary lease transition as the fallback when the query cannot establish
+  task state; the ordinary sweep excludes relay A2A claims to close the list/query race.
 
 ### The relay holds the claim on the peer's behalf
 
@@ -183,7 +186,7 @@ sequenceDiagram
   Worker->>Store: every attempt failed → release the claim → todo pending again
   Peer->>CB: TaskStatusUpdateEvent / TaskArtifactUpdateEvent frames
   CB->>Store: completed → done (artifacts in result)<br/>failed → retry · input-required → interrupt
-  Note over Store: lease expiry → pending →<br/>requeue fires relay again with attempt ≥ 1
+  Note over Store: lease expiry → bounded task query →<br/>active: renew · terminal: close · uncertain: retry
 ```
 
 The transport branch at the commit hook, showing relay beside the doorbell and hooks:
@@ -206,9 +209,12 @@ flowchart LR
   advisory — record the task id when present, bound the attempt at 5 seconds, and let the push
   callback be the source of truth. A blocking implementation costs a timeout attempt, not a broken
   relay.
-- **A peer that accepts the relay but never calls back leaves the todo `pending` until lease expiry.**
-  Mitigation: the requeue re-fire gives the peer another chance, and per-peer health
-  (`consecutive_failures`, auto-disable) makes a dead peer visible in `list_a2a_peers`.
+- **A peer that accepts the relay but never calls back can outlive its lease.** Mitigation: at lease
+  expiry switchboard asks for the stored task once; an active response renews the claim and a terminal
+  response closes the todo. If the query is unavailable or unusable, the exact fenced claim receives a
+  bounded retry lease; after the claim reaches the maximum lease age, the ordinary exact-claim requeue
+  re-fire gives the peer another chance, with per-peer health
+  (`consecutive_failures`, auto-disable) visible in `list_a2a_peers`.
 - **A peer with no room refuses work inside a `200`.** Mitigation: the answer's JSON-RPC error is read,
   and the todo waits in the queue and is sent again. The wait is stored on the todo (`relay_after`), so
   the queue and not the relay is what remembers it.
