@@ -88,6 +88,25 @@ func (f heldFixture) seedHeld(t *testing.T, state string) string {
 // candidates include it) — which intake can never write: a quarantined delivery is refused before
 // the hold gate runs. The exercises below use it to force the dependency queries to do their own
 // excluding rather than trusting the shape to be unreachable. Governing: ADR-0055, SPEC-0026.
+// relayClaimHeld forces a held row into the shape an expired relay A2A claim has — owner relay, a
+// task id, an expired lease — and returns the exact row snapshot the fenced relay store methods
+// expect. The snapshot is read by raw query because the normal read path refuses quarantine; with
+// it, a fenced method that forgot its queue filter would match this row instead of conflicting.
+func (f heldFixture) relayClaimHeld(t *testing.T) Todo {
+	t.Helper()
+	id := f.seedHeld(t, "claimed")
+	if _, err := f.s.pool.Exec(f.ctx, `UPDATE todos SET owner='relay', a2a_task_id='task-held',
+		claimed_at = now() - interval '2 minutes', lease_expires_at = now() - interval '1 minute'
+		WHERE id = $1`, id); err != nil {
+		t.Fatalf("force relay claim: %v", err)
+	}
+	td, err := scanTodo(f.s.pool.QueryRow(f.ctx, `SELECT `+todoCols+` FROM todos WHERE id = $1`, id))
+	if err != nil {
+		t.Fatalf("read held relay claim: %v", err)
+	}
+	return td
+}
+
 func (f heldFixture) seedBlockedHold(t *testing.T, todoID, ref, owner, repo string, number int) {
 	t.Helper()
 	if _, err := f.s.pool.Exec(f.ctx, `UPDATE todos SET state = 'blocked', issue_ref = $2 WHERE id = $1`, todoID, ref); err != nil {
@@ -381,6 +400,43 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 			}
 			return nil
 		},
+		"ExpiredRelayClaims": func(t *testing.T) error {
+			held := f.relayClaimHeld(t)
+			got, err := s.ExpiredRelayClaims(ctx, "relay", 0)
+			if err != nil || containsTodo(got, held.ID) {
+				return fmt.Errorf("ExpiredRelayClaims = %v (%v), listed the held todo", len(got), err)
+			}
+			return nil
+		},
+		"ReapExpiredSkippingRelayA2A": func(t *testing.T) error {
+			held := f.relayClaimHeld(t)
+			if _, err := s.ReapExpiredSkippingRelayA2A(ctx); err != nil {
+				return err
+			}
+			return unchanged(t, f, held.ID, "quarantine/claimed/relay")
+		},
+		"HeartbeatRelayClaim": func(t *testing.T) error {
+			held := f.relayClaimHeld(t)
+			if _, err := s.HeartbeatRelayClaim(ctx, held, time.Minute); !errors.Is(err, ErrConflict) {
+				return fmt.Errorf("HeartbeatRelayClaim = %v, want conflict: the held todo moved", err)
+			}
+			return unchanged(t, f, held.ID, "quarantine/claimed/relay")
+		},
+		"ReapRelayClaim": func(t *testing.T) error {
+			held := f.relayClaimHeld(t)
+			if reaped, err := s.ReapRelayClaim(ctx, held); err != nil || reaped {
+				return fmt.Errorf("ReapRelayClaim = (%t, %v), want not reaped: the held todo moved", reaped, err)
+			}
+			return unchanged(t, f, held.ID, "quarantine/claimed/relay")
+		},
+		"ApplyRelayFrameForClaim": func(t *testing.T) error {
+			held := f.relayClaimHeld(t)
+			_, err := s.ApplyRelayFrameForClaim(ctx, held, RelayFrame{Kind: "status-update", TaskID: held.A2ATaskID}, time.Minute)
+			if !errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("ApplyRelayFrameForClaim = %v, want not found: the frame never reached the held todo", err)
+			}
+			return unchanged(t, f, held.ID, "quarantine/claimed/relay")
+		},
 		"PendingDoorbellTodos": func(t *testing.T) error {
 			id := f.seedHeld(t, "pending")
 			got, err := s.PendingDoorbellTodos(ctx, ep, QueueQuarantine, 200)
@@ -618,7 +674,7 @@ func TestQuarantineDefaultFilterCoversEveryTodoMethod(t *testing.T) {
 				"here nor allowlisted: apply the queue <> 'quarantine' filter and add it to the exercises", m.Name)
 		}
 	}
-	for _, name := range []string{"RequeueDueRetries", "ReapExpired"} {
+	for _, name := range []string{"RequeueDueRetries", "ReapExpired", "ReapExpiredSkippingRelayA2A", "ReapRelayClaim"} {
 		if _, ok := exercises[name]; !ok {
 			t.Errorf("sweep %s is not exercised", name)
 		}
