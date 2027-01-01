@@ -293,8 +293,9 @@ func TestE2ECallbackCompletesAnInterruptedTodo(t *testing.T) {
 	}
 }
 
-// A frame for a todo the relay does not hold is answered 409 and recorded, and leaves the todo
-// alone: the claim lapsed and the reaper re-queued it, or a session pulled it.
+// A frame for a todo the relay does not hold is refused and leaves the todo alone: answered 409
+// and recorded while the relay's token still resolves (the claim was released), and a clean 404
+// once a newer claim has cleared the token (#702).
 func TestE2ECallbackFrameNotUnderTheRelayClaimIs409(t *testing.T) {
 	c := relayedTodo(t)
 	if _, err := c.st.ReleaseTodo(c.ctx, c.peer, c.td.ID, RelayClaimant); err != nil {
@@ -310,12 +311,14 @@ func TestE2ECallbackFrameNotUnderTheRelayClaimIs409(t *testing.T) {
 	if trail := c.frames(); len(trail) != 1 || trail[0][0] != "not_held" {
 		t.Fatalf("trail = %v, want one not_held record", trail)
 	}
-	// Once a session holds the todo, the relay's token cannot close it either.
+	// Once a session holds the todo, the relay's token cannot close it either. A new claim never
+	// inherits another claim's task id or callback token (#702), so the old token no longer
+	// resolves at all: the route is an unknown callback, a clean 404. The todo stays the session's.
 	if _, err := c.st.ClaimTodo(c.ctx, c.peer, c.td.ID, "agent:someone", time.Minute); err != nil {
 		t.Fatalf("session claim: %v", err)
 	}
-	if w = c.post(completedFrame); w.Code != http.StatusConflict {
-		t.Fatalf("frame on a session's claim: %d %s, want 409", w.Code, w.Body)
+	if w = c.post(completedFrame); w.Code != http.StatusNotFound {
+		t.Fatalf("frame on a session's claim: %d %s, want 404 (the stale token does not resolve)", w.Code, w.Body)
 	}
 	if td := c.todo(); td.State != "claimed" || td.Owner != "agent:someone" {
 		t.Fatalf("the session's todo moved: %s/%q", td.State, td.Owner)
