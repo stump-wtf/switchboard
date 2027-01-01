@@ -103,7 +103,7 @@ free to register again. Removing a peer in any state (active, disabled, revoked)
 reference that does not belong to the caller, is not a peer, or was already removed MUST answer
 `not_found`.
 
-The consequences of the hard delete follow [ADR-0022](../../../adrs/ADR-0022-endpoint-lifecycle-and-revocation.md)
+The consequences of the hard delete follow [ADR-0022](../../../adrs/ADR-0022-endpoint-scoped-todo-ownership.md)
 for every endpoint:
 
 - **In-flight todos** pinned to the removed peer are erased with it (their rows cascade). An operator

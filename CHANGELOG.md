@@ -19,7 +19,8 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   duplicates.** `DELETE /api/v1/peers/{ref}` (endpoint id or slug) and the `remove_a2a_peer` MCP verb
   hard-delete the peer endpoint and its backing agent, so its credential, sealed auth descriptor,
   card cache and relay health are gone and no further todo is relayed to it; todos and webhook routes
-  pinned to it cascade with it (revoke first if dead-letter records are wanted), and its name is free
+  pinned to it cascade with it (to keep the failed rows revocation creates, revoke the peer and leave
+  it revoked — removal cascades those away too), and its name is free
   to register again. A `POST /api/v1/peers` (or `register_a2a_peer`) whose name one of the caller's
   peers already carries — case-insensitively, revoked ones included — is refused with 409 `conflict`
   naming `existing_peer_id` and `existing_peer_slug`, so a rerun of a provisioning command never

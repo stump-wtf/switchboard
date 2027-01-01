@@ -130,9 +130,11 @@ endpoint_webhooks, OAuth tokens and codes, notify hooks, relay health, scope wid
 ([stumpcloud/stumpcloud#861](https://gitea.stump.rocks/stumpcloud/stumpcloud/issues/861)) must be
 rerun-safe and must actually stop a decommissioned peer's credential from existing. A revoke flips
 state and dead-letters; the row, its credential hash and its descriptor survive. That is the right
-answer for "stop using this worker for now" and the wrong answer for "this peer is gone." Operators
-who want the dead-letter record revoke first and remove second — the spec says so, and removal accepts
-a revoked peer.
+answer for "stop using this worker for now" and the wrong answer for "this peer is gone." An operator
+who wants dead-letter records keeps the peer revoked and does not remove it: revoking flips the
+endpoint to revoked and dead-letters its pending todos, but those todos stay pinned to the endpoint
+and removal then cascades them away with it. Removal still accepts a revoked peer, so retiring a
+peer that was already revoked needs no un-revoke step.
 **Alternatives considered**:
 - Revoke-only as the operator route: leaves a stored credential and descriptor for a retired host,
   and a rerun has nothing to be idempotent against. Rejected by the issue's own done-when.

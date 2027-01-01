@@ -244,8 +244,9 @@ func (s *Store) RegisterA2APeer(ctx context.Context, p RegisterPeerParams) (Vend
 // scope widenings and events. Routing rules need no rewriting: jq rules are evaluated on every
 // delivery against the LIVE target set (ResolveWebhookTargets), so a rule that named this peer
 // simply matches nothing once the row is gone. In-flight todos are erased, not dead-lettered;
-// an operator who wants them to survive as failed rows revokes the endpoint first
-// (RevokeEndpoint dead-letters them) and only then removes it.
+// an operator who wants failed rows kept revokes the endpoint and leaves it revoked, because
+// revocation's dead-letters stay pinned to the endpoint and removal cascades them away too
+// (removal still takes a revoked peer, so a revoke-then-remove retire needs no un-revoke step).
 //
 // The transport predicate keeps this method to peers: it cannot delete a vended worker endpoint
 // (those are revoked then deleted through the endpoint API's own paths). The agent is GC'd only
