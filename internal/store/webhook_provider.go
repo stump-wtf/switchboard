@@ -21,13 +21,15 @@ package store
 // SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS an address outside that list is refused here, so nothing
 // switchboard dials was ever chosen by a caller who could not be checked.
 //
-// Nothing in the delivery path calls any of this. A webhook whose connection is configured is not
-// reconciled by anything until #616 lands; until then these columns describe a capability the server
-// has, not one it uses.
+// Nothing in the delivery path calls any of this. The one caller is the reconcile pass (#616,
+// internal/reconcile), which opens a connection per webhook per pass through ProviderReadConnection and
+// enumerates the webhooks to read through ProviderConnectedWebhooks (webhook_reconcile.go); a webhook
+// whose connection is configured but has no credential yet is skipped, not dialled.
 //
 // Governing: stump.wtf/switchboard#614 (this config), #615 (the credential a human provisions),
 // #616 (the pass that reads it); ADR-0002 (PostgreSQL is the trust boundary), ADR-0037 (the envelope),
-// ADR-0022 (endpoint-scoped ownership), SPEC-0032 REQ-3 (no caller-supplied secret in the clear).
+// ADR-0022 (endpoint-scoped ownership), ADR-0063 (the pass), SPEC-0032 REQ-3 (no caller-supplied
+// secret in the clear).
 
 import (
 	"context"

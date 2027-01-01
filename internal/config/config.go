@@ -244,11 +244,30 @@ type Config struct {
 	ProviderReadAllowedOrigins string
 	// providerReadOriginsRaw keeps the env value so Validate can name it when it rejects the list.
 	providerReadOriginsRaw string
+
+	// ReconcileApply turns the reconcile pass's writes on (#616, ADR-0063). Off — the default — the
+	// pass is a dry run: every interval it reads each configured provider's recently-updated items,
+	// diffs them against what intake recorded, and logs and counts what it would re-drive, but
+	// writes nothing, so it is safe before any credential exists and an operator can read what it
+	// would do first. On, it re-drives the genuinely stranded items through normal intake.
+	// (SWITCHBOARD_RECONCILE_APPLY=1)
+	// Governing: stump.wtf/switchboard#616; ADR-0063.
+	ReconcileApply bool
+	// ReconcileInterval is how often the pass runs. Unset means DefaultReconcileInterval.
+	// (SWITCHBOARD_RECONCILE_INTERVAL)
+	ReconcileInterval time.Duration
+	// reconcileIntervalRaw keeps the env value so Validate can name it when it rejects the duration.
+	reconcileIntervalRaw string
 }
 
 // DefaultNotifyHookMax is the per-endpoint notify-hook ceiling when SWITCHBOARD_NOTIFY_HOOK_MAX is
 // unset (SPEC-0024 REQ-1).
 const DefaultNotifyHookMax = 5
+
+// DefaultReconcileInterval is how often the reconcile pass runs when SWITCHBOARD_RECONCILE_INTERVAL
+// is unset (#616): a quarter hour, past the pass's own age gate, so an item the pass left alone as
+// too fresh is judged on the very next pass rather than waiting an hour.
+const DefaultReconcileInterval = 15 * time.Minute
 
 // Default agent-relay delivery values (SPEC-0040 REQ-2, REQ-4).
 const (
@@ -321,6 +340,7 @@ func FromEnv() Config {
 		redirect = base + "/auth/callback"
 	}
 	notifyHookMaxRaw := strings.TrimSpace(os.Getenv("SWITCHBOARD_NOTIFY_HOOK_MAX"))
+	reconcileIntervalRaw := strings.TrimSpace(os.Getenv("SWITCHBOARD_RECONCILE_INTERVAL"))
 	notifyHookMax := parseNotifyHookMax(notifyHookMaxRaw)
 	webhookRateRaw := strings.TrimSpace(os.Getenv("SWITCHBOARD_WEBHOOK_RATE_RPS"))
 	webhookBurstRaw := strings.TrimSpace(os.Getenv("SWITCHBOARD_WEBHOOK_BURST"))
@@ -361,6 +381,9 @@ func FromEnv() Config {
 		webhookBurstRaw:            webhookBurstRaw,
 		ProviderReadAllowedOrigins: strings.TrimSpace(os.Getenv("SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS")),
 		providerReadOriginsRaw:     strings.TrimSpace(os.Getenv("SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS")),
+		ReconcileApply:             envBool("SWITCHBOARD_RECONCILE_APPLY"),
+		ReconcileInterval:          parsePositiveDuration(reconcileIntervalRaw, DefaultReconcileInterval),
+		reconcileIntervalRaw:       reconcileIntervalRaw,
 		AttemptSummaryFromResult:   envBool("SWITCHBOARD_ATTEMPT_SUMMARY_FROM_RESULT"),
 		WebhookAllowSuppliedSecret: envBool("SWITCHBOARD_WEBHOOK_ALLOW_SUPPLIED_SECRET"),
 		RelayQueueSize:             parsePositiveInt(envRaw["SWITCHBOARD_RELAY_QUEUE_SIZE"], DefaultRelayQueueSize),
@@ -532,7 +555,21 @@ func (c Config) Validate() error {
 	if _, err := provider.ParseAllowedOrigins(c.ProviderReadAllowedOrigins); err != nil {
 		return fmt.Errorf("config: SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS=%q: %w", c.ProviderReadAllowedOrigins, err)
 	}
+	if c.ReconcileInterval < 0 {
+		return fmt.Errorf("config: SWITCHBOARD_RECONCILE_INTERVAL=%q must be a positive duration such as 15m (the default is %s)", c.reconcileIntervalRaw, DefaultReconcileInterval)
+	}
 	return nil
+}
+
+// ReconcileIntervalOrDefault resolves how often the reconcile pass runs. A production Config comes
+// from FromEnv, where Validate has already rejected a malformed duration; a Config built as a
+// literal (test harnesses) leaves the field zero, which resolves to the default rather than a
+// busy loop.
+func (c Config) ReconcileIntervalOrDefault() time.Duration {
+	if c.ReconcileInterval <= 0 {
+		return DefaultReconcileInterval
+	}
+	return c.ReconcileInterval
 }
 
 // ProviderReadOrigins resolves the provider-read origin allowlist. A production Config comes from

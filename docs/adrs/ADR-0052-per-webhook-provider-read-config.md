@@ -8,11 +8,13 @@ related: [ADR-0002, ADR-0003, ADR-0022, ADR-0031, ADR-0037, ADR-0038, ADR-0051]
 
 # ADR-0052: Per-Webhook Provider Read Connection — Who May Point a Read at a Provider, and What It May Re-Drive
 
-**Status note:** this ADR is **proposed**. Decision 1 ships with working code in the same pull request so
-the choice can be argued against an implementation rather than prose; Decision 2 is a recommendation with
-no code behind it yet, because the reconcile pass that would exercise it is #616. Nothing here is settled
-until Joe accepts it, and the requirement text it implies is listed under Consequences rather than applied
-to SPEC-0026 or SPEC-0003.
+**Status note:** this ADR is **proposed**. Decision 1 shipped with working code in its own pull request
+(#614) so the choice can be argued against an implementation rather than prose. Decision 2 was a
+recommendation with no code behind it when this was written; the reconcile pass that exercises it is
+now implemented (#616, [ADR-0063](ADR-0063-the-reconcile-pass.md)): a synthesis is admitted by the
+receiver's own path, is never marked `signed`, is gated on the stored `trusted_actors`, and is never
+inserted as a todo directly. Nothing here is settled until Joe accepts it, and the requirement text it
+implies is listed under Consequences rather than applied to SPEC-0026 or SPEC-0003.
 
 ## Context and Problem Statement
 
@@ -68,8 +70,9 @@ a human writes and an agent reads.**
   Decision 2's: the agent that would consume a reconcile's output is the party a misaimed read can serve, so
   the agent that runs the work does not get to point the credential.
 
-**Decision 2 (recommended, not implemented): a provider-read result is a read of the tracker, not a new
-trust root. It may re-drive intake only through the gate intake already has.**
+**Decision 2 (recommended; now implemented by the reconcile pass, #616 and ADR-0063): a provider-read
+result is a read of the tracker, not a new trust root. It may re-drive intake only through the gate
+intake already has.**
 
 Concretely: when #616 dials, whatever it synthesizes MUST be evaluated by the same webhook's current
 `trusted_actors` (SPEC-0026 REQ-5) and quarantined when it fails, MUST NOT be marked `signed`, and MUST NOT

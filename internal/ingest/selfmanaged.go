@@ -49,7 +49,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/stump-wtf/switchboard/internal/projection"
 	"github.com/stump-wtf/switchboard/internal/routing"
 	"github.com/stump-wtf/switchboard/internal/sourcekind"
 	"github.com/stump-wtf/switchboard/internal/store"
@@ -85,8 +84,14 @@ func quarantineRuleID(d routing.Decision) string {
 // no actor projection, which has no gate. A missing or unreadable stored list is reported as an
 // error for the log, and evaluated as the empty list, so the delivery is untrusted: the gate never
 // fails open. An unverified body is untrusted whatever it claims.
+//
+// A synthesis is the one unverified body gated on the stored list (ADR-0052 Decision 2, ADR-0063):
+// no producer wrote it — switchboard read the item back from the provider, so the account it names
+// is the provider's — and the webhook's list decides whether that account is trusted. The synthesis
+// is recorded unverified all the same, and an unreadable list still trusts no one.
 // Governing: ADR-0031, SPEC-0026 REQ-5 "Evaluation", REQ-13.
-func (i *Ingest) trustGate(wh store.Webhook, verified bool, body []byte) (*routing.ActorTrust, error) {
+func (i *Ingest) trustGate(d intakeDelivery) (*routing.ActorTrust, error) {
+	wh := d.webhook
 	if !routing.HasActorProjection(wh.SourceType) {
 		return nil, nil
 	}
@@ -95,10 +100,10 @@ func (i *Ingest) trustGate(wh store.Webhook, verified bool, body []byte) (*routi
 	if !ok {
 		err = errors.New("stored trusted_actors is missing or unreadable; trusting no one")
 	}
-	if !verified {
+	if !d.verified && d.origin != originProviderRead {
 		ta, _ = routing.DefaultTrustedActors(wh.SourceType)
 	}
-	return routing.EvaluateTrust(wh.SourceType, ta, body), err
+	return routing.EvaluateTrust(wh.SourceType, ta, d.body), err
 }
 
 func derefOr(p *string) string {
@@ -233,231 +238,30 @@ func (i *Ingest) SelfManaged(w http.ResponseWriter, r *http.Request) {
 		verifyDetail = "hmac-sha256 ok"
 	}
 
-	// Resolve the delivery's target endpoints: {owning endpoint} ∪ every explicit webhook_routes
-	// target, de-duplicated, owner first. This is the token-free fan-out — routes are populated by
-	// human-approved actions (friending, the MCP routing verbs), never by a per-delivery decision in
-	// the payload, so a producer cannot steer a delivery at an endpoint it was not granted.
-	// Governing: ADR-0022, SPEC-0001 REQ "Deterministic Route Fan-Out (Token-Free)".
-	targets, err := i.store.ResolveWebhookTargets(r.Context(), wh.ID, wh.EndpointID)
+	// Everything from target resolution to the committed event and its todos is shared with the
+	// reconcile pass's re-drive (admit.go): a producer's delivery and a synthesis are admitted by
+	// the same stages, and differ only in how they were verified and who is answered.
+	adm, err := i.admit(r.Context(), intakeDelivery{
+		webhook: wh, key: key, body: body, verified: verified, verifyDetail: verifyDetail,
+		contentType: r.Header.Get("Content-Type"), event: selfManagedEvent(r), headers: r.Header.Clone(),
+		sourceIP: clientIP(r), origin: originDelivery,
+	})
 	if err != nil {
-		i.log.Error("self-managed webhook resolve targets", "webhook", wh.ID, "stage", stageRoute,
-			"err", fmt.Errorf("webhook %s: %s: resolve targets: %w", wh.ID, stageRoute, err))
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	if len(targets) == 0 {
-		// Per the ResolveWebhookTargets contract an empty target set means the owner endpoint is not
-		// resolvable, so this delivery would produce NO work. That is a misconfiguration, not a
-		// no-op: 503 (nothing persisted) so the producer retries once the webhook is coherent again,
-		// rather than a 202 that silently drops the delivery on the floor.
-		i.log.Error("self-managed webhook has no target endpoints; refusing delivery",
-			"webhook", wh.ID, "endpoint", wh.EndpointID)
-		i.observeRejected(wh.SourceType, "webhook", wh.TrustMode, key, "webhook not configured")
-		writeErr(w, http.StatusServiceUnavailable, "webhook not configured")
+	if adm.refused != "" {
+		// Nothing persisted: the webhook has no resolvable target, or routing could not run. Either
+		// is answered 503 so the producer retries once the instance is coherent again (admit.go).
+		i.observeRejected(wh.SourceType, "webhook", wh.TrustMode, key, adm.refused)
+		writeErr(w, http.StatusServiceUnavailable, adm.refused)
 		return
 	}
-
-	// Route (ADR-0024, SPEC-0020): after the idempotency key and the fan-out targets, before any
-	// write. Rules pick a queue — optionally narrowing the targets — or drop; a webhook with no rules
-	// takes its target queue on every target, exactly as before routing existed. The trace is
-	// written with the event and every todo so each one can explain why it exists.
-	kind := routing.EventKind(wh.SourceType, r.Header.Get, body)
-	headers := sanitizeHeaders(r.Header)
-
-	// Trust gate (ADR-0031, SPEC-0026 REQ-5): after verification and target resolution, before any
-	// rule. It runs on every github, gitea and cairn webhook, from the verified body only. A missing
-	// or unreadable trust list trusts no one, and so does an unverified body, whose actor anyone
-	// could write. An untrusted delivery never reaches the rules: it is quarantined on the owner
-	// endpoint as untrusted_actor.
-	actor, err := i.trustGate(wh, verified, body)
-	if err != nil {
-		i.log.Error("self-managed webhook trust gate", "webhook", wh.ID, "stage", stageTrustGate,
-			"err", fmt.Errorf("webhook %s: %s: %w", wh.ID, stageTrustGate, err))
-	}
-	var (
-		decision routing.Decision
-		envIn    routing.EnvelopeInput
-	)
-	if actor != nil && !actor.IsTrusted() {
-		decision = routing.UntrustedDecision(actor)
-		envIn = routing.EnvelopeInput{Source: wh.SourceType, Kind: kind, WebhookID: wh.ID, TrustMode: wh.TrustMode,
-			Verified: verified, Body: body, Actor: actor}
-		_ = json.Unmarshal(headers, &envIn.Headers)
-		i.log.Warn("delivery from an untrusted actor; quarantined",
-			"webhook", wh.ID, "stage", stageTrustGate, "sender", derefOr(actor.Sender), "author", derefOr(actor.Author))
-	} else {
-		decision, envIn, err = i.routeDelivery(r.Context(), wh, targets, kind, verified, headers, r.Header.Get("Content-Type"), body, actor)
-		if err != nil {
-			i.log.Error("self-managed webhook routing", "webhook", wh.ID, "stage", stageRoute,
-				"err", fmt.Errorf("webhook %s: %s: %w", wh.ID, stageRoute, err))
-			writeErr(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-	}
-	// Routing fails closed (ADR-0031, SPEC-0026). These outcomes route nowhere:
-	//
-	//   - Unavailable: the evaluator could not run at all (no sandbox, no free slot, a dead child).
-	//     That is a server fault, not a property of the delivery, so nothing is persisted and the
-	//     producer gets a 503 and retries once the instance is healthy. It is never routed by default
-	//     (REQ-2).
-	//   - Faulted: a rule errored, timed out, no longer compiles, or found the budget spent.
-	//     Evaluation stopped there, so no later rule and no default ran. The delivery is quarantined
-	//     as rule_fault (its event keeps the faulted disposition), and is counted and logged once so
-	//     the owner can find it (REQ-1).
-	//   - Untrusted, or a rule's {"quarantine": true}: quarantined as untrusted_actor or rule_action.
-	//
-	// A quarantined delivery is exactly ONE todo on the webhook's owner endpoint, whatever the
-	// fan-out, on the reserved quarantine queue: no wakeup, no doorbell, no hook, and not claimable
-	// by any agent (REQ-6).
-	if decision.Unavailable {
-		f := decision.Fault
-		i.log.Error("routing unavailable; delivery refused for the producer to retry",
-			"webhook", wh.ID, "stage", stageRoute, "cause", f.Cause, "detail", f.Detail)
-		i.observeRejected(wh.SourceType, "webhook", wh.TrustMode, key, "routing unavailable")
-		writeErr(w, http.StatusServiceUnavailable, "routing unavailable")
-		return
-	}
-	// Work orders (ADR-0025). The subject — the issue or artifact this delivery is about — is parsed
-	// here in Go from the verified body, never taken from a rule: it keys at-most-once delivery and
-	// populates the work order, and neither may depend on tenant-written jq.
-	subject := routing.SubjectOf(wh.SourceType, envIn.Headers, body)
-	var onceKey string
-	if decision.Once && !decision.Drop && !decision.Faulted {
-		onceKey = routing.OnceKey(subject, decision.Queue)
-		decision.Trace.OnceKey = onceKey
-	}
-	var workOrder []byte
-	if decision.WorkOrder && !decision.Drop && !decision.Faulted {
-		if workOrder, err = json.Marshal(routing.BuildWorkOrder(decision, envIn, subject)); err != nil {
-			i.log.Error("self-managed webhook work order", "webhook", wh.ID, "err", err)
-			writeErr(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-	}
-	targetsFor, reason := decision.Endpoints, decision.QuarantineReason()
-	var detail []byte
-	if reason != "" {
-		targetsFor = []string{wh.EndpointID} // the owner holds it, never a fan-out target (REQ-6)
-		if detail, err = json.Marshal(quarantineDetail{Actor: envIn.Actor, Fault: decision.Fault, RuleID: quarantineRuleID(decision)}); err != nil {
-			i.log.Error("self-managed webhook quarantine detail", "webhook", wh.ID, "stage", stageQuarantine, "err", err)
-			writeErr(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-	}
-	// Payload projection (ADR-0062): a rule action may declare the fields its consumers read, and then
-	// the todo it mints stores only those. The event record keeps the body whole, so replay, the
-	// Board and debugging are untouched — only what a claim returns gets leaner. A projection that
-	// yields nothing usable stores the body as it always was and records why: bytes are never worth
-	// losing the delivery over. A quarantined todo is held for a human to read whole, so it is never
-	// projected.
-	todoBody := body
-	if fields := decision.Trace.Action.PayloadFields; len(fields) > 0 && reason == "" && !decision.Drop {
-		projected, ok, why := projection.Apply(body, fields)
-		if ok {
-			if raw, merr := json.Marshal(projected); merr == nil {
-				todoBody = raw
-				decision.Trace.PayloadFields = fields
-			} else {
-				why = projection.CauseNotApplied + ": the projection does not encode"
-			}
-		}
-		if why != "" {
-			decision.Trace.ProjectionCause = why
-			i.log.Warn("payload projection not applied; storing the body whole",
-				"webhook", wh.ID, "rule", decision.Trace.RuleID, "cause", why)
-		}
-	}
-	trace, err := json.Marshal(decision.Trace)
-	if err != nil {
-		i.log.Error("self-managed webhook routing trace", "webhook", wh.ID, "err", err)
-		writeErr(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-
-	// Issue dependencies: a delivery whose issue names open blockers mints a hold instead of work, and
-	// a delivery that closes an issue releases whatever was waiting behind it (dependencies.go). A
-	// delivery that mints nothing — quarantined, dropped, or refused for a routing fault — asks nothing:
-	// there is no todo to hold, and the close release is deliberately still done for a closed issue
-	// because the dependents waiting on it are a separate row each.
-	var depHold hold
-	if reason == "" && !decision.Drop && !decision.Faulted && !decision.Unavailable {
-		depHold = i.dependencyVerdict(r.Context(), wh.ID, body)
-	}
-
-	// Governing: SPEC-0002/0004 REQ atomic ingestion, generalized to N targets (ADR-0022) — the
-	// event and ALL of its per-target todos commit in one transaction, so a fan-out is never
-	// partial. Every target's todo carries the SAME idempotency key this receiver computed,
-	// "<webhook-id>:<delivery-or-body-hash>" — which is also the event's external_id, the equality
-	// the Board's dedup count and received-card retirement both join on. Per-target separation
-	// comes from the (endpoint_id, idempotency_key) dedup index, not from rewriting the key: a
-	// redelivery collapses independently within each target, while two targets of the SAME delivery
-	// never collapse onto each other. Governing: SPEC-0003 REQ "Per-Endpoint Idempotency and Dedup".
-	rec, err := i.store.RecordIntake(r.Context(),
-		store.EventInput{
-			Source: wh.SourceType, Family: "webhook", EventType: kind, ExternalID: key,
-			TrustMode: wh.TrustMode, Verified: verified, VerifyDetail: verifyDetail,
-			ContentType: r.Header.Get("Content-Type"), Headers: headers,
-			Payload: body, SourceIP: clientIP(r),
-			WebhookID: wh.ID, RoutingTrace: trace, Disposition: decision.Disposition(),
-			EndpointID: wh.EndpointID,
-		}, targetsFor,
-		store.CreateTodoParams{
-			Queue: decision.Queue, Source: wh.SourceType, Kind: "webhook",
-			Title:   summarizeSelfManagedTitle(wh.SourceType, selfManagedEvent(r), body),
-			Payload: todoBody, IdempotencyKey: key, RoutingTrace: trace,
-			OnceKey: onceKey, WorkOrder: workOrder,
-			QuarantineReason: reason, QuarantineDetail: detail,
-			IssueRef: depHold.issueRef, Blockers: depHold.blockers,
-		})
-	if err != nil {
-		stage := stageRoute
-		if reason != "" {
-			stage = stageQuarantine
-		}
-		i.log.Error("ingest self-managed delivery", "webhook", wh.ID, "stage", stage,
-			"err", fmt.Errorf("webhook %s: %s: persist: %w", wh.ID, stage, err))
-		writeErr(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	// The event committed, so count the decision it was routed on and the delivery's verdict.
-	// Counting here rather than where the decision is made means every counted decision belongs to a
-	// persisted event that carries its trace: a delivery refused after routing (a 500 the producer
-	// retries) counts none, and the retry that lands counts it once. The verdict follows the
-	// persisted outcome, so a redelivery of an already-dropped delivery reports dropped even when
-	// today's rules would queue it (the store's sticky drop). Governing: SPEC-0023 REQ-4.
-	//
-	// A faulted delivery made no routing decision, so it is counted as a routing fault instead. Its
-	// verdict is accepted: it verified and persisted, and SPEC-0023's "dropped" means a drop action.
-	//
-	// Both follow the RECORDED outcome, not today's evaluation. A fault is counted and logged only
-	// when this call recorded the delivery as faulted, so a producer's retry of a delivery that still
-	// faults counts and logs nothing new: one delivery, one increment, one warning. No routing
-	// decision is counted for a delivery recorded as faulted (a redelivery stays faulted, whatever
-	// today's rules say), nor for a redelivery of a routed or dropped one that faults today.
-	// Governing: SPEC-0026 REQ-1.
-	todos, disposition := rec.Todos, rec.Disposition
-	switch {
-	case decision.Untrusted, decision.Quarantine:
-		// Held before or by a rule with no fault: neither a queue-or-drop routing decision nor a
-		// routing fault (decision.Fault is nil). The store counts it as held
-		// (switchboard_quarantine_items_total) once it commits, so a redelivery collapsing onto its item
-		// is not counted twice. Governing: SPEC-0026 REQ-11.
-	case disposition == store.DispositionFaulted:
-		if rec.Inserted && decision.Faulted {
-			f := decision.Fault
-			m.RoutingFault(f.Cause)
-			i.log.Warn("routing rule faulted; delivery quarantined",
-				"webhook", wh.ID, "rule_id", f.RuleID, "rule_index", f.RuleIndex,
-				"cause", f.Cause, "detail", f.Detail)
-		}
-	case decision.Faulted:
-		// A redelivery of a delivery that was routed or dropped before today's rules started to
-		// fault on it. Its recorded outcome stands, and today's fault describes nothing that
-		// happened to it.
-	default:
-		countRoutingDecision(m, wh.ID, decision)
-	}
+	// The event committed, so the delivery's verdict is accepted. The routing decision (or the
+	// fault) was counted by admit with the committed record.
 	count.verdict = verdictAccepted
+	rec := adm.record
+	todos, disposition := rec.Todos, rec.Disposition
 	if len(todos) == 1 && todos[0].Todo.Queue == store.QueueQuarantine {
 		// Held: quarantined now, or a redelivery collapsing onto the item it already is. Nothing is
 		// published, rung or woken. The reason is not described to the producer: the owner's trust
@@ -524,19 +328,12 @@ func (i *Ingest) SelfManaged(w http.ResponseWriter, r *http.Request) {
 	// reader loses a field. A dropped delivery answers {"dropped": true} with an empty todo set.
 	// endpoint_id is deliberately included: the producer already knows the webhook it posted to,
 	// and the fan-out is only auditable if the response says where the work actually landed.
+	i.publishCreated(todos)
 	newTodos := 0
 	items := make([]map[string]any, 0, len(todos))
 	for _, ct := range todos {
 		if ct.New {
 			newTodos++
-			// Hub fan-out is endpoint-scoped (ADR-0022); publishing per-todo hands each target's
-			// subscribers only their own row. Redeliveries are skipped: an already-live todo is not
-			// news, and ringing again would double-count on the board. A held todo is skipped too:
-			// this hub is the agent-facing doorbell, and work nobody may start yet rings nothing
-			// (ADR-0055, the same rule store.fireDoorbell enforces on the other wake path).
-			if ct.Todo.State != store.StateBlocked {
-				i.hub.Publish(ct.Todo)
-			}
 		}
 		items = append(items, map[string]any{
 			"id": ct.Todo.ID, "endpoint_id": ct.Todo.EndpointID,

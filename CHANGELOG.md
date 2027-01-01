@@ -22,6 +22,23 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   credential holds no `queue_stats` grant and keeps the endpoint-scoped `get_todo` of SPEC-0034,
   so it still cannot read a sibling endpoint's todo. See
   [ADR-0056](docs/adrs/ADR-0056-operator-queue-supervision-over-mcp.md).
+- **The reconcile pass: a scheduled read of each provider that re-drives what intake never saw.** Every
+  `SWITCHBOARD_RECONCILE_INTERVAL` (15m by default, and once at startup) switchboard lists the recently
+  updated issues and pull requests of every GitHub and Gitea webhook that has a provider connection,
+  diffs them against the events intake recorded for that webhook, and re-drives the genuinely stranded
+  ones — an item whose latest update is older than the age gate (15m) and newer than anything intake
+  recorded for it — through the ordinary intake path. A re-drive is a delivery, not a shortcut: it is
+  synthesized in the forge's own event shape, is never verified, passes the webhook's `trusted_actors`
+  gate and rules, and mints todos only on that webhook's targets. Re-drives are idempotent on the item
+  and its update time, capped at five per webhook per pass with a two-second pause between writes, and
+  bounded by a 24-hour lookback; a failed provider read, a listing or intake window over its cap, or a
+  routing outage drives nothing, because a partial answer looks exactly like a list of stranded items.
+  The pass is a **dry run by default** — it logs and counts what it would re-drive and writes nothing
+  until `SWITCHBOARD_RECONCILE_APPLY=1` — so it is safe before any read token exists. Three series
+  report it (`switchboard_reconcile_reads_total`, `switchboard_reconcile_items_total`,
+  `switchboard_reconcile_redriven_total`), and a re-driven todo is titled `reconcile: …` so an agent
+  can tell a recovery from a fresh event. See [ADR-0063](docs/adrs/ADR-0063-the-reconcile-pass.md).
+  Closes #616.
 
 ### Changed
 

@@ -61,8 +61,8 @@ func TestGitHubListDecodesFieldsAndQuery(t *testing.T) {
 		t.Fatalf("items = %d, want %d: %+v", len(page.Items), len(want), page.Items)
 	}
 	for i := range want {
-		if page.Items[i] != want[i] {
-			t.Errorf("item %d = %+v, want %+v", i, page.Items[i], want[i])
+		if err := itemMatches(page.Items[i], want[i]); err != nil {
+			t.Errorf("item %d: %v", i, err)
 		}
 	}
 	if page.NextCursor != "" {

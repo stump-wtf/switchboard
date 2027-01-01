@@ -84,7 +84,21 @@ const (
 	A2APushDelivered = "delivered"
 	A2APushFailed    = "failed"
 	A2APushDropped   = "dropped"
+
+	// #616 (ADR-0063) reconcile pass label values: what became of a webhook's read, and of an item
+	// the pass found stranded.
+	ReconcileRead       = "read"
+	ReconcileSkipped    = "skipped"
+	ReconcileUnreadable = "unreadable"
+
+	ReconcileStranded = "stranded"
+	ReconcileCapped   = "capped"
+	ReconcileFailed   = "failed"
 )
+
+// reconcileDispositions is the bounded disposition label of switchboard_reconcile_redriven_total:
+// the outcomes intake records for an event.
+var reconcileDispositions = []string{"routed", "dropped", "quarantined", "faulted"}
 
 // attemptOutcomes is the SPEC-0034 REQ-3 outcome set, the only values the attempts-closed counter's
 // outcome label takes.
@@ -170,6 +184,12 @@ type Metrics struct {
 	// SPEC-0019 A2A push-notification counters. No config id, task id, URL or host label, ever.
 	a2aPushDeliveries *prometheus.CounterVec
 	a2aPushAttempts   *prometheus.CounterVec
+
+	// #616 (ADR-0063) reconcile pass counters: one read per webhook per pass, one item per stranding,
+	// one redrive per item intake recorded. webhook is held to the same limiter as routing decisions.
+	reconcileReads    *prometheus.CounterVec
+	reconcileItems    *prometheus.CounterVec
+	reconcileRedriven *prometheus.CounterVec
 
 	// REQ-6: a collector that could not compute its families says so here.
 	collectionErrors *prometheus.CounterVec
@@ -280,6 +300,19 @@ func New(opts Options) *Metrics {
 			Help: "Outbound A2A push attempts, by result (2xx|3xx|4xx|5xx|timeout|network|tls|rejected_ssrf).",
 		}, []string{"result"}),
 
+		reconcileReads: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_reconcile_reads_total",
+			Help: "Reconcile passes over a provider-connected webhook, by webhook and outcome (read|skipped|unreadable). read is the pass's heartbeat: a webhook whose read series stops increasing is no longer being reconciled.",
+		}, []string{"webhook", "outcome"}),
+		reconcileItems: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_reconcile_items_total",
+			Help: "Items the reconcile pass found stranded — updated at the provider, never recorded by intake — by webhook and outcome (stranded|capped|failed). stranded counts an item the pass re-drove, or reported in a dry run; capped one left for a later pass; failed one intake refused or could not record.",
+		}, []string{"webhook", "outcome"}),
+		reconcileRedriven: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "switchboard_reconcile_redriven_total",
+			Help: "Items the reconcile pass re-drove through intake and intake recorded, by webhook and the disposition intake recorded (routed|dropped|quarantined|faulted).",
+		}, []string{"webhook", "disposition"}),
+
 		collectionErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "switchboard_metrics_collection_errors_total",
 			Help: "Scrape-time collectors that failed and omitted their families, by collector.",
@@ -295,6 +328,7 @@ func New(opts Options) *Metrics {
 		m.notifyNotifications, m.notifyAttempts, m.notifyDisabled,
 		m.relayRelays, m.relayAttempts, m.relayPeersDisabled,
 		m.a2aPushDeliveries, m.a2aPushAttempts,
+		m.reconcileReads, m.reconcileItems, m.reconcileRedriven,
 		newRejectCollector(m.preIntakeRejects),
 	)
 	// Every bounded fault cause starts at zero, so the documented increase() alert has a baseline
@@ -550,6 +584,41 @@ func ruleLabel(id string) string {
 	default:
 		return Other
 	}
+}
+
+// ReconcileRead counts one webhook's place in one reconcile pass (#616): ReconcileRead when the
+// pass listed the provider and diffed it against intake, ReconcileSkipped when it had nothing to
+// read (no credential stored yet, or an address outside the allowlist), ReconcileUnreadable when
+// it could not diff (the provider read failed, or intake recorded more events than the pass
+// reads). webhookID is held to the webhook limiter, as for routing decisions; anything else
+// reports as Other. Governing: ADR-0063.
+func (m *Metrics) ReconcileRead(webhookID, outcome string) {
+	if m == nil {
+		return
+	}
+	m.reconcileReads.WithLabelValues(m.webhookLabel(webhookID),
+		oneOf(outcome, ReconcileRead, ReconcileSkipped, ReconcileUnreadable)).Inc()
+}
+
+// ReconcileItem counts one item the pass found stranded: ReconcileStranded when it re-drove the
+// item or, in a dry run, reported it; ReconcileCapped when it left the item for a later pass;
+// ReconcileFailed when intake refused or could not record the re-drive. Governing: ADR-0063.
+func (m *Metrics) ReconcileItem(webhookID, outcome string) {
+	if m == nil {
+		return
+	}
+	m.reconcileItems.WithLabelValues(m.webhookLabel(webhookID),
+		oneOf(outcome, ReconcileStranded, ReconcileCapped, ReconcileFailed)).Inc()
+}
+
+// ReconcileRedriven counts one item intake recorded from a re-drive, by the disposition intake
+// recorded for it — the outcome a delivery would have had, since a re-drive is a delivery through
+// the same gate, rules and transaction. Governing: ADR-0063.
+func (m *Metrics) ReconcileRedriven(webhookID, disposition string) {
+	if m == nil {
+		return
+	}
+	m.reconcileRedriven.WithLabelValues(m.webhookLabel(webhookID), oneOf(disposition, reconcileDispositions...)).Inc()
 }
 
 // InitNotifyHookSeries pre-creates every notify-hook series at zero. The label sets are small fixed
