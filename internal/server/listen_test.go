@@ -219,7 +219,12 @@ func TestListenTodoReadyDeliversNotification(t *testing.T) {
 		select {
 		case p := <-got:
 			if p != payload {
-				t.Fatalf("notification payload = %q, want %q", p, payload)
+				// The channel is shared: a todo minted by a leftover goroutine of an earlier
+				// test can notify while this one waits for its own (seen as a load flake in CI).
+				// The listener must carry foreign payloads through untouched — that is the
+				// behavior under test — so keep waiting for OUR payload rather than failing on
+				// somebody else's; the deadline still bounds the wait.
+				continue
 			}
 			cancel() // graceful shutdown: the loop must exit, not linger
 			select {
