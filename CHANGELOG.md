@@ -15,6 +15,25 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
+- **Decision-model enrichment for forge-intake todos.** A new, off-by-default
+  `SWITCHBOARD_DECISION_*` block turns on an A2A-style special case at the store's ready hook: a
+  todo minted from a Gitea or GitHub issue/pull-request `opened`/`edited` delivery is claimed by
+  switchboard, classified by the configured decision provider (v1: systemone, at
+  `SWITCHBOARD_DECISION_ENDPOINT`, default `http://ai05.stump.rocks:8002/v1/systemone`), and
+  labeled on the forge — `kind/…`, `size/…` and `risk/…` only at probability
+  `>= SWITCHBOARD_DECISION_THRESHOLD` (0.8 by default), and `stage/needs-human` when the model
+  answers `safe=false` — then completed with a result naming what was applied and why anything
+  was not, so a pm-intake consumer reads the outcome off the row. The state sent to the provider
+  is the todo's title+body, bounded by `SWITCHBOARD_DECISION_MAX_STATE` (4000 characters). Two
+  independent, name-selected seams carry it, so future decision endpoints (hosted Jev, judges)
+  and service adapters (JIRA, emoji reactions) plug in beside the v1 pair: the decision provider
+  (`SWITCHBOARD_DECISION_PROVIDER`) and the service adapters
+  (`SWITCHBOARD_DECISION_ADAPTERS=gitea,github`), which act as the `argus` bot on Gitea and
+  `joestump-agent` on GitHub through the webhook's existing provider-read connection — no new
+  token mechanism. Label-only by contract: an adapter never comments, closes or retitles; a
+  failed decision call fails the todo for the store's bounded retry, and a failed label
+  application completes it with the failure recorded. Unknown provider or adapter names, or a
+  threshold outside (0, 1], refuse startup. Supersedes stump.wtf/argus#1.
 - **An operator can read a todo's full history across a lane's consumer endpoints.** The operator
   read verb `queue_stats` now also switches `get_todo` to the tenant-scoped read the supervision
   surface uses: it reads any todo its human owns in the endpoint's granted queues — another
