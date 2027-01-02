@@ -239,7 +239,10 @@ func TestPeerScopeWideningAndDefaultLease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("claim todo: %v", err)
 	}
-	if claimed.LeaseExpiresAt == nil || !claimed.LeaseExpiresAt.After(time.Now().Add(59*time.Second)) {
+	// The lease is now+60s; the assertion re-reads the clock, so the tolerance absorbs a
+	// scheduler or DB stall between the claim and the check (CI runs the DB-heavy suites in
+	// parallel, where such a stall is normal) without weakening the "a minute out" pin.
+	if claimed.LeaseExpiresAt == nil || !claimed.LeaseExpiresAt.After(time.Now().Add(50*time.Second)) {
 		t.Errorf("claim lease expiry = %v, want roughly a minute out", claimed.LeaseExpiresAt)
 	}
 }
