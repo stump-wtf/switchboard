@@ -8,9 +8,9 @@ package decision
 //
 //	{"state": "<title+body>",
 //	 "questions": [
-//	   {"id":"kind","kind":"choice","options":["bug","feature","toil","docs","story"]},
+//	   {"id":"kind","kind":"choice","options":["bug","feature","toil","story"]},
 //	   {"id":"size","kind":"score","options":["S","M","L","XL"]},
-//	   {"id":"risk","kind":"score","options":["low","medium","high"]},
+//	   {"id":"risk","kind":"score","options":["low","med","high"]},
 //	   {"id":"safe","kind":"bool","options":[]}
 //	 ]}
 //
@@ -40,10 +40,15 @@ import (
 const DefaultSystemOneEndpoint = "http://ai05.stump.rocks:8002/v1/systemone"
 
 // systemOneQuestions is the fixed question set every Decide call carries.
+// systemOneQuestions is the fixed question set every Decide call carries. The answer vocabulary
+// is the org's own label taxonomy, read off the forges it labels: the kind answers ARE the
+// unprefixed kind labels (bug, feature, toil, story — no kind/ prefix exists to match), risk
+// spells its middle band "med" (risk/med), and "docs" is a flag rather than a kind, so it is not
+// a kind answer at all. A decision that answers outside the vocabulary is a skip, never a guess.
 var systemOneQuestions = []questionOut{
-	{ID: QuestionKind, Kind: "choice", Options: []string{"bug", "feature", "toil", "docs", "story"}},
+	{ID: QuestionKind, Kind: "choice", Options: []string{"bug", "feature", "toil", "story"}},
 	{ID: QuestionSize, Kind: "score", Options: []string{"S", "M", "L", "XL"}},
-	{ID: QuestionRisk, Kind: "score", Options: []string{"low", "medium", "high"}},
+	{ID: QuestionRisk, Kind: "score", Options: []string{"low", "med", "high"}},
 	{ID: QuestionSafe, Kind: "bool"},
 }
 

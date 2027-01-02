@@ -21,10 +21,15 @@ package store
 // SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS an address outside that list is refused here, so nothing
 // switchboard dials was ever chosen by a caller who could not be checked.
 //
-// Nothing in the delivery path calls any of this. The one caller is the reconcile pass (#616,
-// internal/reconcile), which opens a connection per webhook per pass through ProviderReadConnection and
-// enumerates the webhooks to read through ProviderConnectedWebhooks (webhook_reconcile.go); a webhook
-// whose connection is configured but has no credential yet is skipped, not dialled.
+// Nothing in the request path calls any of this. Two callers open connections through
+// ProviderReadConnection: the reconcile pass (#616, internal/reconcile), which reads a provider
+// per webhook per pass, and the decider runner (internal/decision), which reads the connection to
+// know where a decider-routed delivery's item lives and with which credential its service adapter
+// acts. The credential's documented remit is reads (ADR-0063); a decider that WRITES through it
+// (labels, issue state) needs an operator who provisioned the token with write scope for those,
+// or its own decider with an env: credential — which is why the runner resolves credentials
+// per decider rather than assuming this one. A webhook whose connection is configured but has no
+// credential yet is skipped by the pass, not dialled.
 //
 // Governing: stump.wtf/switchboard#614 (this config), #615 (the credential a human provisions),
 // #616 (the pass that reads it); ADR-0002 (PostgreSQL is the trust boundary), ADR-0037 (the envelope),

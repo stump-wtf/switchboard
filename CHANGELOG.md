@@ -25,7 +25,9 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   `SWITCHBOARD_DECIDERS`'s `endpoint`, default `http://ai05.stump.rocks:8002/v1/systemone`) four
   questions about the item (kind, size, risk, safe), and executes the decider's ordered,
   declarative **actions**: `label` (`labels_from` a question, gated on the decider's `threshold` —
-  0.8 by default — or the action's own `min_probability`), `needs_human`, `close` and `reopen`,
+  0.8 by default — or the action's own `min_probability`; the vocabulary is the org's own taxonomy
+  — unprefixed `bug`/`feature`/`toil`/`story`, `size/S|M|L|XL`, `risk/low|med|high` — and an
+  answer outside it is a recorded skip, never a minted label), `needs_human`, `close` and `reopen`,
   each with its own `when` guard over the decision (`safe=false`, `kind=bug`, `kind!=story`);
   `react` (emoji) is a documented, unimplemented seam. Actions run through **service adapters**
   chosen by the delivery's source — Gitea as the `argus` bot, GitHub as `joestump-agent` — each

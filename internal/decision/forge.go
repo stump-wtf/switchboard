@@ -21,9 +21,15 @@ package decision
 // actions carry — and the react (emoji) action is reported as unsupported rather than
 // half-implemented, so the seam stays honest.
 //
-// Governing: ADR-0052 (the per-webhook connection a webhook reference opens), ADR-0063 (what a
-// provider credential may be used for), ADR-0025 (the target's text classifies, it never
-// authorizes).
+// The credential a "webhook" reference resolves is the provider-read connection's token, whose
+// documented remit (ADR-0063, #614) was the reconcile pass's reads. A decider that uses it for
+// its label and state writes needs the token provisioned with write scope for those — the
+// operator's choice, made where the credential is set — or a decider of its own with an env:
+// credential, which is exactly the per-decider override's point. The self-hosting guide says so.
+//
+// Governing: ADR-0052 (the per-webhook connection a webhook reference opens), ADR-0063 (the
+// provider credential's remit, widened by an operator who gives the decider's token write scope),
+// ADR-0025 (the target's text classifies, it never authorizes).
 
 import (
 	"bytes"
@@ -206,11 +212,41 @@ func (a *forgeAdapter) doJSON(ctx context.Context, method, path string, body any
 	return data, resp.StatusCode, nil
 }
 
-// listLabels reads one repository's first label page. The decision label set is a handful of
-// names, so one page (the forges default to tens of labels) is the honest bound; a repository
-// with a label catalog past the first page simply gets its missing labels created, which the
-// forges treat as an idempotent name claim.
+// listLabels reads the labels a repository's issues can carry: one repository page, plus — on
+// Gitea, where an owner may be an organization whose labels apply repo-wide — the owner's org
+// labels. The decision label set is a handful of names, so one page of each (the forges default
+// to tens of labels) is the honest bound; an org whose catalog runs past the first page simply
+// gets its missing labels created, which the forges treat as an idempotent name claim. The org
+// read fails quietly (a user owner has no /orgs/…/labels, or the credential cannot read it):
+// the repo list alone is a correct, just narrower, answer.
 func (a *forgeAdapter) listLabels(ctx context.Context, owner, repo string) ([]string, error) {
+	if data, _, err := a.doJSON(ctx, http.MethodGet, "/orgs/"+owner+"/labels?limit=100&per_page=100", nil); err == nil {
+		var rows []struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(data, &rows) == nil {
+			names, err := a.listRepoLabels(ctx, owner, repo)
+			if err != nil {
+				return nil, err
+			}
+			return append(names, orgLabelNames(rows)...), nil
+		}
+	}
+	return a.listRepoLabels(ctx, owner, repo)
+}
+
+func orgLabelNames(rows []struct {
+	Name string `json:"name"`
+}) []string {
+	names := make([]string, 0, len(rows))
+	for _, r := range rows {
+		names = append(names, r.Name)
+	}
+	return names
+}
+
+// listRepoLabels reads one repository's first label page.
+func (a *forgeAdapter) listRepoLabels(ctx context.Context, owner, repo string) ([]string, error) {
 	data, _, err := a.doJSON(ctx, http.MethodGet, "/repos/"+owner+"/"+repo+"/labels?limit=100&per_page=100", nil)
 	if err != nil {
 		return nil, err
@@ -228,14 +264,26 @@ func (a *forgeAdapter) listLabels(ctx context.Context, owner, repo string) ([]st
 	return names, nil
 }
 
-// createLabel creates one label the repository does not have. A 422 (already exists, a race
-// with a fan-out sibling's adapter, or the forge's unprocessable-name spelling of it) is a
-// success: the label ends up existing, which is all this call owes.
+// createLabel creates one label the repository does not have. An already-exists conflict — a
+// race with a sibling's create, or the forge's own spelling of it (GitHub answers 422; Gitea
+// answers 500 for a duplicate name and 422 only for an invalid color) — is decided by re-reading
+// the list: if the name is there now, this call owes nothing more, whatever status said so.
 func (a *forgeAdapter) createLabel(ctx context.Context, owner, repo, name string) error {
-	_, status, err := a.doJSON(ctx, http.MethodPost, "/repos/"+owner+"/"+repo+"/labels",
+	_, _, err := a.doJSON(ctx, http.MethodPost, "/repos/"+owner+"/"+repo+"/labels",
 		map[string]string{"name": name, "color": defaultLabelColor})
-	if err != nil && status == http.StatusUnprocessableEntity {
+	if err == nil {
 		return nil
+	}
+	// Already-exists, whatever the forge's spelling of it (GitHub answers 422; Gitea answers 500
+	// for a duplicate name and 422 only for an invalid color): re-read the list, and if the name
+	// is there now — a sibling's create won the race between the list and this call — the label
+	// exists, which is all this call owes.
+	if existing, lerr := a.listLabels(ctx, owner, repo); lerr == nil {
+		for _, l := range existing {
+			if strings.EqualFold(l, name) {
+				return nil
+			}
+		}
 	}
 	return err
 }

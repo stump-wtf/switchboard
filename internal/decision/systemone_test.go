@@ -49,7 +49,8 @@ func newStubSystemOne(t *testing.T, body string, status int) (*stubSystemOne, *S
 }
 
 // TestSystemOneRequestShape pins the call: one POST with the state and the four fixed questions,
-// kind as a choice over the five kinds, size and risk as scores, safe as a bool with no options.
+// kind as a choice over the org's four kind labels (unprefixed; docs is a flag, not a kind), size
+// and risk as scores (risk's middle band spelled "med", matching risk/med), safe as a bool.
 func TestSystemOneRequestShape(t *testing.T) {
 	s, p := newStubSystemOne(t, `{"answers":[{"id":"safe","answer":true}]}`, 0)
 	if _, err := p.Decide(context.Background(), Input{State: "Fix the flake"}); err != nil {
@@ -65,9 +66,9 @@ func TestSystemOneRequestShape(t *testing.T) {
 		t.Fatalf("questions: got %d, want 4", len(s.gotReq.Questions))
 	}
 	want := map[string][2]string{
-		"kind": {"choice", "bug,feature,toil,docs,story"},
+		"kind": {"choice", "bug,feature,toil,story"},
 		"size": {"score", "S,M,L,XL"},
-		"risk": {"score", "low,medium,high"},
+		"risk": {"score", "low,med,high"},
 		"safe": {"bool", ""},
 	}
 	for _, q := range s.gotReq.Questions {

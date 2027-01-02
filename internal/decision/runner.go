@@ -122,6 +122,8 @@ type Runner struct {
 	started atomic.Bool
 	stop    chan struct{}
 	done    chan struct{}
+	// stopOnce makes Stop's close exactly-once however many goroutines race to stop the runner.
+	stopOnce sync.Once
 }
 
 // New builds a Runner. It defaults what Options left unset and dials nothing until Run.
@@ -146,11 +148,13 @@ func New(o Options) *Runner {
 // OnTodoReady is the store.TodoReadyHook. It never blocks: an eligible todo is parked on the
 // bounded staging queue, and a full queue drops the notice (counted) — the todo stays `pending`
 // and claimable, so a lost notice costs latency, never work, exactly as the relay's staging does.
-// Only reason "created" enqueues: a requeued todo is a retry the runner itself (or a worker) will
-// reach through its own path, and re-firing on every requeue would double-run a decision.
-// Eligibility is the queue prefix alone — the rule already decided what reaches this decider.
+// Both "created" and "requeued" enqueue, exactly as the relay listens on both: a provider call
+// that failed fails the todo, and the retry scheduler's requeue is what brings it back here —
+// the at-least-once re-run is safe because the actions are idempotent (adding a label an issue
+// already carries, closing a closed item). Eligibility is the queue prefix alone — the rule
+// already decided what reaches this decider.
 func (r *Runner) OnTodoReady(t store.Todo, reason string) {
-	if reason != store.ReadyCreated {
+	if reason != store.ReadyCreated && reason != store.ReadyRequeued {
 		return
 	}
 	if _, ok := r.deciderFor(t); !ok {
@@ -208,14 +212,10 @@ func (r *Runner) Run(ctx context.Context) {
 }
 
 // Stop halts the workers and waits for them to leave. Safe to call more than once and from more
-// than one goroutine (Run's context watcher may race a shutdown call): the close is guarded by
-// the select, and the wait is on a channel the workers close exactly once.
+// than one goroutine (Run's context watcher may race a shutdown call): the close runs exactly
+// once under a mutex, and the wait is on a channel the workers close exactly once.
 func (r *Runner) Stop() {
-	select {
-	case <-r.stop:
-	default:
-		close(r.stop)
-	}
+	r.stopOnce.Do(func() { close(r.stop) })
 	<-r.done
 }
 
@@ -330,11 +330,10 @@ func (r *Runner) decide(t store.Todo) {
 		return
 	}
 	res.Adapter, res.Identity = acting.Name(), acting.Identity()
-	if repo := strings.TrimSpace(conn.Repo); repo != "" {
-		// The connection's repository is the operator's statement of where this webhook's items
-		// live; it wins over the payload's claim about itself.
-		target.Repo, res.Repo = repo, repo
-	}
+	// The repository acted on is the PAYLOAD's repository.full_name — where the item the decision
+	// classified lives. The connection's provider_repo is the reconcile read's target, not a
+	// statement about which repository this delivery names; overriding it would move the actions
+	// to a different item wherever the two differ.
 
 	// Resolve and apply every configured action, INDEPENDENTLY: one failing never skips the
 	// others. Actions run in the order the decider configured them, each through the adapter on

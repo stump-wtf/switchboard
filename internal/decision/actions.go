@@ -196,6 +196,26 @@ func guardOf(q, v string, negate bool) (Guard, error) {
 	return Guard{Question: q, Value: v, Negate: negate}, nil
 }
 
+// answerVocab is the answer vocabulary the org's label taxonomy implies, for the questions this
+// package asks every provider. A question absent here accepts any non-empty answer, so a future
+// question's vocabulary is added beside these rather than relaxed here.
+var answerVocab = map[string]map[string]bool{
+	QuestionKind: {"bug": true, "feature": true, "toil": true, "story": true},
+	QuestionSize: {"S": true, "M": true, "L": true, "XL": true},
+	QuestionRisk: {"low": true, "med": true, "high": true},
+}
+
+// labelFor renders one answer as the label the org's taxonomy uses: the kind answers ARE the
+// unprefixed kind labels (bug, feature, toil, story — no kind/ prefix exists anywhere to match),
+// while size and risk carry their prefix (size/S, risk/med). Anything else labels as
+// "<question>/<answer>", so a future question's labels are consistent by default.
+func labelFor(question, value string) string {
+	if question == QuestionKind {
+		return value
+	}
+	return question + "/" + value
+}
+
 // Passes evaluates the guard against a decision's answers. A guard naming a question the
 // provider did not answer fails closed: "unknown" is not a value a predicate may match on.
 func (g Guard) Passes(res Result) bool {
@@ -313,6 +333,12 @@ func (s Spec) resolve(a SpecAction, res Result) (acts []Action, outcome actionOu
 			out.Outcome = "skipped: no answer for " + src
 			return nil, out
 		}
+		if vocab, known := answerVocab[src]; known && !vocab[ans.Value] {
+			// An answer outside the question's vocabulary is a skip, never a guess: emitting it
+			// would mint a label the taxonomy does not carry.
+			out.Outcome = "skipped: unknown " + src + " value " + ans.Value
+			return nil, out
+		}
 		floor := a.Config.MinProbability
 		if floor <= 0 {
 			floor = s.Threshold
@@ -322,7 +348,7 @@ func (s Spec) resolve(a SpecAction, res Result) (acts []Action, outcome actionOu
 			return nil, out
 		}
 		out.Outcome = "applied"
-		return []Action{{Kind: ActionLabel, Value: src + "/" + ans.Value}}, out
+		return []Action{{Kind: ActionLabel, Value: labelFor(src, ans.Value)}}, out
 	case ActionTypeNeedsHuman:
 		out.Outcome = "applied"
 		return []Action{{Kind: ActionLabel, Value: "stage/needs-human"}}, out

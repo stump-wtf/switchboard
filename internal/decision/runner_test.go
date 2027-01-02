@@ -187,18 +187,25 @@ func TestRunnerConsumesOnlyDeciderQueues(t *testing.T) {
 	spec := specFor(t, p, DeciderActionConfig{Type: ActionTypeLabel, LabelsFrom: QuestionKind})
 	r := runnerFor(fs, p, &stubAdapter{name: "gitea", identity: "argus"}, spec)
 
-	// The hook's own gate: an ordinary queue never stages, a requeue never stages.
+	// The hook's own gate: an ordinary queue never stages; a requeued todo DOES — the retry
+	// scheduler's requeue is how a failed decision call comes back for another attempt, exactly
+	// as the relay listens on both.
 	r.OnTodoReady(plainTodo(), store.ReadyCreated)
 	if len(r.stage) != 0 {
 		t.Fatalf("ordinary-queue todo staged: %d", len(r.stage))
 	}
 	r.OnTodoReady(deciderTodo(), store.ReadyRequeued)
-	if len(r.stage) != 0 {
-		t.Fatalf("requeued todo staged: %d", len(r.stage))
+	if len(r.stage) != 1 {
+		t.Fatalf("requeued decider todo not staged: %d", len(r.stage))
 	}
 	r.OnTodoReady(deciderTodo(), store.ReadyCreated)
-	if len(r.stage) != 1 {
+	if len(r.stage) != 2 {
 		t.Fatalf("decider-queue todo not staged: %d", len(r.stage))
+	}
+	// A ready signal that is neither (a stall sweep's "stalled") stages nothing.
+	r.OnTodoReady(deciderTodo(), store.ReadyStalled)
+	if len(r.stage) != 2 {
+		t.Fatalf("stalled notice staged: %d", len(r.stage))
 	}
 
 	// The decide gate: a todo whose decider is no longer configured is left alone.
@@ -242,7 +249,7 @@ func TestRunnerThresholdBoundary(t *testing.T) {
 			if len(r.Actions) != 1 || r.Actions[0].Outcome != "applied" {
 				t.Fatalf("%s: outcomes: %+v", name, r.Actions)
 			}
-			if len(adapter.actions) != 1 || adapter.actions[0].Value != "kind/bug" {
+			if len(adapter.actions) != 1 || adapter.actions[0].Value != "bug" {
 				t.Fatalf("%s: adapter actions: %v", name, adapter.actions)
 			}
 			continue
@@ -343,7 +350,7 @@ func TestRunnerActionFailureIsolation(t *testing.T) {
 		t.Fatalf("failure summary missing: %+v", r)
 	}
 	// The label before the failing close WAS applied — failure isolation, in order.
-	if len(adapter.actions) != 1 || adapter.actions[0].Value != "kind/bug" {
+	if len(adapter.actions) != 1 || adapter.actions[0].Value != "bug" {
 		t.Fatalf("actions applied: %v", adapter.actions)
 	}
 }

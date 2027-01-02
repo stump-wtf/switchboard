@@ -529,9 +529,23 @@ The label and state writes happen as the identity the decider's credential authe
 map names, per service adapter, the reference the adapter authenticates through, resolved the way
 switchboard resolves every other secret (never a literal in the configuration): `webhook`, the
 delivery's own webhook's provider-read connection (the default), or `env:NAME`, an environment
-variable read at startup. Two deciders can drive the same adapter with different credentials. An
-adapter never comments or retitles; `react` (emoji) is a documented seam no v1 adapter implements,
-and a decider whose `env:` variable is unset stops the service at startup.
+variable read at startup. Two deciders can drive the same adapter with different credentials. Note
+that the provider-read connection's token is documented as a read credential (it exists for the
+reconcile pass): a decider writing labels and issue state through the `webhook` reference needs
+that token provisioned with write scope for label and issue-state writes, or its own `env:`
+credential with it. An adapter never comments or retitles; `react` (emoji) is a documented seam
+no v1 adapter implements, and a decider whose `env:` variable is unset stops the service at
+startup.
+
+The label vocabulary is the org's own taxonomy, not a parallel one: the kind answers are the
+unprefixed kind labels (`bug`, `feature`, `toil`, `story`), `size/S|M|L|XL` and `risk/low|med|high`
+carry their prefixes, and `stage/needs-human` is the human-must-look label. An answer outside the
+vocabulary is a recorded skip, never a minted label.
+
+A decision call that fails fails the todo and the store's bounded retry re-runs it — the runner
+listens on requeues exactly as the agent relay does, and the actions are idempotent (adding a
+label an issue already carries, closing a closed item), so an at-least-once re-run costs calls,
+never duplicates.
 
 ## Metrics
 

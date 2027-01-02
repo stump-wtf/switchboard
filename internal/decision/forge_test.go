@@ -22,6 +22,10 @@ type stubForge struct {
 	existing []string
 	failAdd  bool
 	calls    []stubForgeCall
+	// answerCreate overrides the create's status; createRecords makes the create record the name
+	// anyway (Gitea's duplicate-race shape: the row exists even though this caller lost).
+	answerCreate  int
+	createRecords bool
 }
 
 type stubForgeCall struct {
@@ -51,7 +55,13 @@ func (s *stubForge) handler(w http.ResponseWriter, r *http.Request) {
 			Name string `json:"name"`
 		}
 		_ = json.Unmarshal(body, &in)
-		s.existing = append(s.existing, in.Name)
+		if s.createRecords || s.answerCreate == 0 {
+			s.existing = append(s.existing, in.Name)
+		}
+		if s.answerCreate != 0 {
+			w.WriteHeader(s.answerCreate)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]string{"name": in.Name})
 	case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widgets/issues/42/labels":
@@ -96,7 +106,10 @@ func TestForgeAdapterAppliesLabels(t *testing.T) {
 			t.Fatalf("%s: Apply: %v", name, err)
 		}
 		got := s.paths()
+		// The org label read precedes the repo's: an owner that is an organization keeps labels
+		// org-wide, and a user owner's 404 fails quietly (the stub answers 404 for it).
 		want := []string{
+			"GET /orgs/acme/labels",
 			"GET /repos/acme/widgets/labels",
 			"POST /repos/acme/widgets/labels", // size/S
 			"POST /repos/acme/widgets/labels", // stage/needs-human
@@ -179,5 +192,21 @@ func TestNewAdapter(t *testing.T) {
 	}
 	if !KnownAdapter(AdapterGitea) || !KnownAdapter(AdapterGitHub) || KnownAdapter("jira") {
 		t.Fatal("KnownAdapter disagrees with NewAdapter")
+	}
+}
+
+// TestForgeAdapterDuplicateCreateTolerated pins the duplicate-create race: Gitea answers a
+// duplicate label create with 500 (GitHub with 422), and a sibling adapter's create may have won
+// the race between the list and the create. Whatever the status, a re-read that finds the name
+// makes the create a success — the label exists, which is all the call owes.
+func TestForgeAdapterDuplicateCreateTolerated(t *testing.T) {
+	s := &stubForge{existing: []string{}, answerCreate: 500, createRecords: true}
+	srv := httptest.NewServer(http.HandlerFunc(s.handler))
+	t.Cleanup(srv.Close)
+	a := NewGitea(srv.URL, "t")
+	err := a.Apply(context.Background(), Target{Repo: "acme/widgets", Number: 42},
+		[]Action{{Kind: ActionLabel, Value: "bug"}})
+	if err != nil {
+		t.Fatalf("duplicate create surfaced: %v", err)
 	}
 }
