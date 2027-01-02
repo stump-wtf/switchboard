@@ -18,12 +18,18 @@ import (
 )
 
 // stubForge is a stub Gitea/GitHub label API: it records every request's method, path, bearer and
-// body, serves one label catalog, and can fail the issue-label POST to exercise the failure path.
+// body, serves one repository label catalog and (when org is set) a Gitea organization's, and can
+// fail the issue-label POST to exercise the failure path.
 type stubForge struct {
 	mu       sync.Mutex
 	existing []string
 	failAdd  bool
 	calls    []stubForgeCall
+	// org is the organization's label catalog: set, GET /orgs/acme/labels serves it; orgStatus
+	// overrides that answer's status (403, say, to exercise the quiet fallback). Both unset, the
+	// org read 404s as it does for a user owner.
+	org       []string
+	orgStatus int
 	// answerCreate overrides the create's status; createRecords makes the create record the name
 	// anyway (Gitea's duplicate-race shape: the row exists even though this caller lost).
 	answerCreate  int
@@ -46,6 +52,16 @@ func (s *stubForge) handler(w http.ResponseWriter, r *http.Request) {
 	s.calls = append(s.calls, stubForgeCall{Method: r.Method, Path: r.URL.Path, Bearer: bearer, Body: string(body)})
 	w.Header().Set("Content-Type", "application/json")
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/orgs/acme/labels" && (s.org != nil || s.orgStatus != 0):
+		if s.orgStatus != 0 {
+			w.WriteHeader(s.orgStatus)
+			return
+		}
+		rows := make([]map[string]string, 0, len(s.org))
+		for _, n := range s.org {
+			rows = append(rows, map[string]string{"name": n})
+		}
+		_ = json.NewEncoder(w).Encode(rows)
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widgets/labels":
 		rows := make([]map[string]string, 0, len(s.existing))
 		for _, n := range s.existing {
@@ -207,5 +223,41 @@ func TestForgeAdapterNeverCreates(t *testing.T) {
 		if c == "POST /repos/acme/widgets/labels" {
 			t.Fatalf("a label was created: %v", s.paths())
 		}
+	}
+}
+
+// TestForgeAdapterOrgLabels pins the organization read: a label the repository does not carry but
+// its Gitea owner does is applied — found, so never absent and never created — and a refused org
+// read (a user owner, a credential that cannot read it) falls back quietly to the repository's
+// list alone.
+func TestForgeAdapterOrgLabels(t *testing.T) {
+	// The org carries the label; the repository does not: applied, by way of the org read.
+	s := &stubForge{existing: []string{}, org: []string{"stage/needs-human"}}
+	srv := httptest.NewServer(http.HandlerFunc(s.handler))
+	t.Cleanup(srv.Close)
+	a := NewGitea(srv.URL, "t")
+	if err := a.Apply(context.Background(), Target{Repo: "acme/widgets", Number: 42},
+		[]Action{{Kind: ActionLabel, Value: "stage/needs-human"}}); err != nil {
+		t.Fatalf("an org label the repository lacks must be found: %v", err)
+	}
+	want := []string{"GET /orgs/acme/labels", "GET /repos/acme/widgets/labels", "POST /repos/acme/widgets/issues/42/labels"}
+	if got := s.paths(); len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("calls %v, want %v", got, want)
+	}
+	if body := s.calls[len(s.calls)-1].Body; !contains(body, `"stage/needs-human"`) {
+		t.Fatalf("issue labels body: %s", body)
+	}
+
+	// The org read is refused: quietly, and the repository's list alone answers — here nothing,
+	// so the label is absent and no create follows.
+	s = &stubForge{existing: []string{}, orgStatus: http.StatusForbidden}
+	srv2 := httptest.NewServer(http.HandlerFunc(s.handler))
+	t.Cleanup(srv2.Close)
+	if err := NewGitea(srv2.URL, "t").Apply(context.Background(), Target{Repo: "acme/widgets", Number: 42},
+		[]Action{{Kind: ActionLabel, Value: "bug"}}); !errors.Is(err, ErrLabelsAbsent) {
+		t.Fatalf("a refused org read must fall back to the repository's list: %v", err)
+	}
+	if got, want := s.paths(), []string{"GET /orgs/acme/labels", "GET /repos/acme/widgets/labels"}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("calls %v, want %v", got, want)
 	}
 }

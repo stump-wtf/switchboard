@@ -535,8 +535,10 @@ is refused at startup.
 Action types: `label` (`labels_from` a question, gated on the decider's `threshold` or the action's
 own `min_probability`), `needs_human` (the `stage/needs-human` label), `close`, `reopen` — each
 with an optional `when` guard over the decision (`"safe=false"`, `"kind=bug"`, `"kind!=story"`) —
-and `react` (emoji), a documented not-yet-implemented seam. On the forges, Gitea acts as the
-`argus` bot and GitHub as `joestump-agent`.
+and `react` (emoji), a documented not-yet-implemented seam. A guard matches the answer's *value*
+alone, whatever the model's confidence, so a `close` on `safe=false` fires on a 0.51 answer as
+surely as on a 0.99 one; `min_probability` is a `label` action's floor and is refused anywhere
+else. On the forges, Gitea acts as the `argus` bot and GitHub as `joestump-agent`.
 
 **Labels are never created.** The label vocabulary is the org's own taxonomy: the kind answers are
 the unprefixed kind labels (`bug`, `feature`, `toil`, `story` — `docs` is a flag in this taxonomy,

@@ -154,8 +154,14 @@ func validateAction(a DeciderActionConfig) error {
 	if _, err := ParseGuard(a.When); err != nil {
 		return err
 	}
-	if a.MinProbability < 0 || a.MinProbability > 1 {
-		return fmt.Errorf("min_probability %v must be a probability in [0, 1]", a.MinProbability)
+	if math.IsNaN(a.MinProbability) || a.MinProbability < 0 || a.MinProbability > 1 {
+		return fmt.Errorf("min_probability %v must be a (finite) probability in [0, 1]", a.MinProbability)
+	}
+	if a.Type != ActionTypeLabel && a.MinProbability > 0 {
+		// A floor is a label action's knob: needs_human, close and reopen act on their guard
+		// alone, so a floor set here would validate and then do nothing — refused rather than
+		// silently ignored. (0 is the zero value: unset.)
+		return fmt.Errorf("min_probability is a label action's floor; a %s action acts on its guard alone", a.Type)
 	}
 	return nil
 }

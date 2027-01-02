@@ -64,3 +64,32 @@ func TestValidateDecidersActionCredentials(t *testing.T) {
 		t.Fatalf("future service refused: %v", err)
 	}
 }
+
+// TestValidateDecidersMinProbabilityScope pins where a floor may be set: on a label action (its
+// own floor), never on needs_human, close or reopen — those act on their guard alone, so a floor
+// there would validate and then do nothing. A NaN floor is refused for the reason a NaN threshold
+// is: it compares false against everything, so it would let every answer through.
+func TestValidateDecidersMinProbabilityScope(t *testing.T) {
+	env := envWith(map[string]string{"T": "x"})
+	decider := func(actions ...DeciderActionConfig) []DeciderConfig {
+		return []DeciderConfig{{Name: "a", Actions: actions,
+			Credentials: map[string]string{AdapterGitea: "env:T"}}}
+	}
+	for _, typ := range []string{ActionTypeNeedsHuman, ActionTypeClose, ActionTypeReopen} {
+		if err := ValidateDeciders(decider(DeciderActionConfig{Type: typ, Service: AdapterGitea, When: "safe=false"}), env); err != nil {
+			t.Fatalf("%s with no floor refused: %v", typ, err)
+		}
+		err := ValidateDeciders(decider(DeciderActionConfig{Type: typ, Service: AdapterGitea, When: "safe=false", MinProbability: 0.9}), env)
+		if err == nil || !strings.Contains(err.Error(), "acts on its guard alone") {
+			t.Fatalf("%s with a floor: got %v, want a refusal naming the guard", typ, err)
+		}
+	}
+	label := DeciderActionConfig{Type: ActionTypeLabel, Service: AdapterGitea, LabelsFrom: QuestionKind, MinProbability: 0.9}
+	if err := ValidateDeciders(decider(label), env); err != nil {
+		t.Fatalf("label floor refused: %v", err)
+	}
+	label.MinProbability = math.NaN()
+	if err := ValidateDeciders(decider(label), env); err == nil || !strings.Contains(err.Error(), "finite") {
+		t.Fatalf("NaN floor: got %v, want a refusal naming finiteness", err)
+	}
+}
