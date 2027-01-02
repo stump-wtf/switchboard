@@ -515,10 +515,12 @@ func TestDecidersDefaults(t *testing.T) {
 }
 
 // TestDecidersParsing pins the env surface: the JSON array, the per-decider provider, endpoint,
-// threshold and state bound, the ordered actions with their guards, and the per-decider
-// credentials map (adapter name -> credential reference, never a literal).
+// threshold and state bound (bytes), the ordered actions — each naming its SERVICE ("provider")
+// explicitly, with guards, floors and label sources — and the per-decider WRITE credentials map
+// (service name -> env: reference, never a literal).
 func TestDecidersParsing(t *testing.T) {
 	t.Setenv("SWITCHBOARD_ARGUS_GITHUB_TOKEN", "token-for-argus")
+	t.Setenv("SWITCHBOARD_ARGUS_TOKEN", "token-for-argus-gitea")
 	t.Setenv("SWITCHBOARD_DECIDERS", `[
 	  {"name":"argus",
 	   "provider":"systemone",
@@ -526,12 +528,12 @@ func TestDecidersParsing(t *testing.T) {
 	   "threshold":0.9,
 	   "max_state_len":512,
 	   "actions":[
-	     {"type":"label","labels_from":"kind"},
-	     {"type":"label","labels_from":"size","min_probability":0.95},
-	     {"type":"needs_human","when":"safe=false"},
-	     {"type":"close","when":"safe=false"}
+	     {"type":"label","provider":"gitea","labels_from":"kind"},
+	     {"type":"label","provider":"gitea","labels_from":"size","min_probability":0.95},
+	     {"type":"needs_human","provider":"gitea","when":"safe=false"},
+	     {"type":"close","provider":"github","when":"safe=false"}
 	   ],
-	   "credentials":{"gitea":"webhook","github":"env:SWITCHBOARD_ARGUS_GITHUB_TOKEN"}}
+	   "credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN","github":"env:SWITCHBOARD_ARGUS_GITHUB_TOKEN"}}
 	]`)
 	cfg := FromEnv()
 	if len(cfg.Deciders) != 1 {
@@ -545,13 +547,13 @@ func TestDecidersParsing(t *testing.T) {
 		t.Fatalf("threshold/max state: %v/%v", d.Threshold, d.MaxStateLen)
 	}
 	if len(d.Actions) != 4 ||
-		d.Actions[0].Type != "label" || d.Actions[0].LabelsFrom != "kind" ||
+		d.Actions[0].Type != "label" || d.Actions[0].Service != "gitea" || d.Actions[0].LabelsFrom != "kind" ||
 		d.Actions[1].MinProbability != 0.95 ||
 		d.Actions[2].Type != "needs_human" || d.Actions[2].When != "safe=false" ||
-		d.Actions[3].Type != "close" {
+		d.Actions[3].Type != "close" || d.Actions[3].Service != "github" {
 		t.Fatalf("actions: %+v", d.Actions)
 	}
-	if d.Credentials["gitea"] != "webhook" ||
+	if d.Credentials["gitea"] != "env:SWITCHBOARD_ARGUS_TOKEN" ||
 		d.Credentials["github"] != "env:SWITCHBOARD_ARGUS_GITHUB_TOKEN" {
 		t.Fatalf("credentials: %v", d.Credentials)
 	}
@@ -569,21 +571,25 @@ func TestDecidersParsing(t *testing.T) {
 // never a silently half-running judge.
 func TestDecidersValidationRefusal(t *testing.T) {
 	t.Setenv("SWITCHBOARD_ARGUS_TOKEN", "x")
-	valid := `[{"name":"argus","actions":[{"type":"needs_human","when":"safe=false"}]}]`
+	t.Setenv("SWITCHBOARD_NAN", "NaN")
+	// The base valid shape: every action's service is credentialed with an env: write token.
+	valid := `[{"name":"a","actions":[{"type":"needs_human","provider":"gitea"}],"credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN"}}]`
 	for name, tc := range map[string]struct {
 		env string
 		err string
 	}{
 		"unparseable list":     {`not json`, "does not parse"},
-		"unknown provider":     {`[{"name":"a","provider":"hosted-jev","actions":[{"type":"needs_human"}]}]`, "unknown provider"},
-		"duplicate name":       {`[{"name":"a","actions":[{"type":"needs_human"}]},{"name":"a","actions":[{"type":"needs_human"}]}]`, "duplicate"},
-		"malformed guard":      {`[{"name":"a","actions":[{"type":"needs_human","when":"safe"}]}]`, "guard"},
-		"unknown action type":  {`[{"name":"a","actions":[{"type":"lock"}]}]`, "unknown action type"},
-		"label without source": {`[{"name":"a","actions":[{"type":"label"}]}]`, "labels_from"},
+		"unknown provider":     {`[{"name":"a","provider":"hosted-jev","actions":[{"type":"needs_human","provider":"gitea"}],"credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN"}}]`, "unknown provider"},
+		"duplicate name":       {`[{"name":"a","actions":[{"type":"needs_human","provider":"gitea"}],"credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN"}},{"name":"a","actions":[{"type":"needs_human","provider":"gitea"}],"credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN"}}]`, "duplicate"},
+		"malformed guard":      {`[{"name":"a","actions":[{"type":"needs_human","provider":"gitea","when":"safe"}],"credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN"}}]`, "guard"},
+		"unknown action type":  {`[{"name":"a","actions":[{"type":"lock","provider":"gitea"}],"credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN"}}]`, "unknown action type"},
+		"label without source": {`[{"name":"a","actions":[{"type":"label","provider":"gitea"}],"credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN"}}]`, "labels_from"},
 		"empty actions":        {`[{"name":"a","actions":[]}]`, "at least one action"},
-		"unknown adapter":      {`[{"name":"a","actions":[{"type":"needs_human"}],"credentials":{"jira":"webhook"}}]`, "jira"},
-		"unknown credential":   {`[{"name":"a","actions":[{"type":"needs_human"}],"credentials":{"gitea":"vault:argus"}}]`, "credential reference"},
-		"env var unset":        {`[{"name":"a","actions":[{"type":"needs_human"}],"credentials":{"gitea":"env:SWITCHBOARD_NOT_SET_ANYWHERE"}}]`, "unset or empty"},
+		"action service empty": {`[{"name":"a","actions":[{"type":"needs_human"}],"credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN"}}]`, "no entry in this decider's credentials map"},
+		"service not in creds": {`[{"name":"a","actions":[{"type":"needs_human","provider":"github"}],"credentials":{"gitea":"env:SWITCHBOARD_ARGUS_TOKEN"}}]`, "no entry in this decider's credentials map"},
+		"read credential":      {`[{"name":"a","actions":[{"type":"needs_human","provider":"gitea"}],"credentials":{"gitea":"webhook"}}]`, "read-only provider credential"},
+		"unknown credential":   {`[{"name":"a","actions":[{"type":"needs_human","provider":"gitea"}],"credentials":{"gitea":"vault:argus"}}]`, "credential reference"},
+		"env var unset":        {`[{"name":"a","actions":[{"type":"needs_human","provider":"gitea"}],"credentials":{"gitea":"env:SWITCHBOARD_NOT_SET_ANYWHERE"}}]`, "unset or empty"},
 	} {
 		t.Setenv("SWITCHBOARD_DECIDERS", tc.env)
 		err := FromEnv().Validate()
@@ -591,6 +597,8 @@ func TestDecidersValidationRefusal(t *testing.T) {
 			t.Fatalf("%s: got %v, want an error naming %q", name, err, tc.err)
 		}
 	}
+	// (A NaN or Inf threshold cannot arrive through JSON — encoding/json rejects the literal —
+	// so its refusal is pinned in the decision package, against a Go-built config.)
 	// The valid list passes, and unset means no deciders and no validation to do.
 	t.Setenv("SWITCHBOARD_DECIDERS", valid)
 	if err := FromEnv().Validate(); err != nil {

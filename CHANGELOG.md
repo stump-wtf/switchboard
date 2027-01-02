@@ -19,27 +19,31 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   `SWITCHBOARD_DECIDERS` block (a JSON array) configures named decision-model judges, and a webhook
   routing rule can now target one beside a queue: an action `{"decider": "argus"}` routes matching
   deliveries to that decider through the same rules engine, delivery storage, idempotency, retry
-  and replay as any other route — nothing is enriched unless a rule routes it there. A routed
-  delivery mints one todo on the decider's reserved queue (`decider:argus`, reserved like
-  `quarantine`); the runner claims it, asks the decider's provider (v1: systemone, at
-  `SWITCHBOARD_DECIDERS`'s `endpoint`, default `http://ai05.stump.rocks:8002/v1/systemone`) four
-  questions about the item (kind, size, risk, safe), and executes the decider's ordered,
-  declarative **actions**: `label` (`labels_from` a question, gated on the decider's `threshold` —
-  0.8 by default — or the action's own `min_probability`; the vocabulary is the org's own taxonomy
-  — unprefixed `bug`/`feature`/`toil`/`story`, `size/S|M|L|XL`, `risk/low|med|high` — and an
-  answer outside it is a recorded skip, never a minted label), `needs_human`, `close` and `reopen`,
-  each with its own `when` guard over the decision (`safe=false`, `kind=bug`, `kind!=story`);
-  `react` (emoji) is a documented, unimplemented seam. Actions run through **service adapters**
-  chosen by the delivery's source — Gitea as the `argus` bot, GitHub as `joestump-agent` — each
-  instantiated with the decider's **own per-decider credentials** (a `credentials` map, adapter
-  name → credential reference, resolved the way switchboard resolves every secret, never a literal:
-  `webhook`, the delivery's own webhook's provider-read connection, the default, or `env:NAME`);
-  two deciders can drive the same adapter with different credentials. The todo completes with a
-  result recording the answers and what each action did (one action failing never skips the
-  others); a failed decision call fails the todo for the store's bounded retry. An adapter never
-  comments or retitles. A malformed list, an unknown provider/adapter name, or an unset `env:`
-  variable stops the service at startup, and with no deciders configured every `{"decider": …}`
-  rule action is refused at save time. Supersedes stump.wtf/argus#1.
+  and replay as any other route — nothing is enriched unless a rule routes it there, and a decider
+  route mints one todo on the owner endpoint (no fan-out), so one delivery is judged once. The
+  runner asks the decider's decision provider (v1: systemone, default endpoint
+  `http://ai05.stump.rocks:8002/v1/systemone`) four questions about the item (kind, size, risk,
+  safe), then executes the decider's ordered, declarative **actions**. Every action names its
+  `provider` explicitly — the service it acts on — so one judgment can act across multiple
+  providers (a label on Gitea and the same label on GitHub), and a provider with no adapter for
+  the delivery is skipped with a reason naming why, never a failed delivery. Action types: `label`
+  (`labels_from` a question, gated on the decider's `threshold` — 0.8 by default — or the action's
+  own `min_probability`), `needs_human`, `close`, `reopen`, each with its own `when` guard over
+  the decision (`safe=false`, `kind=bug`, `kind!=story`); `react` (emoji) is a documented,
+  unimplemented seam. **Labels are never created**: the vocabulary is the org's own taxonomy —
+  unprefixed `bug`/`feature`/`toil`/`story` (`docs` is a flag, not a kind), `size/S|M|L|XL`,
+  `risk/low|med|high` — the adapter lists the repository's (and a Gitea organization's) labels and
+  applies only those that exist, recording `label(s) absent: …` on the todo; an answer outside the
+  vocabulary is a recorded skip. Each provider an action names must appear in the decider's
+  **per-decider write credentials** map (`env:NAME`, an environment variable read at startup —
+  the `argus` bot's Gitea PAT with label scope, `joestump-agent` with issues write; the webhook's
+  read-only provider token is refused), or the configuration fails startup. The todo completes
+  with a result recording the answers and what each action did (one action failing never skips
+  the others), and a failed decision call fails the todo for the store's bounded retry — the
+  runner listens on requeues exactly as the agent relay does. An adapter never comments or
+  retitles; the repository acted on is the payload's own. This is where the decision-model
+  classification the old `argus` bot (now torn down) used to do lives, driven by routing rules
+  instead of a sidecar.
 - **An operator can read a todo's full history across a lane's consumer endpoints.** The operator
   read verb `queue_stats` now also switches `get_todo` to the tenant-scoped read the supervision
   surface uses: it reads any todo its human owns in the endpoint's granted queues — another

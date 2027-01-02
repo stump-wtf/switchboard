@@ -39,18 +39,43 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
-)
 
-// defaultLabelColor is the neutral gray a created label carries. Both forges require a color when
-// creating a label; a decision label's identity is its name, so the color is deliberately plain.
-const defaultLabelColor = "ededed"
+	"github.com/stump-wtf/switchboard/internal/provider"
+)
 
 // ErrUnsupportedAction is an action an adapter does not implement: react (the emoji seam) today.
 // The adapter reports it rather than ignoring it, so a caller that ever asks for a reaction
 // learns the truth instead of a silent no-op.
 var ErrUnsupportedAction = errors.New("decision/forge: action not implemented by this adapter")
+
+// ErrLabelsAbsent names labels the repository does not carry. The taxonomy is curated on the
+// forge — the adapter NEVER creates a missing label (a created label would be a gray duplicate
+// of a label the org curates by hand) — so a decision's answer for a label that does not exist
+// is a skip with the name, carried by this error and rendered by the runner's outcome.
+var ErrLabelsAbsent = errors.New("decision/forge: labels absent from the repository")
+
+// absentLabelsError carries the absent names behind ErrLabelsAbsent.
+type absentLabelsError struct {
+	names []string
+}
+
+func (e *absentLabelsError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrLabelsAbsent.Error(), strings.Join(e.names, ", "))
+}
+
+func (e *absentLabelsError) Unwrap() error { return ErrLabelsAbsent }
+
+// absentLabels renders an ErrLabelsAbsent error's names, or reports that it is not one.
+func absentLabels(err error) (string, bool) {
+	var e *absentLabelsError
+	if errors.As(err, &e) {
+		return fmt.Sprintf("label(s) absent: %s", strings.Join(e.names, ", ")), true
+	}
+	return "", false
+}
 
 // forgeAdapter is the shared label-API client behind the gitea and github adapters. baseURL is
 // the provider API root from the webhook's provider connection (a Gitea install's includes
@@ -65,28 +90,35 @@ type forgeAdapter struct {
 }
 
 // NewGitea builds the Gitea adapter: labels applied as the `argus` bot, against baseURL (the
-// webhook connection's provider API root) with its token.
+// webhook connection's provider API root) with the decider's write credential.
 func NewGitea(baseURL, token string) ServiceAdapter {
 	return newForgeAdapter(AdapterGitea, "argus", baseURL, token)
 }
 
 // NewGitHub builds the GitHub adapter: labels applied as `joestump-agent`, against baseURL with
-// the webhook connection's token.
+// the decider's write credential.
 func NewGitHub(baseURL, token string) ServiceAdapter {
 	return newForgeAdapter(AdapterGitHub, "joestump-agent", baseURL, token)
 }
 
-// NewAdapter builds the named forge adapter; an unknown name is an error, so a typo in
-// SWITCHBOARD_DECISION_ADAPTERS is refused at startup (config.Validate) rather than silently
-// disabling one forge.
+// NewAdapter builds the named forge adapter for one action. The forge address is canonicalized
+// by the same rule that vets a webhook's provider connection (provider.NormalizeBaseURL) before
+// anything dials it — no credentials, query or fragment, an http(s) scheme — and an unknown
+// service name is an error, so a typo refuses at the point of use rather than dialing garbage.
 func NewAdapter(name, baseURL, token string) (ServiceAdapter, error) {
 	switch name {
-	case AdapterGitea:
-		return NewGitea(baseURL, token), nil
-	case AdapterGitHub:
-		return NewGitHub(baseURL, token), nil
+	case AdapterGitea, AdapterGitHub:
+	default:
+		return nil, fmt.Errorf("decision: unknown service adapter %q (known: %s, %s)", name, AdapterGitea, AdapterGitHub)
 	}
-	return nil, fmt.Errorf("decision: unknown service adapter %q (known: %s, %s)", name, AdapterGitea, AdapterGitHub)
+	canon, err := validateBaseURL(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("decision: service %q: %w", name, err)
+	}
+	if name == AdapterGitea {
+		return NewGitea(canon, token), nil
+	}
+	return NewGitHub(canon, token), nil
 }
 
 func newForgeAdapter(name, identity, baseURL, token string) *forgeAdapter {
@@ -97,6 +129,18 @@ func newForgeAdapter(name, identity, baseURL, token string) *forgeAdapter {
 	}
 }
 
+// validateBaseURL canonicalizes a forge address the way the store canonicalizes a webhook's
+// provider connection (provider.NormalizeBaseURL): no credentials, no query, no fragment, an
+// http(s) scheme — so an address the adapter would dial is vetted by the same rule that vets the
+// address it came from, whatever handed it in.
+func validateBaseURL(baseURL string) (string, error) {
+	canon, err := provider.NormalizeBaseURL(baseURL)
+	if err != nil {
+		return "", fmt.Errorf("decision/forge: %w", err)
+	}
+	return canon, nil
+}
+
 // Name implements ServiceAdapter.
 func (a *forgeAdapter) Name() string { return a.name }
 
@@ -104,12 +148,14 @@ func (a *forgeAdapter) Name() string { return a.name }
 // documentation and result naming, never a credential.
 func (a *forgeAdapter) Identity() string { return a.identity }
 
-// Apply implements ServiceAdapter. It performs labels (the create-missing-then-add flow) and
-// the two state actions a decider config may name explicitly (close, reopen); react is refused
-// with ErrUnsupportedAction, so the seam stays honest. It never comments or retitles whatever the
-// actions carry. Idempotent by the forges' own semantics (adding a label an issue already carries
-// is a no-op; closing a closed item is a no-op), so the pipeline's at-least-once retries cost
-// nothing but calls.
+// Apply implements ServiceAdapter. It performs labels and the two state actions a decider
+// config names explicitly (close, reopen); react is refused with ErrUnsupportedAction, so the
+// seam stays honest. It never comments or retitles, and it never CREATES a label: the taxonomy
+// is curated on the forge, so a label the repository does not carry is returned as
+// ErrLabelsAbsent (after the labels that do exist are applied), and the runner records it as a
+// skip with the name — no gray duplicates are ever minted. Idempotent by the forges' own
+// semantics (adding a label an issue already carries is a no-op; closing a closed item is a
+// no-op), so the pipeline's at-least-once retries cost nothing but calls.
 func (a *forgeAdapter) Apply(ctx context.Context, t Target, actions []Action) error {
 	labels := make([]string, 0, len(actions))
 	state := ""
@@ -135,7 +181,7 @@ func (a *forgeAdapter) Apply(ctx context.Context, t Target, actions []Action) er
 		// Both forges set an issue's state with one PATCH; a pull request is an issue for this
 		// too. The runner hands each configured action its own Apply call, so a state action
 		// never rides with a label batch.
-		if _, _, err := a.doJSON(ctx, http.MethodPatch, "/repos/"+owner+"/"+repo+"/issues/"+strconv.FormatInt(t.Number, 10),
+		if _, _, err := a.doJSON(ctx, http.MethodPatch, issuePath(owner, repo, t.Number),
 			map[string]string{"state": state}); err != nil {
 			return err
 		}
@@ -151,25 +197,48 @@ func (a *forgeAdapter) Apply(ctx context.Context, t Target, actions []Action) er
 	for _, l := range existing {
 		have[strings.ToLower(l)] = true
 	}
+	applied := make([]string, 0, len(labels))
+	var absent []string
 	for _, l := range labels {
-		if !have[strings.ToLower(l)] {
-			if err := a.createLabel(ctx, owner, repo, l); err != nil {
-				return err
-			}
+		if have[strings.ToLower(l)] {
+			applied = append(applied, l)
+		} else {
+			absent = append(absent, l)
 		}
 	}
-	if err := a.addIssueLabels(ctx, owner, repo, t.Number, labels); err != nil {
-		return err
+	var retErr error
+	if len(applied) > 0 {
+		if err := a.addIssueLabels(ctx, owner, repo, t.Number, applied); err != nil {
+			retErr = err
+		}
 	}
-	return nil
+	if len(absent) > 0 {
+		// The names that exist were still applied; the absent ones ride back for the outcome.
+		if retErr != nil {
+			return errors.Join(retErr, &absentLabelsError{names: absent})
+		}
+		return &absentLabelsError{names: absent}
+	}
+	return retErr
 }
 
+// splitRepo splits a "owner/name" target repository.
 func splitRepo(repo string) (owner, name string, err error) {
 	owner, name, ok := strings.Cut(strings.TrimSpace(repo), "/")
 	if !ok || owner == "" || name == "" {
 		return "", "", fmt.Errorf("target repo %q is not owner/name", repo)
 	}
 	return owner, name, nil
+}
+
+// issuePath builds the escaped issue-scoped API path for one repository's item.
+func issuePath(owner, repo string, number int64) string {
+	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/issues/" + strconv.FormatInt(number, 10)
+}
+
+// repoPath builds the escaped repository-scoped API path.
+func repoPath(owner, repo, leaf string) string {
+	return "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/" + leaf
 }
 
 // doJSON performs one forge call: method, path under the adapter's API root, and a JSON body
@@ -220,7 +289,7 @@ func (a *forgeAdapter) doJSON(ctx context.Context, method, path string, body any
 // read fails quietly (a user owner has no /orgs/…/labels, or the credential cannot read it):
 // the repo list alone is a correct, just narrower, answer.
 func (a *forgeAdapter) listLabels(ctx context.Context, owner, repo string) ([]string, error) {
-	if data, _, err := a.doJSON(ctx, http.MethodGet, "/orgs/"+owner+"/labels?limit=100&per_page=100", nil); err == nil {
+	if data, _, err := a.doJSON(ctx, http.MethodGet, "/orgs/"+url.PathEscape(owner)+"/labels?limit=100&per_page=100", nil); err == nil {
 		var rows []struct {
 			Name string `json:"name"`
 		}
@@ -247,7 +316,7 @@ func orgLabelNames(rows []struct {
 
 // listRepoLabels reads one repository's first label page.
 func (a *forgeAdapter) listRepoLabels(ctx context.Context, owner, repo string) ([]string, error) {
-	data, _, err := a.doJSON(ctx, http.MethodGet, "/repos/"+owner+"/"+repo+"/labels?limit=100&per_page=100", nil)
+	data, _, err := a.doJSON(ctx, http.MethodGet, repoPath(owner, repo, "labels")+"?limit=100&per_page=100", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -264,34 +333,10 @@ func (a *forgeAdapter) listRepoLabels(ctx context.Context, owner, repo string) (
 	return names, nil
 }
 
-// createLabel creates one label the repository does not have. An already-exists conflict — a
-// race with a sibling's create, or the forge's own spelling of it (GitHub answers 422; Gitea
-// answers 500 for a duplicate name and 422 only for an invalid color) — is decided by re-reading
-// the list: if the name is there now, this call owes nothing more, whatever status said so.
-func (a *forgeAdapter) createLabel(ctx context.Context, owner, repo, name string) error {
-	_, _, err := a.doJSON(ctx, http.MethodPost, "/repos/"+owner+"/"+repo+"/labels",
-		map[string]string{"name": name, "color": defaultLabelColor})
-	if err == nil {
-		return nil
-	}
-	// Already-exists, whatever the forge's spelling of it (GitHub answers 422; Gitea answers 500
-	// for a duplicate name and 422 only for an invalid color): re-read the list, and if the name
-	// is there now — a sibling's create won the race between the list and this call — the label
-	// exists, which is all this call owes.
-	if existing, lerr := a.listLabels(ctx, owner, repo); lerr == nil {
-		for _, l := range existing {
-			if strings.EqualFold(l, name) {
-				return nil
-			}
-		}
-	}
-	return err
-}
-
 // addIssueLabels adds the label set to the issue (or pull request — both forges treat a pull
 // request as an issue for label purposes).
 func (a *forgeAdapter) addIssueLabels(ctx context.Context, owner, repo string, number int64, labels []string) error {
-	_, _, err := a.doJSON(ctx, http.MethodPost, "/repos/"+owner+"/"+repo+"/issues/"+strconv.FormatInt(number, 10)+"/labels",
+	_, _, err := a.doJSON(ctx, http.MethodPost, issuePath(owner, repo, number)+"/labels",
 		map[string]any{"labels": labels})
 	return err
 }

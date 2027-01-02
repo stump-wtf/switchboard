@@ -48,7 +48,7 @@ Everything comes from the environment; `serve` takes no flags.
 | `SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS` | empty | Comma-separated origins (`https://gitea.example.com`, `https://api.github.com`) that a webhook's provider connection may point at, matched exactly — never by prefix. The [reconcile pass](#reconcile-pass) dials only an address inside this list. Empty admits any `https` origin. A malformed entry stops the service at startup. |
 | `SWITCHBOARD_RECONCILE_APPLY` | off | Turns the reconcile pass's writes on. Off, the pass is a dry run: it reads each provider, logs and counts every item it would re-drive, and writes nothing. Set to `1` only after you have read what the dry run reports. See [Reconcile pass](#reconcile-pass). |
 | `SWITCHBOARD_RECONCILE_INTERVAL` | `15m` | How often the reconcile pass runs, once at startup and then on this interval. Must be a positive duration. |
-| `SWITCHBOARD_DECIDERS` | empty | A JSON array of the instance's **deciders** — decision-model judges that [routing rules](#routing-rules-two-live-defects) can deliver to beside queues. A rule action `{"decider": "argus"}` routes matching deliveries to that decider; its runner asks the decider's provider (v1: `systemone`) and executes the decider's configured actions through its service adapters. Each entry: `name`, `provider` (default `systemone`), `endpoint` (default the provider's own), `threshold` (default `0.8`, the label probability floor), `max_state_len` (default `4000`), an ordered `actions` list, and a per-decider `credentials` map (adapter name → credential reference: `webhook`, the todo's own webhook's provider-read connection — the default — or `env:NAME`, a process environment variable). Actions are `label` (`labels_from` a question, optional `min_probability`), `needs_human`, `close`, `reopen` — each with an optional `when` guard over the decision (`"safe=false"`, `"kind=bug"`, `"kind!=story"`) — and `react`, a documented not-yet-implemented seam. Gitea acts as the `argus` bot, GitHub as `joestump-agent`. A malformed list, an unknown name, or an unset `env:` variable stops the service at startup. |
+| `SWITCHBOARD_DECIDERS` | empty | A JSON array of the instance's **deciders** — decision-model judges that [routing rules](#routing-rules-two-live-defects) can deliver to beside queues. A rule action `{"decider": "argus"}` routes matching deliveries to that decider; its runner asks the decider's decision provider (v1: `systemone`) and executes the decider's configured actions through its service adapters. See [Deciders](#deciders) for the schema — every action names its `provider` explicitly, and every provider an action names needs an entry in the decider's `credentials` map (a WRITE credential, `env:NAME`; the webhook's read-only provider token is refused). A malformed list, an unknown name, or an unset `env:` variable stops the service at startup. |
 | `SWITCHBOARD_NOTIFY_HOOK_MAX` | `5` | Per-endpoint ceiling on outbound notify hooks. `0` turns notify hooks off. Notify hooks also require `SWITCHBOARD_SECRET_ENCRYPTION_KEY`: without it, no hook can be created, because a hook secret is never stored in plaintext. |
 | `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks may target despite the private-address rule. Off by default. Until `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` is set, A2A peer card fetches fall back to this list. **Read the warning below before setting it.** |
 | `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` | empty | Comma-separated CIDRs that A2A peer Agent Card fetches (registration and refresh) and the card's work URL may target despite the private-address rule. Off by default. Empty falls back to `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS`, so a deployment that set only the notify-hook list before peers existed keeps working; **the same warning applies**. |
@@ -495,12 +495,14 @@ Off by default. A **decider** is a decision-model judge a webhook's routing rule
 beside a queue: an action like `{"decider": "argus"}` routes every matching delivery to the decider
 named `argus`, using the same rules engine, delivery storage, idempotency, retry and replay as any
 other route — nothing about the intake path changes, and nothing is enriched unless a rule routes
-it there.
+it there. Unlike a queue route, a decider route mints exactly ONE todo, on the webhook's owner
+endpoint (no fan-out), so a delivery with many delivery targets is judged once, not N times.
 
 The decider list lives in `SWITCHBOARD_DECIDERS`, a JSON array. Each decider names a decision
 provider (v1: `systemone`, at its default endpoint or the one you set), a probability floor for
-labels (`threshold`, 0.8 by default), a state bound, an ordered list of **actions** — what the
-decision's answers should do — and a per-decider **credentials** map:
+labels (`threshold`, 0.8 by default), a state bound in **bytes** (`max_state_len`, 4000 by
+default), an ordered list of **actions** — what the decision's answers should do, each naming its
+own `provider` — and a per-decider **credentials** map:
 
 ```json
 [{"name":"argus",
@@ -509,38 +511,50 @@ decision's answers should do — and a per-decider **credentials** map:
   "threshold":0.8,
   "max_state_len":4000,
   "actions":[
-    {"type":"label","labels_from":"kind"},
-    {"type":"label","labels_from":"size","min_probability":0.9},
-    {"type":"needs_human","when":"safe=false"},
-    {"type":"close","when":"safe=false"}
+    {"type":"label","provider":"gitea","labels_from":"kind"},
+    {"type":"label","provider":"gitea","labels_from":"size","min_probability":0.9},
+    {"type":"needs_human","provider":"gitea","when":"safe=false"},
+    {"type":"close","provider":"gitea","when":"safe=false"}
   ],
-  "credentials":{"gitea":"webhook","github":"env:ARGUS_GITHUB_TOKEN"}}]
+  "credentials":{"gitea":"env:ARGUS_GITEA_TOKEN"}}]
 ```
 
 A routed delivery mints one todo on the decider's reserved queue; the runner claims it, asks the
 provider four questions about the item (kind, size, risk, and whether a human should look), and
-executes the actions in order — `kind/…`, `size/…` and `risk/…` labels at the probability floor,
-`stage/needs-human` and (if you configure it) `close` when `safe=false` — recording what each
-action did on the todo's result, so replay and whatever drains the queue read the outcome off the
-row. One action failing never skips the others.
+executes the actions in order, recording what each action did on the todo's result, so replay and
+whatever drains the queue read the outcome off the row. One action failing never skips the others.
 
-The label and state writes happen as the identity the decider's credential authenticates: the
-`argus` bot on Gitea, `joestump-agent` on GitHub. **Credentials are per-decider** — the `credentials`
-map names, per service adapter, the reference the adapter authenticates through, resolved the way
-switchboard resolves every other secret (never a literal in the configuration): `webhook`, the
-delivery's own webhook's provider-read connection (the default), or `env:NAME`, an environment
-variable read at startup. Two deciders can drive the same adapter with different credentials. Note
-that the provider-read connection's token is documented as a read credential (it exists for the
-reconcile pass): a decider writing labels and issue state through the `webhook` reference needs
-that token provisioned with write scope for label and issue-state writes, or its own `env:`
-credential with it. An adapter never comments or retitles; `react` (emoji) is a documented seam
-no v1 adapter implements, and a decider whose `env:` variable is unset stops the service at
-startup.
+**Every action names its `provider` explicitly** — the service the action acts on is a property of
+the action, not of the delivery's source, so one judgment (one delivery → one decision) can act
+across multiple providers: a label on Gitea and the same label on GitHub from one decision. A
+provider with no adapter for the delivery (a `jira` action on a forge delivery, with no ticket to
+act on) is *skipped with a reason naming why* — it does not fail the delivery. Each provider an
+action names **must** appear in the decider's `credentials` map, or the configuration is refused
+at startup.
 
-The label vocabulary is the org's own taxonomy, not a parallel one: the kind answers are the
-unprefixed kind labels (`bug`, `feature`, `toil`, `story`), `size/S|M|L|XL` and `risk/low|med|high`
-carry their prefixes, and `stage/needs-human` is the human-must-look label. An answer outside the
-vocabulary is a recorded skip, never a minted label.
+Action types: `label` (`labels_from` a question, gated on the decider's `threshold` or the action's
+own `min_probability`), `needs_human` (the `stage/needs-human` label), `close`, `reopen` — each
+with an optional `when` guard over the decision (`"safe=false"`, `"kind=bug"`, `"kind!=story"`) —
+and `react` (emoji), a documented not-yet-implemented seam. On the forges, Gitea acts as the
+`argus` bot and GitHub as `joestump-agent`.
+
+**Labels are never created.** The label vocabulary is the org's own taxonomy: the kind answers are
+the unprefixed kind labels (`bug`, `feature`, `toil`, `story` — `docs` is a flag in this taxonomy,
+not a kind, so it is not a kind answer), `size/S|M|L|XL` and `risk/low|med|high` carry their
+prefixes, and `stage/needs-human` is the human-must-look label. The adapter lists the repository's
+(and, on a Gitea organization, the organization's) labels first and applies only labels that
+exist; a label the repository does not carry is recorded on the todo as `label(s) absent: …` —
+no gray duplicates are ever minted. An answer outside the vocabulary is a recorded skip.
+
+**Credentials are per-decider and write-side.** The `credentials` map names, per provider, the
+credential that provider's adapter authenticates with, resolved the way switchboard resolves every
+other secret — never a literal in the configuration: `env:NAME`, an environment variable read at
+startup (the `argus` bot's Gitea PAT with label scope, a `joestump-agent` fine-grained GitHub
+token with issues write). Two deciders can drive the same provider with different credentials.
+The webhook's provider-read token is a READ credential (it exists for the reconcile pass) and is
+refused here — a decider that writes runs on its own write credential. The forge *address* still
+comes from the delivery's webhook's provider connection, so the webhook needs one configured.
+An adapter never comments or retitles.
 
 A decision call that fails fails the todo and the store's bounded retry re-runs it — the runner
 listens on requeues exactly as the agent relay does, and the actions are idempotent (adding a

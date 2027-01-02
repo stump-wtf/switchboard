@@ -17,19 +17,21 @@
 //   - A ServiceAdapter executes the declarative actions a decision's config lists — label,
 //     needs_human (a label), close, reopen; react (emoji) is a documented, unimplemented seam so
 //     a reaction adapter later changes nothing here. v1 ships the forge adapters: Gitea (acting
-//     as the `argus` bot) and GitHub (acting as `joestump-agent`), chosen by the delivery's
-//     source and instantiated with the decider's own credential — PER-DECIDER credentials, the
-//     credential an adapter authenticates with, resolved the way switchboard resolves every
-//     secret (the todo's webhook's sealed provider-read connection, or a process environment
-//     variable), never a literal in configuration.
+//     as the `argus` bot) and GitHub (acting as `joestump-agent`). Each ACTION names the service
+//     it acts on explicitly (the JSON "provider"), so one judgment can act across multiple
+//     providers, and the adapter runs with the decider's own PER-DECIDER WRITE credential — an
+//     environment variable read at startup, never a literal in configuration and never the
+//     webhook's read-only provider token (ADR-0063 keeps that one for reads). The forge ADDRESS
+//     still comes from the delivery's webhook's provider-read connection — where the item lives.
 //
 // Label-only in v1's default posture, plus the close/reopen a decider config may name explicitly:
 // an adapter never comments or retitles, whatever a decision or a payload asks, and react is
 // refused rather than half-implemented.
 //
 // Governing: ADR-0060 (one trigger, many wakes — this branches at the same ready hook), ADR-0052
-// (the per-webhook connection a webhook-referenced credential opens), ADR-0025 (producer-supplied
-// text is untrusted: the decision state classifies, it never authorizes anything).
+// (the per-webhook connection whose address the adapters dial), ADR-0063 (the provider
+// credential's read remit — a decider writes on its own write credential), ADR-0025
+// (producer-supplied text is untrusted: the decision state classifies, it never authorizes).
 package decision
 
 import (
@@ -54,21 +56,20 @@ const (
 	AdapterGitHub = "github"
 )
 
-// Credential references. A decider's credentials map names, per service adapter, the credential
-// that adapter authenticates with; the reference — never a literal — is resolved the way
-// switchboard resolves every other secret:
+// Credential references. A decider's credentials map names, per service, the WRITE credential
+// that service's adapter authenticates with when it acts; the reference — never a literal — is
+// resolved the way switchboard resolves every other secret. v1 understands one:
 //
-//   - CredentialWebhook: the todo's own webhook's provider-read connection
-//     (store.ProviderReadConnection) — the sealed, operator-provisioned credential the reconcile
-//     pass and the dependency reads already dial (ADR-0052). The default when a decider's map
-//     names nothing for an adapter.
 //   - CredentialEnvPrefix + "NAME": a process environment variable, read once at startup — the
 //     same channel every other switchboard secret arrives through, never a value in
-//     configuration.
-const (
-	CredentialWebhook   = "webhook"
-	CredentialEnvPrefix = "env:"
-)
+//     configuration. The argus bot's Gitea PAT with label scope and a joestump-agent fine-grained
+//     GitHub token with issues write both arrive this way.
+//
+// The webhook provider-read token is deliberately NOT a decider credential: it is a READ
+// credential (ADR-0063, #614) that exists for the reconcile pass, and a decider that writes
+// (labels, issue state) runs on its own write credential — refused at configuration time if it
+// tries to name the read one.
+const CredentialEnvPrefix = "env:"
 
 // DefaultDecideTimeout bounds one decision call: the runner works on a staging worker, but a
 // hung endpoint must not hold the worker or its claim indefinitely.

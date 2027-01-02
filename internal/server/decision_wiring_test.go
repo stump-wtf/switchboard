@@ -56,6 +56,7 @@ func (s *wiringDecisionStore) ProviderReadConnection(ctx context.Context, webhoo
 }
 
 func TestStartDecidersWiring(t *testing.T) {
+	t.Setenv("SWITCHBOARD_WIRING_TEST_TOKEN", "t")
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -75,7 +76,10 @@ func TestStartDecidersWiring(t *testing.T) {
 	on.Deciders = []decision.DeciderConfig{{
 		Name:     "argus",
 		Provider: "systemone",
-		Actions:  []decision.DeciderActionConfig{{Type: "needs_human", When: "safe=false"}},
+		Actions:  []decision.DeciderActionConfig{{Type: "needs_human", Service: "gitea", When: "safe=false"}},
+		Credentials: map[string]string{
+			"gitea": "env:SWITCHBOARD_WIRING_TEST_TOKEN", // the decider's own write credential
+		},
 	}}
 	r := startDeciders(ctx, on, st, log)
 	if r == nil {
@@ -96,9 +100,10 @@ func TestStartDecidersWiring(t *testing.T) {
 	// resolve still runs.
 	mixed := config.Config{}
 	mixed.Deciders = []decision.DeciderConfig{
-		{Name: "broken", Actions: []decision.DeciderActionConfig{{Type: "needs_human"}},
+		{Name: "broken", Actions: []decision.DeciderActionConfig{{Type: "needs_human", Service: "gitea"}},
 			Credentials: map[string]string{"gitea": "env:SWITCHBOARD_NOT_SET_FOR_THIS_TEST"}},
-		{Name: "argus", Actions: []decision.DeciderActionConfig{{Type: "needs_human"}}},
+		{Name: "argus", Actions: []decision.DeciderActionConfig{{Type: "needs_human", Service: "gitea"}},
+			Credentials: map[string]string{"gitea": "env:SWITCHBOARD_WIRING_TEST_TOKEN"}},
 	}
 	st2 := &wiringDecisionStore{}
 	if r := startDeciders(ctx, mixed, st2, log); r == nil {

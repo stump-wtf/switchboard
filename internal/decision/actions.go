@@ -11,6 +11,7 @@ package decision
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -53,12 +54,17 @@ type DeciderConfig struct {
 	Credentials map[string]string     `json:"credentials,omitempty"`
 }
 
-// DeciderActionConfig is one ordered action with its own guard. When is the guard string
-// ("safe=false", "kind=bug", "kind!=story"): a predicate over the decision's answers. A guard is
-// evaluated against the answer for the question it names; a missing answer fails the guard.
-// MinProbability overrides the decider's threshold for this action's label floor.
+// DeciderActionConfig is one ordered action with its own guard. Provider is the service the
+// action acts on — named explicitly, never inferred from the delivery's source, so one judgment
+// can act across multiple providers. When is the guard string ("safe=false", "kind=bug",
+// "kind!=story"): a predicate over the decision's answers. A guard is evaluated against the
+// answer for the question it names; a missing answer fails the guard. MinProbability overrides
+// the decider's threshold for this action's label floor.
 type DeciderActionConfig struct {
-	Type           string  `json:"type"`
+	Type string `json:"type"`
+	// Service is the service this action acts on (the JSON "provider"): "gitea", "github", a
+	// future "jira". Named explicitly per action, never inferred from the delivery's source.
+	Service        string  `json:"provider"`
 	LabelsFrom     string  `json:"labels_from,omitempty"`
 	When           string  `json:"when,omitempty"`
 	MinProbability float64 `json:"min_probability,omitempty"`
@@ -96,8 +102,8 @@ func ValidateDeciders(cfgs []DeciderConfig, env func(string) string) error {
 		if _, err := NewProvider(provider, endpoint, nil); err != nil {
 			return fmt.Errorf("decider %q: %w", name, err)
 		}
-		if c.Threshold < 0 || c.Threshold > 1 {
-			return fmt.Errorf("decider %q: threshold %v must be a probability in [0, 1]", name, c.Threshold)
+		if c.Threshold < 0 || c.Threshold > 1 || math.IsNaN(c.Threshold) || math.IsInf(c.Threshold, 0) {
+			return fmt.Errorf("decider %q: threshold %v must be a (finite) probability in [0, 1]", name, c.Threshold)
 		}
 		if c.MaxStateLen < 0 {
 			return fmt.Errorf("decider %q: max_state_len must be positive", name)
@@ -109,14 +115,17 @@ func ValidateDeciders(cfgs []DeciderConfig, env func(string) string) error {
 			if err := validateAction(a); err != nil {
 				return fmt.Errorf("decider %q action %d: %w", name, i, err)
 			}
-		}
-		for adapter, ref := range c.Credentials {
-			if !KnownAdapter(adapter) {
-				return fmt.Errorf("decider %q: credentials names adapter %q, which switchboard does not know (v1: %s, %s)",
-					name, adapter, AdapterGitea, AdapterGitHub)
+			// Fail closed: an action runs on the credential its service is named with, so a
+			// service with no credentials entry refuses the whole configuration at startup
+			// rather than running a judge that cannot act.
+			if _, ok := c.Credentials[a.Service]; !ok {
+				return fmt.Errorf("decider %q action %d: service %q has no entry in this decider's credentials map",
+					name, i, a.Service)
 			}
+		}
+		for service, ref := range c.Credentials {
 			if err := validateCredentialRef(ref, env); err != nil {
-				return fmt.Errorf("decider %q: credentials[%s]: %w", name, adapter, err)
+				return fmt.Errorf("decider %q: credentials[%s]: %w", name, service, err)
 			}
 		}
 	}
@@ -147,8 +156,12 @@ func validateAction(a DeciderActionConfig) error {
 
 func validateCredentialRef(ref string, env func(string) string) error {
 	switch {
-	case ref == "" || ref == CredentialWebhook:
-		return nil
+	case ref == "" || ref == "webhook":
+		// The webhook provider-read token is a READ credential (ADR-0063, #614): it exists for
+		// the reconcile pass. A decider writes with its own credential, and refusing the read
+		// token here is what keeps that boundary honest.
+		return fmt.Errorf("%q is the webhook's read-only provider credential; a decider needs a write credential (v1: %sNAME)",
+			ref, CredentialEnvPrefix)
 	case strings.HasPrefix(ref, CredentialEnvPrefix):
 		name := strings.TrimPrefix(ref, CredentialEnvPrefix)
 		if name == "" {
@@ -161,8 +174,8 @@ func validateCredentialRef(ref string, env func(string) string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("credential reference %q is not one switchboard understands (v1: %q, or %sNAME)",
-		ref, CredentialWebhook, CredentialEnvPrefix)
+	return fmt.Errorf("credential reference %q is not one switchboard understands (v1: %sNAME, a process environment variable)",
+		ref, CredentialEnvPrefix)
 }
 
 // Guard is a parsed "when" predicate: the answer to Question must equal (or, negated, not equal)
@@ -305,7 +318,10 @@ func BuildDecider(c DeciderConfig, env func(string) string) (Spec, error) {
 // actionOutcomes is what one configured action produced on one decision, recorded on the todo's
 // result so replay shows what each action did.
 type actionOutcome struct {
-	Type    string `json:"type"`
+	Type string `json:"type"`
+	// Service is the service this action named (the JSON "provider") — which forge or service the
+	// outcome is about, now that one judgment can act across several.
+	Service string `json:"provider,omitempty"`
 	Outcome string `json:"outcome"` // "applied", "skipped: …", or "error: …"
 }
 

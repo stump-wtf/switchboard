@@ -16,14 +16,15 @@ package decision
 //     runs whatever the earlier ones did, and the row explains each one. Only when every action
 //     errored does the completion carry the failure summary.
 //
-// Per-decider credentials: the adapter a delivery's source selects is built with the credential
-// the decider named for that adapter — the todo's own webhook's provider-read connection for the
-// "webhook" reference (per delivery), or a startup-resolved environment token for "env:NAME" —
-// never a literal in configuration. Two deciders driving the same adapter type with different
-// credentials is the point.
+// Per-decider WRITE credentials: each action's service is handed the credential the decider named
+// for it — an environment token resolved at startup, never a literal in configuration and never
+// the webhook's read-only provider token. Two deciders driving the same service with different
+// credentials is the point. The forge ADDRESS the adapter dials still comes from the delivery's
+// webhook's provider-read connection, because that is where the item lives.
 //
 // Governing: ADR-0060 (one trigger, many wakes), ADR-0007 (claim/lease/retry — the store's own
-// machinery is the retry policy), ADR-0052 (the per-webhook connection a webhook reference opens),
+// machinery is the retry policy), ADR-0052 (the per-webhook connection whose address the adapters
+// dial), ADR-0063 (the read credential's remit — writes run on the decider's own credential),
 // ADR-0025 (the state is untrusted text; it classifies only).
 
 import (
@@ -66,8 +67,6 @@ type todoResult struct {
 	Type     string            `json:"type"`
 	Decider  string            `json:"decider"`
 	Provider string            `json:"provider"`
-	Adapter  string            `json:"adapter,omitempty"`
-	Identity string            `json:"identity,omitempty"`
 	Forge    string            `json:"forge,omitempty"`
 	Repo     string            `json:"repo,omitempty"`
 	Number   int64             `json:"number,omitempty"`
@@ -297,11 +296,12 @@ func (r *Runner) decide(t store.Todo) {
 		return
 	}
 
-	// The credential: the decider's own, per adapter. The forge ADDRESS always comes from the
-	// todo's webhook's provider connection (where the item lives); the token is the connection's
-	// for a "webhook" reference — per delivery — or the decider's startup-resolved environment
-	// token for an "env:NAME" reference. An unconfigured connection is recorded, not retried: it
-	// is a configuration state, and the answers are already on the row.
+	// The forge ADDRESS comes from the todo's webhook's provider-read connection — it is where
+	// the item the decision classified lives. The credentials are the decider's own, WRITE-SIDE
+	// ones: the read connection's token is never used to act (ADR-0063 keeps it a read
+	// credential), so each action's service is handed the credential the decider named for it.
+	// An unconfigured connection is recorded, not retried: it is a configuration state, and the
+	// answers are already on the row.
 	wh := webhookID(t)
 	conn, cerr := r.opts.Store.ProviderReadConnection(ctx, wh)
 	if cerr != nil || conn.State != store.ProviderConnectionReady || conn.BaseURL == "" {
@@ -313,44 +313,44 @@ func (r *Runner) decide(t store.Todo) {
 		return
 	}
 
-	factory, ok := r.opts.Factories[target.Forge]
-	if !ok {
-		res.Error = "no service adapter for source " + target.Forge
-		r.close(t, r.opts.Store.CompleteTodo, res)
-		return
-	}
-	cred := spec.Credentials[target.Forge]
-	if cred.Ref == "" || cred.Ref == CredentialWebhook {
-		cred.Token = conn.Token
-	}
-	acting, aerr := factory(conn.BaseURL, cred.Token)
-	if aerr != nil {
-		res.Error = "service adapter not built: " + aerr.Error()
-		r.close(t, r.opts.Store.CompleteTodo, res)
-		return
-	}
-	res.Adapter, res.Identity = acting.Name(), acting.Identity()
+	// Resolve and apply every configured action, INDEPENDENTLY: one failing never skips the
+	// others. Each action names its own SERVICE, so the adapter is selected per action — one
+	// judgment can act across multiple providers (label on Gitea AND GitHub, flag in JIRA from
+	// the same decision). A service with no adapter, or one whose forge address this delivery
+	// cannot name, is SKIPPED WITH A REASON on that action alone: it does not fail the delivery
+	// (a jira action on a forge delivery has no ticket to act on, and that is an answer, not an
+	// error).
+	//
 	// The repository acted on is the PAYLOAD's repository.full_name — where the item the decision
 	// classified lives. The connection's provider_repo is the reconcile read's target, not a
 	// statement about which repository this delivery names; overriding it would move the actions
 	// to a different item wherever the two differ.
-
-	// Resolve and apply every configured action, INDEPENDENTLY: one failing never skips the
-	// others. Actions run in the order the decider configured them, each through the adapter on
-	// its own, so a forge refusal of one (a label the credential cannot create, a close on an
-	// already-closed item) is recorded on that action alone and the rest still run.
 	var (
 		failed  bool
 		outcome []actionOutcome
 	)
 	for _, a := range spec.Actions {
 		acts, out := spec.resolve(a, answers)
+		out.Service = a.Config.Service
 		if len(acts) > 0 {
+			acting, reason, ok := r.adapterFor(ctx, spec, a.Config.Service, target, conn)
+			if !ok {
+				out.Outcome = "skipped: " + reason
+				outcome = append(outcome, out)
+				continue
+			}
 			if err := acting.Apply(ctx, *target, acts); err != nil {
-				out.Outcome = "error: " + err.Error()
-				failed = true
+				if absent, isAbsent := absentLabels(err); isAbsent {
+					// A label the repository does not carry is a skip with the name, not an
+					// error: the taxonomy is curated on the forge, and the decider never mints
+					// gray duplicates of what it cannot find.
+					out.Outcome = "skipped: " + absent
+				} else {
+					out.Outcome = "error: " + err.Error()
+					failed = true
+				}
 				r.log.Error("decider: action failed; the remaining actions still run",
-					"todo", t.ID, "decider", spec.Name, "action", out.Type, "forge", target.Forge, "repo", target.Repo, "err", err)
+					"todo", t.ID, "decider", spec.Name, "action", out.Type, "service", a.Config.Service, "repo", target.Repo, "err", err)
 			}
 		}
 		outcome = append(outcome, out)
@@ -392,4 +392,35 @@ func (r *Runner) close(t store.Todo, transition func(context.Context, string, st
 	if _, err := transition(ctx, t.EndpointID, t.ID, Claimant, raw); err != nil {
 		r.log.Error("decider: close todo", "todo", t.ID, "err", err)
 	}
+}
+
+// adapterFor builds the adapter one action's service runs through. The service is the action's
+// own declaration, never the delivery's source; the credential is the decider's write-side one
+// for that service; the forge ADDRESS is the delivery's webhook connection when the service is
+// the forge the item lives on — a service whose address this delivery cannot name (an action on
+// a forge the webhook has no connection for) returns a skip reason, not an error, so a cross-
+// provider action list degrades per action instead of failing the delivery.
+func (r *Runner) adapterFor(ctx context.Context, spec Spec, service string, target *Target, conn store.ProviderConnection) (ServiceAdapter, string, bool) {
+	factory, ok := r.opts.Factories[service]
+	if !ok {
+		return nil, "no service adapter for " + service, false
+	}
+	if service != target.Forge {
+		// The target's forge address is the one this delivery's webhook connection names; an
+		// action on a different service has no address to act through here. Skipped with the
+		// reason, exactly like a provider with no adapter.
+		return nil, "service " + service + " does not match the delivery's forge " + target.Forge + ", and no address is configured for it", false
+	}
+	cred, ok := spec.Credentials[service]
+	if !ok || cred.Token == "" {
+		// Validation refuses a decider whose action names a service with no credential, so this
+		// is the env-var-unset-at-wiring case: loud in the log, a skip on the row.
+		r.log.Error("decider: no write credential for a configured action's service", "decider", spec.Name, "service", service)
+		return nil, "no write credential for " + service, false
+	}
+	acting, err := factory(conn.BaseURL, cred.Token)
+	if err != nil {
+		return nil, "service adapter not built: " + err.Error(), false
+	}
+	return acting, "", true
 }

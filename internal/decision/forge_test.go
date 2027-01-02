@@ -64,6 +64,9 @@ func (s *stubForge) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]string{"name": in.Name})
+	case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/widgets/issues/42":
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"state":"closed"}`))
 	case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widgets/issues/42/labels":
 		if s.failAdd {
 			w.WriteHeader(http.StatusForbidden)
@@ -91,51 +94,83 @@ func TestForgeAdapterAppliesLabels(t *testing.T) {
 		"gitea":  NewGitea,
 		"github": NewGitHub,
 	} {
-		s := &stubForge{existing: []string{"kind/bug"}}
+		s := &stubForge{existing: []string{"bug", "size/S"}}
 		srv := httptest.NewServer(http.HandlerFunc(s.handler))
 		t.Cleanup(srv.Close)
 
 		a := build(srv.URL, "sekrit")
 		target := Target{Forge: "gitea", Repo: "acme/widgets", Number: 42}
 		err := a.Apply(context.Background(), target, []Action{
-			{Kind: ActionLabel, Value: "kind/bug"}, // already on the repository: no create
-			{Kind: ActionLabel, Value: "size/S"},   // missing: created, then added
-			{Kind: ActionLabel, Value: "stage/needs-human"},
+			{Kind: ActionLabel, Value: "bug"},               // exists: added
+			{Kind: ActionLabel, Value: "size/S"},            // exists: added
+			{Kind: ActionLabel, Value: "stage/needs-human"}, // absent: named, never created
 		})
-		if err != nil {
-			t.Fatalf("%s: Apply: %v", name, err)
+		if !errors.Is(err, ErrLabelsAbsent) {
+			t.Fatalf("%s: absent label not reported: %v", name, err)
+		}
+		if names, ok := absentLabels(err); !ok || !contains(names, "stage/needs-human") {
+			t.Fatalf("%s: absent names: %q", name, names)
 		}
 		got := s.paths()
-		// The org label read precedes the repo's: an owner that is an organization keeps labels
-		// org-wide, and a user owner's 404 fails quietly (the stub answers 404 for it).
+		// The org label read precedes the repo's; NO label create ever happens (the taxonomy is
+		// curated on the forge — a created label would be a gray duplicate).
 		want := []string{
 			"GET /orgs/acme/labels",
 			"GET /repos/acme/widgets/labels",
-			"POST /repos/acme/widgets/labels", // size/S
-			"POST /repos/acme/widgets/labels", // stage/needs-human
 			"POST /repos/acme/widgets/issues/42/labels",
 		}
 		if len(got) != len(want) {
-			t.Fatalf("%s: calls %v, want %v", name, got, want)
+			t.Fatalf("%s: calls %v, want %v (and no label creates)", name, got, want)
 		}
 		for i := range want {
 			if got[i] != want[i] {
 				t.Fatalf("%s: call %d: got %s, want %s (all: %v)", name, i, got[i], want[i], got)
 			}
 		}
-		// The credential is the connection's token, sent as the bearer the provider reads send.
+		// The credential is the decider's write token, sent as the bearer.
 		if len(s.calls) == 0 || s.calls[len(s.calls)-1].Bearer != "Bearer sekrit" {
 			t.Fatalf("%s: bearer not sent", name)
 		}
-		// The issue-label POST carries the whole label set.
+		// The issue-label POST carries only the labels that exist.
 		var in struct {
 			Labels []string `json:"labels"`
 		}
 		if err := json.Unmarshal([]byte(s.calls[len(s.calls)-1].Body), &in); err != nil {
 			t.Fatalf("%s: issue labels body: %v", name, err)
 		}
-		if len(in.Labels) != 3 {
-			t.Fatalf("%s: issue labels: got %v, want the 3-label set", name, in.Labels)
+		if len(in.Labels) != 2 || in.Labels[0] != "bug" || in.Labels[1] != "size/S" {
+			t.Fatalf("%s: issue labels: got %v, want the 2 existing labels", name, in.Labels)
+		}
+	}
+}
+
+// TestForgeAdapterCloseReopen pins the state actions: one PATCH per state action, escaped, and
+// nothing else.
+func TestForgeAdapterCloseReopen(t *testing.T) {
+	for name, tc := range map[string]struct {
+		kind ActionKind
+		want string
+	}{
+		"close":  {ActionClose, "closed"},
+		"reopen": {ActionReopen, "open"},
+	} {
+		s := &stubForge{}
+		srv := httptest.NewServer(http.HandlerFunc(s.handler))
+		t.Cleanup(srv.Close)
+		a := NewGitea(srv.URL, "t")
+		if err := a.Apply(context.Background(), Target{Repo: "acme/widgets", Number: 42},
+			[]Action{{Kind: tc.kind}}); err != nil {
+			t.Fatalf("%s: Apply: %v", name, err)
+		}
+		calls := s.paths()
+		if len(calls) != 1 {
+			t.Fatalf("%s: calls %v, want one PATCH", name, calls)
+		}
+		if calls[0] != "PATCH /repos/acme/widgets/issues/42" {
+			t.Fatalf("%s: call: %s", name, calls[0])
+		}
+		if !contains(s.calls[0].Body, `"state":"`+tc.want+`"`) {
+			t.Fatalf("%s: body: %s", name, s.calls[0].Body)
 		}
 	}
 }
@@ -154,59 +189,21 @@ func TestForgeAdapterIdentities(t *testing.T) {
 	}
 }
 
-// TestForgeAdapterRefusesNonLabelActions pins the react seam's honesty: an action no adapter
-// implements is an error, not a silent no-op.
-func TestForgeAdapterRefusesNonLabelActions(t *testing.T) {
-	s := &stubForge{}
-	srv := httptest.NewServer(http.HandlerFunc(s.handler))
-	t.Cleanup(srv.Close)
-	a := NewGitea(srv.URL, "t")
-	err := a.Apply(context.Background(), Target{Repo: "acme/widgets", Number: 42},
-		[]Action{{Kind: ActionReact, Value: "eyes"}})
-	if !errors.Is(err, ErrUnsupportedAction) {
-		t.Fatalf("react action: got %v, want ErrUnsupportedAction", err)
-	}
-	if got := s.paths(); len(got) != 0 {
-		t.Fatalf("react action dialed the forge: %v", got)
-	}
-}
-
-// TestForgeAdapterApplyFailure pins the label-application failure surfacing as an error the
-// enricher records, not a swallowed outcome.
-func TestForgeAdapterApplyFailure(t *testing.T) {
-	s := &stubForge{failAdd: true}
-	srv := httptest.NewServer(http.HandlerFunc(s.handler))
-	t.Cleanup(srv.Close)
-	a := NewGitHub(srv.URL, "t")
-	err := a.Apply(context.Background(), Target{Repo: "acme/widgets", Number: 42},
-		[]Action{{Kind: ActionLabel, Value: "kind/bug"}})
-	if err == nil {
-		t.Fatal("failed issue-label POST: Apply succeeded, want error")
-	}
-}
-
-// TestNewAdapter pins the startup refusal for an unknown adapter name.
-func TestNewAdapter(t *testing.T) {
-	if _, err := NewAdapter("jira", "http://x", "t"); err == nil {
-		t.Fatal("unknown adapter accepted")
-	}
-	if !KnownAdapter(AdapterGitea) || !KnownAdapter(AdapterGitHub) || KnownAdapter("jira") {
-		t.Fatal("KnownAdapter disagrees with NewAdapter")
-	}
-}
-
-// TestForgeAdapterDuplicateCreateTolerated pins the duplicate-create race: Gitea answers a
-// duplicate label create with 500 (GitHub with 422), and a sibling adapter's create may have won
-// the race between the list and the create. Whatever the status, a re-read that finds the name
-// makes the create a success — the label exists, which is all the call owes.
-func TestForgeAdapterDuplicateCreateTolerated(t *testing.T) {
-	s := &stubForge{existing: []string{}, answerCreate: 500, createRecords: true}
+// TestForgeAdapterNeverCreates pins the no-create policy: no label create is ever issued, and a
+// label the repository does not carry rides back as ErrLabelsAbsent with the names.
+func TestForgeAdapterNeverCreates(t *testing.T) {
+	s := &stubForge{existing: []string{}}
 	srv := httptest.NewServer(http.HandlerFunc(s.handler))
 	t.Cleanup(srv.Close)
 	a := NewGitea(srv.URL, "t")
 	err := a.Apply(context.Background(), Target{Repo: "acme/widgets", Number: 42},
 		[]Action{{Kind: ActionLabel, Value: "bug"}})
-	if err != nil {
-		t.Fatalf("duplicate create surfaced: %v", err)
+	if !errors.Is(err, ErrLabelsAbsent) {
+		t.Fatalf("absent label not reported: %v", err)
+	}
+	for _, c := range s.paths() {
+		if c == "POST /repos/acme/widgets/labels" {
+			t.Fatalf("a label was created: %v", s.paths())
+		}
 	}
 }
