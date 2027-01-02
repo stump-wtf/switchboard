@@ -19,11 +19,6 @@ import (
 	"github.com/stump-wtf/switchboard/internal/store"
 )
 
-// Enrichable actions: the forge events a decision run is worth. A relabeled or closed issue needs
-// no fresh classification; a comment is not the item itself; an opened or edited item is the
-// moment the state a decision sees exists.
-var enrichableActions = map[string]bool{"opened": true, "edited": true}
-
 // forgeIssue is the payload slice the filter reads: the fields both Gitea and GitHub put on an
 // issues/pull_request delivery. Everything else in the body is ignored.
 type forgeIssue struct {
@@ -67,18 +62,14 @@ func ForgeSource(source string) bool {
 	return source == AdapterGitea || source == AdapterGitHub
 }
 
-// TargetFromTodo parses a todo into the target the pipeline acts on, or nil when the todo is not
-// eligible: not a forge source, a payload that names no item, or an action the enrichment does
-// not cover. A nil target means the todo passes through untouched.
+// TargetFromTodo parses a todo into the target the pipeline acts on, or nil when the payload names
+// no forge item: not a forge source, or no issue or pull request with a repository and number.
 func TargetFromTodo(t store.Todo) *Target {
 	if !ForgeSource(t.Source) {
 		return nil
 	}
 	var p forgeIssue
 	if err := json.Unmarshal(t.Payload, &p); err != nil {
-		return nil
-	}
-	if !enrichableActions[strings.ToLower(strings.TrimSpace(p.Action))] {
 		return nil
 	}
 	item, event := p.Issue, "issues"

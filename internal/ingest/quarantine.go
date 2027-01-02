@@ -95,7 +95,7 @@ func (i *Ingest) ReleaseQuarantined(ctx context.Context, ownerHumanID, todoID, b
 	}
 	_ = json.Unmarshal(ev.Headers, &in.Headers)
 	g := routing.Grant{TargetQueue: rt.TargetQueue, Queues: rt.WebhookQueues, Endpoints: targets, EndpointQueues: scopes,
-		Tenant: rt.OwnerHumanID}
+		Tenant: rt.OwnerHumanID, Deciders: i.deciders}
 
 	var d routing.Decision
 	if queue != "" {

@@ -80,6 +80,9 @@ type Ingest struct {
 	tolerance time.Duration
 	now       func() time.Time
 	devLogin  bool
+	// deciders is the instance's configured decider names, forwarded into every routing grant
+	// (Config.Deciders): a rule's {"decider":"…"} action is granted only against these.
+	deciders []string
 	// instrument observes in-flight deliveries for the board's ephemeral received lane
 	// (instrument.go). Nil = no observation. Governing: SPEC-0015 REQ "Patch Panel Board".
 	instrument Instrument
@@ -102,6 +105,10 @@ type Ingest struct {
 // own owner, secret and target queue.
 type Config struct {
 	DevLogin bool
+	// Deciders is the instance's configured decider names, forwarded into every routing grant so
+	// a rule's {"decider": "…"} action is checked against the judges that actually run. Empty (the
+	// default) refuses every decider action, so a rule cannot target a judge that is not running.
+	Deciders []string
 }
 
 // Normalized returns the config with defaults applied. Nothing to default today; kept as the
@@ -117,6 +124,7 @@ func New(st *store.Store, hub *Hub, log *slog.Logger, cfg Config) *Ingest {
 		store: st, hub: hub, log: log,
 		tolerance: defaultReplayTolerance, now: time.Now,
 		devLogin:   cfg.DevLogin,
+		deciders:   cfg.Deciders,
 		tokenIndex: newTokenIndex(defaultTokenIndexCap),
 	}
 	if sb, err := routing.NewSandbox(""); err == nil {
@@ -180,8 +188,9 @@ const (
 	verdictRejected = "rejected"
 	verdictDropped  = "dropped"
 
-	actionQueue = "queue"
-	actionDrop  = "drop"
+	actionQueue   = "queue"
+	actionDrop    = "drop"
+	actionDecider = "decider"
 
 	// labelUnknown is the provider and trust_mode of a delivery refused before its webhook resolved.
 	labelUnknown = "unknown"

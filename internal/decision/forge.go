@@ -1,23 +1,29 @@
 package decision
 
-// The forge service adapters: the act side of the decision pipeline, label-only. Both adapters
-// speak the same forge label API shape (list a repository's labels, create the missing ones, add
-// them to the issue), differing only in the identity they name and the base URL they are pointed
-// at — Gitea acts as the `argus` bot, GitHub as `joestump-agent`.
+// The forge service adapters: the act side of the decider pipeline. Both adapters speak the same
+// forge API shape (list a repository's labels, create the missing ones, add them to the issue;
+// set an issue's state), differing only in the identity they name and the base URL they are
+// pointed at — Gitea acts as the `argus` bot, GitHub as `joestump-agent`. The credential each
+// adapter runs with is PER-DECIDER: the decider's configuration names, per adapter, the
+// credential reference it authenticates through, resolved the way switchboard resolves every
+// secret — never a literal in configuration.
 //
-// The credential is switchboard's existing forge credential plumbing and nothing new: the caller
-// (the enricher) opens the todo's own webhook provider-read connection
-// (store.ProviderReadConnection — the sealed per-webhook credential the reconcile pass and the
-// dependency reads already use, ADR-0052) and hands the adapter its base URL and token. The token
-// is therefore an operator-provisioned, at-rest-encrypted credential, never a caller-supplied one,
-// and it never appears in a log or a result.
+// The credential references the runner resolves:
+//   - "webhook" (the default): the todo's own webhook's provider-read connection
+//     (store.ProviderReadConnection — the sealed per-webhook credential the reconcile pass and
+//     the dependency reads already use, ADR-0052). The forge ADDRESS always comes from this
+//     connection, whichever reference names the token, because it is where the item lives.
+//   - "env:NAME": a process environment variable, read once at startup — the channel every other
+//     switchboard secret arrives through.
 //
-// Label-only by contract: Apply performs label actions and refuses anything else. It never
-// comments, closes or retitles, whatever the target or the actions carry — and the react (emoji)
-// action is reported as unsupported rather than half-implemented, so the seam stays honest.
+// Label-only plus the explicit state actions a decider names: Apply performs label, close and
+// reopen, refuses anything else, and never comments or retitles, whatever the target or the
+// actions carry — and the react (emoji) action is reported as unsupported rather than
+// half-implemented, so the seam stays honest.
 //
-// Governing: ADR-0052 (the per-webhook connection this dials through), ADR-0063 (what a provider
-// credential may be used for), ADR-0025 (the target's text classifies, it never authorizes).
+// Governing: ADR-0052 (the per-webhook connection a webhook reference opens), ADR-0063 (what a
+// provider credential may be used for), ADR-0025 (the target's text classifies, it never
+// authorizes).
 
 import (
 	"bytes"
@@ -92,26 +98,44 @@ func (a *forgeAdapter) Name() string { return a.name }
 // documentation and result naming, never a credential.
 func (a *forgeAdapter) Identity() string { return a.identity }
 
-// Apply implements ServiceAdapter. Label-only: every action must be a label, and the only writes
-// are the label creates for names the repository does not have yet and the one call that adds the
-// label set to the issue. Idempotent by the forges' own semantics (adding a label an issue
-// already carries is a no-op), so the pipeline's at-least-once retries cost nothing but calls.
+// Apply implements ServiceAdapter. It performs labels (the create-missing-then-add flow) and
+// the two state actions a decider config may name explicitly (close, reopen); react is refused
+// with ErrUnsupportedAction, so the seam stays honest. It never comments or retitles whatever the
+// actions carry. Idempotent by the forges' own semantics (adding a label an issue already carries
+// is a no-op; closing a closed item is a no-op), so the pipeline's at-least-once retries cost
+// nothing but calls.
 func (a *forgeAdapter) Apply(ctx context.Context, t Target, actions []Action) error {
 	labels := make([]string, 0, len(actions))
+	state := ""
 	for _, act := range actions {
-		if act.Kind != ActionLabel {
+		switch act.Kind {
+		case ActionLabel:
+			if name := strings.TrimSpace(act.Value); name != "" {
+				labels = append(labels, name)
+			}
+		case ActionClose:
+			state = "closed"
+		case ActionReopen:
+			state = "open"
+		default:
 			return fmt.Errorf("decision/forge: %s: %w: %q %s", a.name, ErrUnsupportedAction, act.Kind, act.Value)
 		}
-		if name := strings.TrimSpace(act.Value); name != "" {
-			labels = append(labels, name)
-		}
-	}
-	if len(labels) == 0 {
-		return nil
 	}
 	owner, repo, err := splitRepo(t.Repo)
 	if err != nil {
 		return fmt.Errorf("decision/forge: %s: %w", a.name, err)
+	}
+	if state != "" {
+		// Both forges set an issue's state with one PATCH; a pull request is an issue for this
+		// too. The runner hands each configured action its own Apply call, so a state action
+		// never rides with a label batch.
+		if _, _, err := a.doJSON(ctx, http.MethodPatch, "/repos/"+owner+"/"+repo+"/issues/"+strconv.FormatInt(t.Number, 10),
+			map[string]string{"state": state}); err != nil {
+			return err
+		}
+	}
+	if len(labels) == 0 {
+		return nil
 	}
 	existing, err := a.listLabels(ctx, owner, repo)
 	if err != nil {

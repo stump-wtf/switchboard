@@ -201,6 +201,13 @@ func (i *Ingest) admit(ctx context.Context, d intakeDelivery) (admission, error)
 		}
 	}
 	targetsFor, reason := decision.Endpoints, decision.QuarantineReason()
+	if decision.Decider != "" {
+		// One judge per delivery: a decider route mints exactly ONE todo, on the webhook's owner
+		// endpoint (the same narrowing a quarantine applies), so a fan-out cannot run the same
+		// decision N times. The todo's queue is the decider's reserved queue (routing.DeciderQueue),
+		// which no endpoint scope grants and no agent claims — only the decider's runner does.
+		targetsFor = []string{wh.EndpointID}
+	}
 	var detail []byte
 	if reason != "" {
 		targetsFor = []string{wh.EndpointID} // the owner holds it, never a fan-out target (REQ-6)

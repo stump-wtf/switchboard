@@ -498,99 +498,106 @@ func TestReconcileConfig(t *testing.T) {
 	}
 }
 
-// TestDecisionDefaults pins the decision block's off-by-default shape: nothing enabled, the
-// v1 provider, the provider's own default endpoint, the 0.8 threshold and the 4000-character
-// state bound, and the v1 adapter pair with the webhook credential reference.
-func TestDecisionDefaults(t *testing.T) {
-	for _, k := range []string{
-		"SWITCHBOARD_DECISION_ENABLED", "SWITCHBOARD_DECISION_PROVIDER", "SWITCHBOARD_DECISION_ENDPOINT",
-		"SWITCHBOARD_DECISION_THRESHOLD", "SWITCHBOARD_DECISION_MAX_STATE", "SWITCHBOARD_DECISION_ADAPTERS",
-	} {
-		_ = os.Unsetenv(k)
-	}
+// TestDecidersDefaults pins the decider list's off-by-default shape: no deciders, no names, and
+// a valid config — nothing is routed anywhere new until an operator configures a judge.
+func TestDecidersDefaults(t *testing.T) {
+	_ = os.Unsetenv("SWITCHBOARD_DECIDERS")
 	cfg := FromEnv()
-	if cfg.Decision.Enabled {
-		t.Fatal("decision enrichment on by default")
+	if len(cfg.Deciders) != 0 {
+		t.Fatalf("deciders on by default: %+v", cfg.Deciders)
 	}
-	if cfg.Decision.Provider != "systemone" {
-		t.Fatalf("default provider: got %q", cfg.Decision.Provider)
-	}
-	if cfg.Decision.Endpoint != "http://ai05.stump.rocks:8002/v1/systemone" {
-		t.Fatalf("default endpoint: got %q", cfg.Decision.Endpoint)
-	}
-	if cfg.DecisionThresholdOrDefault() != 0.8 {
-		t.Fatalf("default threshold: got %v", cfg.DecisionThresholdOrDefault())
-	}
-	if cfg.DecisionMaxStateOrDefault() != 4000 {
-		t.Fatalf("default max state: got %v", cfg.DecisionMaxStateOrDefault())
-	}
-	if len(cfg.Decision.Adapters) != 2 ||
-		cfg.Decision.Adapters[0] != (DecisionAdapter{Name: "gitea", Credential: "webhook"}) ||
-		cfg.Decision.Adapters[1] != (DecisionAdapter{Name: "github", Credential: "webhook"}) {
-		t.Fatalf("default adapters: got %+v", cfg.Decision.Adapters)
+	if names := cfg.DeciderNames(); len(names) != 0 {
+		t.Fatalf("decider names: %v", names)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("default config invalid: %v", err)
 	}
 }
 
-// TestDecisionParsing pins the env surface: the flag, the provider and endpoint overrides, the
-// threshold and state bound, and the adapter list's name and name=credential entries.
-func TestDecisionParsing(t *testing.T) {
-	t.Setenv("SWITCHBOARD_DECISION_ENABLED", "1")
-	t.Setenv("SWITCHBOARD_DECISION_PROVIDER", "systemone")
-	t.Setenv("SWITCHBOARD_DECISION_ENDPOINT", "http://decisions.example/v1/systemone")
-	t.Setenv("SWITCHBOARD_DECISION_THRESHOLD", "0.9")
-	t.Setenv("SWITCHBOARD_DECISION_MAX_STATE", "512")
-	t.Setenv("SWITCHBOARD_DECISION_ADAPTERS", " gitea , github=webhook , ")
+// TestDecidersParsing pins the env surface: the JSON array, the per-decider provider, endpoint,
+// threshold and state bound, the ordered actions with their guards, and the per-decider
+// credentials map (adapter name -> credential reference, never a literal).
+func TestDecidersParsing(t *testing.T) {
+	t.Setenv("SWITCHBOARD_ARGUS_GITHUB_TOKEN", "token-for-argus")
+	t.Setenv("SWITCHBOARD_DECIDERS", `[
+	  {"name":"argus",
+	   "provider":"systemone",
+	   "endpoint":"http://decisions.example/v1/systemone",
+	   "threshold":0.9,
+	   "max_state_len":512,
+	   "actions":[
+	     {"type":"label","labels_from":"kind"},
+	     {"type":"label","labels_from":"size","min_probability":0.95},
+	     {"type":"needs_human","when":"safe=false"},
+	     {"type":"close","when":"safe=false"}
+	   ],
+	   "credentials":{"gitea":"webhook","github":"env:SWITCHBOARD_ARGUS_GITHUB_TOKEN"}}
+	]`)
 	cfg := FromEnv()
-	if !cfg.Decision.Enabled {
-		t.Fatal("enabled flag not read")
+	if len(cfg.Deciders) != 1 {
+		t.Fatalf("deciders: %+v", cfg.Deciders)
 	}
-	if cfg.Decision.Endpoint != "http://decisions.example/v1/systemone" {
-		t.Fatalf("endpoint: got %q", cfg.Decision.Endpoint)
+	d := cfg.Deciders[0]
+	if d.Name != "argus" || d.Provider != "systemone" || d.Endpoint != "http://decisions.example/v1/systemone" {
+		t.Fatalf("decider head: %+v", d)
 	}
-	if cfg.DecisionThresholdOrDefault() != 0.9 || cfg.DecisionMaxStateOrDefault() != 512 {
-		t.Fatalf("threshold/max state: got %v/%v", cfg.Decision.Threshold, cfg.Decision.MaxStateLen)
+	if d.Threshold != 0.9 || d.MaxStateLen != 512 {
+		t.Fatalf("threshold/max state: %v/%v", d.Threshold, d.MaxStateLen)
 	}
-	if len(cfg.Decision.Adapters) != 2 ||
-		cfg.Decision.Adapters[0] != (DecisionAdapter{Name: "gitea", Credential: "webhook"}) ||
-		cfg.Decision.Adapters[1] != (DecisionAdapter{Name: "github", Credential: "webhook"}) {
-		t.Fatalf("adapters: got %+v", cfg.Decision.Adapters)
+	if len(d.Actions) != 4 ||
+		d.Actions[0].Type != "label" || d.Actions[0].LabelsFrom != "kind" ||
+		d.Actions[1].MinProbability != 0.95 ||
+		d.Actions[2].Type != "needs_human" || d.Actions[2].When != "safe=false" ||
+		d.Actions[3].Type != "close" {
+		t.Fatalf("actions: %+v", d.Actions)
+	}
+	if d.Credentials["gitea"] != "webhook" ||
+		d.Credentials["github"] != "env:SWITCHBOARD_ARGUS_GITHUB_TOKEN" {
+		t.Fatalf("credentials: %v", d.Credentials)
+	}
+	if names := cfg.DeciderNames(); len(names) != 1 || names[0] != "argus" {
+		t.Fatalf("names: %v", names)
 	}
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("valid block rejected: %v", err)
+		t.Fatalf("valid deciders rejected: %v", err)
 	}
 }
 
-// TestDecisionValidationRefusal pins the startup contract: an unknown provider, an unknown
-// adapter, a credential reference nothing understands, or a threshold outside (0,1] fails
-// startup when the block is on — and the block off means none of it is checked.
-func TestDecisionValidationRefusal(t *testing.T) {
-	enabled := func(mutate func(*DecisionConfig)) error {
-		c := Config{Decision: DecisionConfig{Enabled: true, Provider: "systemone",
-			Endpoint: "http://decisions.example", Adapters: []DecisionAdapter{{Name: "gitea", Credential: "webhook"}}}}
-		mutate(&c.Decision)
-		return c.Validate()
+// TestDecidersValidationRefusal pins the startup contract: a list that does not parse, an unknown
+// provider, a duplicate name, a malformed guard, an unknown action type, an unknown adapter or
+// credential reference, and an env: reference whose variable is unset each fail startup — loudly,
+// never a silently half-running judge.
+func TestDecidersValidationRefusal(t *testing.T) {
+	t.Setenv("SWITCHBOARD_ARGUS_TOKEN", "x")
+	valid := `[{"name":"argus","actions":[{"type":"needs_human","when":"safe=false"}]}]`
+	for name, tc := range map[string]struct {
+		env string
+		err string
+	}{
+		"unparseable list":     {`not json`, "does not parse"},
+		"unknown provider":     {`[{"name":"a","provider":"hosted-jev","actions":[{"type":"needs_human"}]}]`, "unknown provider"},
+		"duplicate name":       {`[{"name":"a","actions":[{"type":"needs_human"}]},{"name":"a","actions":[{"type":"needs_human"}]}]`, "duplicate"},
+		"malformed guard":      {`[{"name":"a","actions":[{"type":"needs_human","when":"safe"}]}]`, "guard"},
+		"unknown action type":  {`[{"name":"a","actions":[{"type":"lock"}]}]`, "unknown action type"},
+		"label without source": {`[{"name":"a","actions":[{"type":"label"}]}]`, "labels_from"},
+		"empty actions":        {`[{"name":"a","actions":[]}]`, "at least one action"},
+		"unknown adapter":      {`[{"name":"a","actions":[{"type":"needs_human"}],"credentials":{"jira":"webhook"}}]`, "jira"},
+		"unknown credential":   {`[{"name":"a","actions":[{"type":"needs_human"}],"credentials":{"gitea":"vault:argus"}}]`, "credential reference"},
+		"env var unset":        {`[{"name":"a","actions":[{"type":"needs_human"}],"credentials":{"gitea":"env:SWITCHBOARD_NOT_SET_ANYWHERE"}}]`, "unset or empty"},
+	} {
+		t.Setenv("SWITCHBOARD_DECIDERS", tc.env)
+		err := FromEnv().Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.err) {
+			t.Fatalf("%s: got %v, want an error naming %q", name, err, tc.err)
+		}
 	}
-	if err := enabled(func(d *DecisionConfig) { d.Provider = "hosted-jev" }); err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_DECISION_PROVIDER") {
-		t.Fatalf("unknown provider: got %v", err)
+	// The valid list passes, and unset means no deciders and no validation to do.
+	t.Setenv("SWITCHBOARD_DECIDERS", valid)
+	if err := FromEnv().Validate(); err != nil {
+		t.Fatalf("valid deciders rejected: %v", err)
 	}
-	if err := enabled(func(d *DecisionConfig) { d.Endpoint = "not a url" }); err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_DECISION_ENDPOINT") {
-		t.Fatalf("malformed endpoint: got %v", err)
-	}
-	if err := enabled(func(d *DecisionConfig) { d.Threshold = 1.2 }); err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_DECISION_THRESHOLD") {
-		t.Fatalf("threshold over 1: got %v", err)
-	}
-	if err := enabled(func(d *DecisionConfig) { d.Adapters = []DecisionAdapter{{Name: "jira", Credential: "webhook"}} }); err == nil || !strings.Contains(err.Error(), "SWITCHBOARD_DECISION_ADAPTERS") {
-		t.Fatalf("unknown adapter: got %v", err)
-	}
-	if err := enabled(func(d *DecisionConfig) { d.Adapters = []DecisionAdapter{{Name: "gitea", Credential: "env:SECRET"}} }); err == nil || !strings.Contains(err.Error(), "credential") {
-		t.Fatalf("unknown credential reference: got %v", err)
-	}
-	// Off means unchecked: a malformed block with the flag unset never blocks startup.
-	off := Config{Decision: DecisionConfig{Provider: "nonsense", Endpoint: "not a url"}}
-	if err := off.Validate(); err != nil {
-		t.Fatalf("disabled block rejected: %v", err)
+	_ = os.Unsetenv("SWITCHBOARD_DECIDERS")
+	if err := FromEnv().Validate(); err != nil {
+		t.Fatalf("no deciders rejected: %v", err)
 	}
 }

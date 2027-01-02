@@ -47,12 +47,14 @@ func TestTargetFromTodoFiltering(t *testing.T) {
 			issueTodo("gitea", "edited", pull8),
 			&Target{Forge: "gitea", Repo: "acme/widgets", Number: 8, Event: "pull_request", Action: "edited"},
 		},
-		"closed issue":    {issueTodo("gitea", "closed", issueOnly), nil},
-		"reopened issue":  {issueTodo("gitea", "reopened", issueOnly), nil},
-		"labeled issue":   {issueTodo("gitea", "labeled", issueOnly), nil},
+		// The action is carried, not gated: WHICH deliveries reach a decider is the routing rule's
+		// decision, so a closed or relabeled item routed by a rule is a target like any other.
+		"closed issue":    {issueTodo("gitea", "closed", issueOnly), &Target{Forge: "gitea", Repo: "acme/widgets", Number: 42, Event: "issues", Action: "closed"}},
+		"reopened issue":  {issueTodo("gitea", "reopened", issueOnly), &Target{Forge: "gitea", Repo: "acme/widgets", Number: 42, Event: "issues", Action: "reopened"}},
+		"labeled issue":   {issueTodo("gitea", "labeled", issueOnly), &Target{Forge: "gitea", Repo: "acme/widgets", Number: 42, Event: "issues", Action: "labeled"}},
 		"commented issue": {issueTodo("github", "created", `"comment":{"body":"hi"}`), nil},
 		"no item":         {issueTodo("github", "opened", `"release":{"tag":"v1"}`), nil},
-		"no action":       {issueTodo("github", "", issue1), nil},
+		"no action":       {issueTodo("github", "", issue1), &Target{Forge: "github", Repo: "acme/widgets", Number: 1, Event: "issues", Action: ""}},
 		"no number":       {issueTodo("github", "opened", `"issue":{"title":"x"}`), nil},
 		"no repo": {
 			store.Todo{Source: "gitea", Payload: []byte(`{"action":"opened",` + issue1 + `}`)}, nil,

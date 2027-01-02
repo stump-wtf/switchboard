@@ -66,7 +66,7 @@ func (i *Ingest) routeDelivery(ctx context.Context, wh store.Webhook, targets []
 		Verified: verified, ContentType: contentType, Headers: hdr, Body: body, Actor: actor,
 	}
 	g := routing.Grant{TargetQueue: wh.TargetQueue, Queues: rt.WebhookQueues, Endpoints: targets, EndpointQueues: scopes,
-		Tenant: rt.OwnerHumanID}
+		Tenant: rt.OwnerHumanID, Deciders: i.deciders}
 	return router.Route(ctx, rt.Config, g, in), in, nil
 }
 
@@ -89,6 +89,9 @@ func decisionLabels(d routing.Decision) (ruleID, action string) {
 	}
 	if d.Drop {
 		return ruleID, actionDrop
+	}
+	if d.Decider != "" {
+		return ruleID, actionDecider
 	}
 	return ruleID, actionQueue
 }

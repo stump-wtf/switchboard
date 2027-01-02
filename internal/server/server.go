@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 
@@ -152,6 +153,9 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// The MCP mount owns live Streamable HTTP sessions; Close tears them (and their goroutines)
 	// down on shutdown. Governing: SPEC-0014 REQ "Concurrency Safety".
 	mcph := mcpsrv.New(st, log)
+	// The instance's deciders, so the MCP rule verbs validate {"decider": "…"} actions against
+	// the judges that actually run (the same list every routing grant carries).
+	mcph.SetDeciders(cfg.DeciderNames())
 	defer mcph.Close()
 	// The externally-reachable origin the webhook self-management verbs build ingest URLs from
 	// (SPEC-0006 create_webhook/rotate_webhook return an ingest_url).
@@ -215,7 +219,7 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	// Editing an endpoint's default lease in the web UI re-registers the lease-bound tools on its
 	// live MCP sessions, so their descriptions state the new default (ADR-0043).
 	webh.SetEndpointLeaseChangedHook(mcph.RefreshEndpointLease)
-	icfg := ingest.Config{}.Normalized()
+	icfg := ingest.Config{Deciders: cfg.DeciderNames()}.Normalized()
 	ing := ingest.New(st, hub, log, icfg)
 	// Ephemeral received-lane instrumentation (SPEC-0015 REQ "Patch Panel Board"): the receivers
 	// report in-flight deliveries — arrival, redacted rejection, dedup collapse — so the board's
@@ -293,13 +297,12 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	relayTrigger := startRelayWorker(ctx, cfg, relaySender, st, mtr, log,
 		refreshAfterRelayFailure(cardRefresher, log), cardRefresher)
 
-	// The decision-model enricher branches at the same ready hook, beside the relay and the
-	// notify-hook dispatcher: a forge-intake todo minted from an issue or pull-request
-	// opened/edited delivery is classified by the configured decision provider and labeled on
-	// the forge (label-only, through the webhook's provider-read credential) when the operator
-	// turned the block on. Off — the default — nothing subscribes and no todo changes hands.
-	decisionEnricher := startDecisionEnricher(ctx, cfg, st, log)
-	_ = decisionEnricher // stopped with the server's other staged workers at shutdown
+	// The decider runner branches at the same ready hook, beside the relay and the notify-hook
+	// dispatcher: a todo a routing rule's {"decider": "…"} action minted on a decider's reserved
+	// queue is claimed, asked the decider's provider, and its configured actions executed
+	// through its service adapters with the decider's own credentials. With no deciders
+	// configured — the default — nothing subscribes and no rule can target a judge.
+	deciderRunner := startDeciders(ctx, cfg, st, log)
 	// The A2A push delivery dispatcher (SPEC-0019) is the third subscriber to the store's
 	// committed-transition hook, beside the web board and the A2A task streams added above. It is
 	// started after mtr exists so its counters land in the process registry, and runs on this same
@@ -399,10 +402,10 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	if relayTrigger != nil {
 		relayTrigger.Stop()
 	}
-	// The decision enricher's staged todos settle the same way before the process goes: a
-	// notice already claimed closes, and one still staged stays pending for the next instance.
-	if decisionEnricher != nil {
-		decisionEnricher.Stop()
+	// The decider runner's staged todos settle the same way before the process goes: a notice
+	// already claimed closes, and one still staged stays pending for the next instance.
+	if deciderRunner != nil {
+		deciderRunner.Stop()
 	}
 	// Let the push dispatcher's workers finish before the process goes (SPEC-0019 REQ
 	// "Concurrency Safety"): Run returns once every worker has exited, joining any attempt in
@@ -584,7 +587,7 @@ func newRouter(d routerDeps) chi.Router {
 	// everything else: its bearer is an operator OAuth grant (resource = base + "/api") resolved
 	// to the signed-in human. No static token — the CLI performs the OAuth flow gh-style.
 	// Governing: ADR-0023 REQ "Registration Vends the Whole Happy Path"; ADR-0019.
-	api := newAPIHandler(d.st, d.cfg.BaseURL, d.log, apiRevokeHook(d))
+	api := newAPIHandler(d.st, d.cfg.BaseURL, d.log, apiRevokeHook(d), d.cfg.DeciderNames())
 	api.rules.Router = apiRulesRouter(d)
 	api.webhooks.AllowSuppliedSecret = func() bool { return d.cfg.WebhookAllowSuppliedSecret }
 	api.endpointLeaseChanged = apiLeaseHook(d)
@@ -1269,49 +1272,59 @@ func refreshAfterRelayFailure(cardRefresher *a2a.Refresher, log *slog.Logger) fu
 	}
 }
 
-// decisionStore is the store surface the decision enricher's wiring needs: the enricher's claim,
+// decisionStore is the store surface the decider runner's wiring needs: the runner's claim,
 // close and credential reads plus the ready hook it branches at. *store.Store satisfies it.
 type decisionStore interface {
-	decision.EnricherStore
+	decision.RunnerStore
 	AddTodoReadyHook(store.TodoReadyHook)
 }
 
-// startDecisionEnricher builds the decision-model enricher from the operator's configuration,
-// subscribes it to st's ready hook beside the notify-hook dispatcher and the agent relay, and runs
-// it on ctx, returning it. With the decision block off (the default) nothing is built, nothing
-// subscribes and no todo changes hands. The provider and the adapters come from the block's two
-// name-selected lists; the adapters' credentials are the todos' own webhooks' provider-read
-// connections, opened per todo at enrichment time, exactly as the reconcile pass opens them. It is
-// split out of Run so a test drives the real wiring rather than an enricher it built itself.
-func startDecisionEnricher(ctx context.Context, cfg config.Config, st decisionStore, log *slog.Logger) *decision.Enricher {
-	if !cfg.Decision.Enabled {
+// startDeciders builds the decider runner from the operator's SWITCHBOARD_DECIDERS list,
+// subscribes it to st's ready hook beside the notify-hook dispatcher and the agent relay, and
+// runs it on ctx, returning it. With no deciders configured (the default) nothing is built,
+// nothing subscribes, and every {"decider": …} rule action is refused at save time — an upgrade
+// changes nothing until an operator configures a judge. Each decider's provider and its actions
+// resolve here (a malformed one was already refused by Validate at startup); the service
+// adapters are chosen by a delivery's source and built per delivery with the decider's own
+// credential — PER-DECIDER credentials, resolved the way switchboard resolves every secret, never
+// literals in configuration. It is split out of Run so a test drives the real wiring rather than
+// a runner it built itself.
+func startDeciders(ctx context.Context, cfg config.Config, st decisionStore, log *slog.Logger) *decision.Runner {
+	if len(cfg.Deciders) == 0 {
 		return nil
 	}
-	provider, err := decision.NewProvider(cfg.Decision.Provider, cfg.Decision.Endpoint, nil)
-	if err != nil {
-		// Validate already refused every malformed value at startup; reaching here means the
-		// config changed under Run, which no path does. Refuse loudly, subscribe nothing.
-		log.Error("decision enrichment: provider not built; enrichment off", "err", err)
+	specs := make(map[string]decision.Spec, len(cfg.Deciders))
+	for _, c := range cfg.Deciders {
+		spec, err := decision.BuildDecider(c, os.Getenv)
+		if err != nil {
+			// Validate already refused every malformed decider at startup; reaching here means
+			// the environment changed under Run (an env: credential was unset). Refuse loudly,
+			// run the deciders that do resolve: a half-configured judge is better than none, and
+			// the rules that target the missing one fall to their default.
+			log.Error("decider not built; rules routing to it fall to the default", "decider", c.Name, "err", err)
+			continue
+		}
+		specs[spec.Name] = spec
+	}
+	if len(specs) == 0 {
 		return nil
 	}
-	adapterFactories := map[string]decision.AdapterFactory{}
-	for _, a := range cfg.Decision.Adapters {
-		name := a.Name
-		adapterFactories[name] = func(baseURL, token string) (decision.ServiceAdapter, error) {
-			return decision.NewAdapter(name, baseURL, token)
+	factories := map[string]decision.AdapterFactory{}
+	for _, adapter := range []string{decision.AdapterGitea, decision.AdapterGitHub} {
+		kind := adapter
+		factories[kind] = func(baseURL, token string) (decision.ServiceAdapter, error) {
+			return decision.NewAdapter(kind, baseURL, token)
 		}
 	}
-	e := decision.New(decision.Options{
-		Store:       st,
-		Provider:    provider,
-		Adapters:    adapterFactories,
-		Threshold:   cfg.DecisionThresholdOrDefault(),
-		MaxStateLen: cfg.DecisionMaxStateOrDefault(),
-		Log:         log,
+	r := decision.New(decision.Options{
+		Store:     st,
+		Deciders:  specs,
+		Factories: factories,
+		Log:       log,
 	})
-	st.AddTodoReadyHook(e.OnTodoReady)
-	go e.Run(ctx)
-	return e
+	st.AddTodoReadyHook(r.OnTodoReady)
+	go r.Run(ctx)
+	return r
 }
 
 func relayPoster(baseURL string, v *push.Validator, st *store.Store) *relay.Poster {

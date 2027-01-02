@@ -1,0 +1,396 @@
+package decision
+
+// The decider runner: the ready-hook branch that consumes what rules routed to a decider. A todo
+// on the queue routing.DeciderQueue(name) — minted by a rule's {"decider": "name"} action, stored,
+// deduped and retried by the ordinary intake machinery — is claimed under a fixed claimant
+// identity, asked the decider's provider, its configured actions executed through the decider's
+// service adapters, and closed with a result that records what each action did. Every other todo
+// passes through untouched: the runner branches on the queue prefix and nothing else, so a decider
+// only ever sees the deliveries a rule explicitly sent it (nothing is enriched implicitly).
+//
+// Error policy, matching how switchboard handles delivery-processing errors:
+//   - A decision call that fails (endpoint down, malformed answer) fails the todo (FailTodo), so
+//     the store's bounded retry/backoff machinery re-runs it like any worker's failed attempt —
+//     the delivery is never lost, and a dead letter is as visible as any other.
+//   - An action that fails is recorded on the result and does NOT stop the others: each action
+//     runs whatever the earlier ones did, and the row explains each one. Only when every action
+//     errored does the completion carry the failure summary.
+//
+// Per-decider credentials: the adapter a delivery's source selects is built with the credential
+// the decider named for that adapter — the todo's own webhook's provider-read connection for the
+// "webhook" reference (per delivery), or a startup-resolved environment token for "env:NAME" —
+// never a literal in configuration. Two deciders driving the same adapter type with different
+// credentials is the point.
+//
+// Governing: ADR-0060 (one trigger, many wakes), ADR-0007 (claim/lease/retry — the store's own
+// machinery is the retry policy), ADR-0052 (the per-webhook connection a webhook reference opens),
+// ADR-0025 (the state is untrusted text; it classifies only).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/stump-wtf/switchboard/internal/routing"
+	"github.com/stump-wtf/switchboard/internal/store"
+)
+
+// Claimant is the owner the runner claims under, exactly as the relay's RelayClaimant works: a
+// fixed label the completion path can name, whatever instance claimed the todo.
+const Claimant = "decider"
+
+// Staging defaults, sized like the relay's deliberately: a staged todo is one claim away from
+// being known to need no decider at all.
+const (
+	DefaultStageSize   = 256
+	DefaultStageWorker = 2
+)
+
+// DefaultThreshold is the label probability floor a decider leaves unset.
+const DefaultThreshold = 0.8
+
+// DefaultMaxStateLen bounds the decision state a decider leaves unset.
+const DefaultMaxStateLen = 4000
+
+// todoResult is what the runner writes to the todo's result column: the decision's answers and
+// per-action outcomes, so a replay or a pm-intake consumer reads what each action did off the row
+// it already reads.
+type todoResult struct {
+	Type     string            `json:"type"`
+	Decider  string            `json:"decider"`
+	Provider string            `json:"provider"`
+	Adapter  string            `json:"adapter,omitempty"`
+	Identity string            `json:"identity,omitempty"`
+	Forge    string            `json:"forge,omitempty"`
+	Repo     string            `json:"repo,omitempty"`
+	Number   int64             `json:"number,omitempty"`
+	Event    string            `json:"event,omitempty"`
+	Action   string            `json:"event_action,omitempty"`
+	Answers  map[string]string `json:"answers,omitempty"`
+	Actions  []actionOutcome   `json:"actions"`
+	// Error is set when the run could not complete its actions: every action errored, no forge
+	// connection exists, or the delivery is not a forge item — the classification is recorded and
+	// the failure explains what did not happen.
+	Error string `json:"error,omitempty"`
+}
+
+// RunnerStore is the slice of the store the runner needs. *store.Store satisfies it; tests
+// substitute a fake.
+type RunnerStore interface {
+	// ClaimTodo takes the todo under the runner's claimant, exactly as a worker's claim does.
+	ClaimTodo(ctx context.Context, endpointID, id, owner string, ttl time.Duration) (store.Todo, error)
+	// CompleteTodo closes the todo with its result, owner-fenced to the claimant.
+	CompleteTodo(ctx context.Context, endpointID, id, owner string, result []byte) (store.Todo, error)
+	// FailTodo records a processing failure, scheduling the store's bounded retry.
+	FailTodo(ctx context.Context, endpointID, id, owner string, result []byte) (store.Todo, error)
+	// ProviderReadConnection opens the todo's webhook's forge connection (the credential
+	// plumbing the reconcile pass and dependency reads already use).
+	ProviderReadConnection(ctx context.Context, webhookID string) (store.ProviderConnection, error)
+}
+
+// RunnerOptions configure a Runner. Store, Deciders and Factories are required; the rest default.
+type Options struct {
+	Store RunnerStore
+	// Deciders are the resolved deciders this instance runs, keyed by name.
+	Deciders map[string]Spec
+	// Factories build a delivery's service adapter from its forge address and the credential the
+	// decider named for that adapter name. The seam is independent of the providers: any decider
+	// drives any adapter, and tests substitute stubs without a provider.
+	Factories map[string]AdapterFactory
+	// StageSize is the staging queue's capacity; StageWorkers is how many staged todos are
+	// decided at once.
+	StageSize    int
+	StageWorkers int
+	Log          *slog.Logger
+}
+
+// Runner is the decider branch at the store's ready hook.
+type Runner struct {
+	opts    Options
+	log     *slog.Logger
+	stage   chan store.Todo
+	drops   atomic.Int64
+	run     atomic.Int64
+	failed  atomic.Int64
+	started atomic.Bool
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+// New builds a Runner. It defaults what Options left unset and dials nothing until Run.
+func New(o Options) *Runner {
+	if o.StageSize <= 0 {
+		o.StageSize = DefaultStageSize
+	}
+	if o.StageWorkers <= 0 {
+		o.StageWorkers = DefaultStageWorker
+	}
+	log := o.Log
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return &Runner{
+		opts: o, log: log,
+		stage: make(chan store.Todo, o.StageSize),
+		stop:  make(chan struct{}), done: make(chan struct{}),
+	}
+}
+
+// OnTodoReady is the store.TodoReadyHook. It never blocks: an eligible todo is parked on the
+// bounded staging queue, and a full queue drops the notice (counted) — the todo stays `pending`
+// and claimable, so a lost notice costs latency, never work, exactly as the relay's staging does.
+// Only reason "created" enqueues: a requeued todo is a retry the runner itself (or a worker) will
+// reach through its own path, and re-firing on every requeue would double-run a decision.
+// Eligibility is the queue prefix alone — the rule already decided what reaches this decider.
+func (r *Runner) OnTodoReady(t store.Todo, reason string) {
+	if reason != store.ReadyCreated {
+		return
+	}
+	if _, ok := r.deciderFor(t); !ok {
+		return
+	}
+	select {
+	case r.stage <- t:
+	default:
+		r.drops.Add(1)
+		r.log.Warn("decider: staging queue full; todo left pending", "todo", t.ID, "queue", t.Queue)
+	}
+}
+
+// deciderFor resolves the decider a todo's queue names, and whether one is running here.
+func (r *Runner) deciderFor(t store.Todo) (Spec, bool) {
+	name, ok := deciderName(t.Queue)
+	if !ok {
+		return Spec{}, false
+	}
+	spec, ok := r.opts.Deciders[name]
+	return spec, ok
+}
+
+// deciderName recovers the decider a queue names, or "" for every other queue.
+func deciderName(queue string) (string, bool) {
+	name, ok := strings.CutPrefix(queue, routing.DeciderQueuePrefix)
+	if !ok || name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+// Run starts the staging workers and returns; Stop stops them and waits. Run on an already-run
+// Runner is a no-op, so wiring it twice costs nothing.
+func (r *Runner) Run(ctx context.Context) {
+	if r.started.Load() || !r.started.CompareAndSwap(false, true) {
+		return
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < r.opts.StageWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.worker()
+		}()
+	}
+	go func() {
+		<-ctx.Done()
+		r.Stop()
+	}()
+	go func() {
+		wg.Wait()
+		close(r.done)
+	}()
+}
+
+// Stop halts the workers and waits for them to leave. Safe to call more than once and from more
+// than one goroutine (Run's context watcher may race a shutdown call): the close is guarded by
+// the select, and the wait is on a channel the workers close exactly once.
+func (r *Runner) Stop() {
+	select {
+	case <-r.stop:
+	default:
+		close(r.stop)
+	}
+	<-r.done
+}
+
+// Dropped reports how many ready notices were shed from the staging queue.
+func (r *Runner) Dropped() int64 { return r.drops.Load() }
+
+// Done is closed when the staging workers have all left, which Stop waits on; Run's shutdown
+// waits the same way the relay's does.
+func (r *Runner) Done() <-chan struct{} { return r.done }
+
+// worker drains the staging queue until stop.
+func (r *Runner) worker() {
+	for {
+		select {
+		case <-r.stop:
+			return
+		case t := <-r.stage:
+			r.decide(t)
+		}
+	}
+}
+
+// webhookID recovers the webhook a todo was minted from: its idempotency key is
+// "<webhook-id>:<delivery-or-body-hash>", and a webhook id is a UUID — colon-free, the same
+// reasoning TodoReadyPayload documents for queue names. "" when the key is not that shape.
+func webhookID(t store.Todo) string {
+	id, _, ok := strings.Cut(t.IdempotencyKey, ":")
+	if !ok || id == "" {
+		return ""
+	}
+	return id
+}
+
+// decide runs one staged todo through its decider: claim, ask, act, close.
+func (r *Runner) decide(t store.Todo) {
+	spec, ok := r.deciderFor(t)
+	if !ok {
+		return // the decider was removed from configuration after the rule routed to it
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultDecideTimeout*2)
+	defer cancel()
+
+	// The claim: under the fixed claimant, with the store's default lease. ErrConflict and
+	// ErrNotFound are quiet — the todo is somebody else's (a worker pulled it first, the relay
+	// holds it) or gone, and neither is the runner's to act on.
+	if _, err := r.opts.Store.ClaimTodo(ctx, t.EndpointID, t.ID, Claimant, 0); err != nil {
+		if !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrNotFound) {
+			r.log.Error("decider: claim", "todo", t.ID, "err", err)
+		}
+		return
+	}
+
+	res := todoResult{Type: "decider", Decider: spec.Name, Provider: spec.Provider.Name()}
+	target := TargetFromTodo(t)
+	if target != nil {
+		res.Forge, res.Repo, res.Number = target.Forge, target.Repo, target.Number
+		res.Event, res.Action = target.Event, target.Action
+	}
+
+	title, body := itemText(t)
+	answers, err := spec.Provider.Decide(ctx, Input{State: State(title, body, spec.MaxStateLen)})
+	if err != nil {
+		// A failed decision call is a processing failure: fail the todo, so the store's bounded
+		// retry/backoff re-runs it as any worker's failed attempt — never lost, never looping.
+		r.failed.Add(1)
+		r.log.Error("decider: provider call failed; todo failed for retry",
+			"todo", t.ID, "decider", spec.Name, "provider", spec.Provider.Name(), "err", err)
+		res.Error = "decision call failed: " + err.Error()
+		r.close(t, r.opts.Store.FailTodo, res)
+		return
+	}
+	res.Answers = answerMap(answers)
+
+	if target == nil {
+		// A rule routed a delivery that is not a forge item; the decision is recorded and the
+		// todo completes with the reason, so the row explains itself to whoever reads it.
+		res.Error = "the delivery names no forge issue or pull request for the actions to act on"
+		r.close(t, r.opts.Store.CompleteTodo, res)
+		return
+	}
+
+	// The credential: the decider's own, per adapter. The forge ADDRESS always comes from the
+	// todo's webhook's provider connection (where the item lives); the token is the connection's
+	// for a "webhook" reference — per delivery — or the decider's startup-resolved environment
+	// token for an "env:NAME" reference. An unconfigured connection is recorded, not retried: it
+	// is a configuration state, and the answers are already on the row.
+	wh := webhookID(t)
+	conn, cerr := r.opts.Store.ProviderReadConnection(ctx, wh)
+	if cerr != nil || conn.State != store.ProviderConnectionReady || conn.BaseURL == "" {
+		if cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+			r.log.Error("decider: forge connection read", "todo", t.ID, "err", cerr)
+		}
+		res.Error = "no forge connection configured for this delivery's webhook"
+		r.close(t, r.opts.Store.CompleteTodo, res)
+		return
+	}
+
+	factory, ok := r.opts.Factories[target.Forge]
+	if !ok {
+		res.Error = "no service adapter for source " + target.Forge
+		r.close(t, r.opts.Store.CompleteTodo, res)
+		return
+	}
+	cred := spec.Credentials[target.Forge]
+	if cred.Ref == "" || cred.Ref == CredentialWebhook {
+		cred.Token = conn.Token
+	}
+	acting, aerr := factory(conn.BaseURL, cred.Token)
+	if aerr != nil {
+		res.Error = "service adapter not built: " + aerr.Error()
+		r.close(t, r.opts.Store.CompleteTodo, res)
+		return
+	}
+	res.Adapter, res.Identity = acting.Name(), acting.Identity()
+	if repo := strings.TrimSpace(conn.Repo); repo != "" {
+		// The connection's repository is the operator's statement of where this webhook's items
+		// live; it wins over the payload's claim about itself.
+		target.Repo, res.Repo = repo, repo
+	}
+
+	// Resolve and apply every configured action, INDEPENDENTLY: one failing never skips the
+	// others. Actions run in the order the decider configured them, each through the adapter on
+	// its own, so a forge refusal of one (a label the credential cannot create, a close on an
+	// already-closed item) is recorded on that action alone and the rest still run.
+	var (
+		failed  bool
+		outcome []actionOutcome
+	)
+	for _, a := range spec.Actions {
+		acts, out := spec.resolve(a, answers)
+		if len(acts) > 0 {
+			if err := acting.Apply(ctx, *target, acts); err != nil {
+				out.Outcome = "error: " + err.Error()
+				failed = true
+				r.log.Error("decider: action failed; the remaining actions still run",
+					"todo", t.ID, "decider", spec.Name, "action", out.Type, "forge", target.Forge, "repo", target.Repo, "err", err)
+			}
+		}
+		outcome = append(outcome, out)
+	}
+	res.Actions = outcome
+	if failed {
+		// The classification and every action's outcome are on the row; the error summarizes that
+		// not everything happened, for a consumer that only reads the failure.
+		res.Error = "one or more actions failed; see actions"
+	}
+	r.run.Add(1)
+	r.close(t, r.opts.Store.CompleteTodo, res)
+}
+
+// answerMap renders the answers for the result: question id -> value, so a consumer reads the
+// classification without knowing the provider's wire shape.
+func answerMap(res Result) map[string]string {
+	if len(res.Answers) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(res.Answers))
+	for _, a := range res.Answers {
+		m[a.ID] = a.Value
+	}
+	return m
+}
+
+// close writes the todo's outcome through the given store transition, under its own bound: a
+// close that hangs must not hold the worker. A write failure is logged and costs the completion,
+// never the todo: the row stays claimed and the lease reaper returns it, so the ledger keeps the
+// work even when the closing write is lost.
+func (r *Runner) close(t store.Todo, transition func(context.Context, string, string, string, []byte) (store.Todo, error), res todoResult) {
+	raw, err := json.Marshal(res)
+	if err != nil {
+		raw = []byte(fmt.Sprintf(`{"type":"decider","decider":%q,"error":"result encoding failed"}`, res.Decider))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := transition(ctx, t.EndpointID, t.ID, Claimant, raw); err != nil {
+		r.log.Error("decider: close todo", "todo", t.ID, "err", err)
+	}
+}

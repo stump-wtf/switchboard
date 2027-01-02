@@ -1,10 +1,11 @@
 package server
 
-// The decision-model enricher as Run wires it. Every enricher test in internal/decision builds
-// its own Enricher, so none would notice Run dropping the operator's configuration or forgetting
-// the ready-hook subscription. This drives startDecisionEnricher, the function Run calls: the
-// block off starts nothing and subscribes nothing; the block on subscribes the enricher to the
-// store's ready hook beside the dispatcher and the agent relay.
+// The decider runner as Run wires it. Every runner test in internal/decision builds its own
+// Runner, so none would notice Run dropping the operator's configuration or forgetting the
+// ready-hook subscription. This drives startDeciders, the function Run calls: no deciders
+// configured starts nothing and subscribes nothing; a configured list subscribes the runner to
+// the store's ready hook beside the dispatcher and the agent relay; a decider that cannot be
+// built (an env: credential that vanished) is skipped loudly while the rest still run.
 
 import (
 	"context"
@@ -15,15 +16,15 @@ import (
 	"time"
 
 	"github.com/stump-wtf/switchboard/internal/config"
+	"github.com/stump-wtf/switchboard/internal/decision"
 	"github.com/stump-wtf/switchboard/internal/store"
 )
 
-// wiringDecisionStore counts ready-hook subscribers; the enricher's own store calls are stubbed
-// by the decision package's tests, so the wiring test only needs the subscription seam.
+// wiringDecisionStore counts ready-hook subscribers; the runner's own store calls are stubbed by
+// the decision package's tests, so the wiring test only needs the subscription seam.
 type wiringDecisionStore struct {
-	mu     sync.Mutex
-	hooks  []store.TodoReadyHook
-	claims []string
+	mu    sync.Mutex
+	hooks []store.TodoReadyHook
 }
 
 func (s *wiringDecisionStore) AddTodoReadyHook(fn store.TodoReadyHook) {
@@ -39,9 +40,6 @@ func (s *wiringDecisionStore) subscribers() int {
 }
 
 func (s *wiringDecisionStore) ClaimTodo(ctx context.Context, endpointID, id, owner string, ttl time.Duration) (store.Todo, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.claims = append(s.claims, id)
 	return store.Todo{ID: id, EndpointID: endpointID}, nil
 }
 
@@ -57,49 +55,56 @@ func (s *wiringDecisionStore) ProviderReadConnection(ctx context.Context, webhoo
 	return store.ProviderConnection{}, nil
 }
 
-func TestStartDecisionEnricherWiring(t *testing.T) {
+func TestStartDecidersWiring(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// The block off (the default): nothing is built and nothing subscribes.
+	// No deciders configured (the default): nothing is built and nothing subscribes.
 	st := &wiringDecisionStore{}
-	if e := startDecisionEnricher(ctx, config.Config{}, st, log); e != nil {
-		t.Error("a disabled decision block started an enricher")
+	if r := startDeciders(ctx, config.Config{}, st, log); r != nil {
+		t.Error("no deciders started a runner")
 	}
 	if n := st.subscribers(); n != 0 {
-		t.Fatalf("ready-hook subscribers = %d, want 0 with the block off", n)
+		t.Fatalf("ready-hook subscribers = %d, want 0 with no deciders", n)
 	}
 
-	// The block on: the enricher subscribes to the store's ready hook and stops with its context.
+	// A configured decider: the runner subscribes to the store's ready hook and stops with its
+	// context, the same wait Run's shutdown performs.
 	on := config.Config{}
-	on.Decision.Enabled = true
-	on.Decision.Provider = "systemone"
-	on.Decision.Endpoint = "http://decisions.example/v1/systemone"
-	on.Decision.Adapters = []config.DecisionAdapter{{Name: "gitea", Credential: "webhook"}}
-	e := startDecisionEnricher(ctx, on, st, log)
-	if e == nil {
-		t.Fatal("an enabled decision block started no enricher")
+	on.Deciders = []decision.DeciderConfig{{
+		Name:     "argus",
+		Provider: "systemone",
+		Actions:  []decision.DeciderActionConfig{{Type: "needs_human", When: "safe=false"}},
+	}}
+	r := startDeciders(ctx, on, st, log)
+	if r == nil {
+		t.Fatal("a configured decider started no runner")
 	}
 	if n := st.subscribers(); n != 1 {
-		t.Fatalf("ready-hook subscribers = %d, want the enricher", n)
+		t.Fatalf("ready-hook subscribers = %d, want the runner", n)
 	}
-	e.Stop()
+	r.Stop()
 	select {
-	case <-e.Done(): // the workers have left; Run's shutdown does the same wait
+	case <-r.Done(): // the workers have left; Run's shutdown does the same wait
 	case <-time.After(2 * time.Second):
-		t.Fatal("the enricher did not stop")
+		t.Fatal("the runner did not stop")
 	}
 
-	// A provider the decision package does not know refuses to start, subscribing nothing —
-	// Validate normally refuses this at startup; the wiring holds even if it somehow got here.
-	bad := config.Config{}
-	bad.Decision.Enabled = true
-	bad.Decision.Provider = "hosted-jev"
-	if e := startDecisionEnricher(ctx, bad, st, log); e != nil {
-		t.Error("an unknown provider started an enricher")
+	// A decider whose env: credential is unset at wiring time is skipped loudly, subscribing
+	// nothing for it — the rules routing to it fall to their default — while a decider that does
+	// resolve still runs.
+	mixed := config.Config{}
+	mixed.Deciders = []decision.DeciderConfig{
+		{Name: "broken", Actions: []decision.DeciderActionConfig{{Type: "needs_human"}},
+			Credentials: map[string]string{"gitea": "env:SWITCHBOARD_NOT_SET_FOR_THIS_TEST"}},
+		{Name: "argus", Actions: []decision.DeciderActionConfig{{Type: "needs_human"}}},
 	}
-	if n := st.subscribers(); n != 1 {
-		t.Fatalf("ready-hook subscribers = %d, want only the good enricher's", n)
+	st2 := &wiringDecisionStore{}
+	if r := startDeciders(ctx, mixed, st2, log); r == nil {
+		t.Fatal("no runner started for the decider that resolves")
+	}
+	if n := st2.subscribers(); n != 1 {
+		t.Fatalf("ready-hook subscribers = %d, want one runner", n)
 	}
 }

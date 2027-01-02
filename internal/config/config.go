@@ -6,6 +6,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -260,18 +261,20 @@ type Config struct {
 	// reconcileIntervalRaw keeps the env value so Validate can name it when it rejects the duration.
 	reconcileIntervalRaw string
 
-	// --- Decision-model enrichment for forge-intake todos (the A2A precedent's special case) ---
+	// --- Deciders: decision-model judges routing rules can target (the A2A precedent's shape) ---
 
-	// Decision is the decision-model enrichment block: when on, a forge-intake todo minted from a
-	// gitea/github issue or pull-request opened/edited delivery is classified by the configured
-	// decision provider and labeled on the forge by the enabled service adapters. Off — the
-	// default — every todo passes through exactly as before. Both seams are name-selected in the
-	// block, so future decision endpoints (hosted Jev, judges) and future service adapters (JIRA,
-	// emoji reactions) plug in beside the v1 pair without touching the pipeline. The adapters
-	// authenticate through the webhook's existing provider-read connection — no new token
-	// mechanism. Label-only by contract: an adapter never comments, closes or retitles.
-	// (SWITCHBOARD_DECISION_*; see DecisionConfig.)
-	Decision DecisionConfig
+	// Deciders is the instance's configured decider list, from SWITCHBOARD_DECIDERS (a JSON
+	// array; see decision.DeciderConfig). A decider is a decision-model judge a webhook's routing
+	// rule can deliver to beside queues — a rule action {"decider": "argus"} routes matching
+	// deliveries to it, and its runner asks the decider's provider (v1: systemone) and executes
+	// the decider's configured actions (label, needs_human, close, reopen; react is a documented
+	// unimplemented seam) through its service adapters, with PER-DECIDER credentials resolved the
+	// way switchboard resolves every secret — never literals in configuration. Empty — the
+	// default — runs no deciders and refuses every {"decider": …} rule action, so an upgrade
+	// changes nothing until an operator configures one.
+	Deciders []decision.DeciderConfig
+	// decidersRaw keeps the env value so Validate can name it when it rejects the list.
+	decidersRaw string
 }
 
 // DefaultNotifyHookMax is the per-endpoint notify-hook ceiling when SWITCHBOARD_NOTIFY_HOOK_MAX is
@@ -328,103 +331,22 @@ const (
 // is unset: the hosted docs site, which resolves for every deployment, self-hosted included (#563).
 const DefaultDocsBaseURL = "https://switchboard.stump.wtf/docs"
 
-// DecisionConfig is the decision-model enrichment block, from the environment:
-//
-//	SWITCHBOARD_DECISION_ENABLED=1            on/off; off by default
-//	SWITCHBOARD_DECISION_PROVIDER=systemone    the decision endpoint, selected by name (v1: systemone;
-//	                                           unknown names fail startup, so a typo is loud)
-//	SWITCHBOARD_DECISION_ENDPOINT=…            the provider's request URL; unset means the systemone default
-//	SWITCHBOARD_DECISION_THRESHOLD=0.8         the probability floor a kind/size/risk label needs
-//	SWITCHBOARD_DECISION_MAX_STATE=4000        the bound on the decision state (title+body)
-//	SWITCHBOARD_DECISION_ADAPTERS=gitea,github the enabled service adapters, comma-separated. An
-//	                                           entry is a name or name=credential; the credential names
-//	                                           where the adapter authenticates, and v1 understands only
-//	                                           "webhook" — the todo's own webhook's provider-read
-//	                                           connection (the existing forge credential plumbing), so a
-//	                                           future adapter's reference slots in beside it. Unknown
-//	                                           adapter names fail startup.
-//
-// The provider and the adapters are two independent lists: any decision provider can drive any
-// service adapter, and the adapter a todo uses is selected by the todo's source. Label-only by
-// contract — an adapter never comments, closes or retitles.
-type DecisionConfig struct {
-	// Enabled turns the enrichment on.
-	Enabled bool
-	// Provider is the selected decision provider's name.
-	Provider string
-	// Endpoint is the provider's request URL.
-	Endpoint string
-	// Threshold is the probability floor a kind/size/risk label needs; 0 means DefaultThreshold.
-	Threshold float64
-	// MaxStateLen bounds the decision state; 0 means DefaultMaxStateLen.
-	MaxStateLen int
-	// Adapters are the enabled service adapters, each with its credential reference.
-	Adapters []DecisionAdapter
-	// decisionRaw keeps the env values so Validate can name the offending variable.
-	decisionRaw map[string]string
-}
-
-// DecisionAdapter is one enabled service adapter and the credential reference it authenticates
-// through (v1: "webhook" only — decision.CredentialWebhook).
-type DecisionAdapter struct {
-	Name       string
-	Credential string
-}
-
-// decisionFromEnv reads the block. Defaults land here so FromEnv's body stays one shape; a
-// malformed value keeps the default and Validate names the variable with the raw value.
-func decisionFromEnv() DecisionConfig {
-	raw := map[string]string{
-		"SWITCHBOARD_DECISION_PROVIDER":  strings.TrimSpace(os.Getenv("SWITCHBOARD_DECISION_PROVIDER")),
-		"SWITCHBOARD_DECISION_ENDPOINT":  strings.TrimSpace(os.Getenv("SWITCHBOARD_DECISION_ENDPOINT")),
-		"SWITCHBOARD_DECISION_THRESHOLD": strings.TrimSpace(os.Getenv("SWITCHBOARD_DECISION_THRESHOLD")),
-		"SWITCHBOARD_DECISION_MAX_STATE": strings.TrimSpace(os.Getenv("SWITCHBOARD_DECISION_MAX_STATE")),
-		"SWITCHBOARD_DECISION_ADAPTERS":  strings.TrimSpace(os.Getenv("SWITCHBOARD_DECISION_ADAPTERS")),
+// decidersFromEnv reads SWITCHBOARD_DECIDERS. Unset means no deciders; a set value must parse as
+// the JSON array decision.DeciderConfig documents (Validate refuses anything else, so a typo is
+// loud instead of a silently missing judge). The per-decider env: credential references are read
+// through os.Getenv at validation and build time, so the values themselves never live in
+// configuration.
+func decidersFromEnv() ([]decision.DeciderConfig, string) {
+	raw := strings.TrimSpace(os.Getenv("SWITCHBOARD_DECIDERS"))
+	if raw == "" {
+		return nil, raw
 	}
-	c := DecisionConfig{
-		Enabled:     envBool("SWITCHBOARD_DECISION_ENABLED"),
-		Provider:    getenv("SWITCHBOARD_DECISION_PROVIDER", "systemone"),
-		Endpoint:    getenv("SWITCHBOARD_DECISION_ENDPOINT", ""),
-		MaxStateLen: parsePositiveInt(raw["SWITCHBOARD_DECISION_MAX_STATE"], 0),
-		decisionRaw: raw,
+	var cfgs []decision.DeciderConfig
+	if err := json.Unmarshal([]byte(raw), &cfgs); err != nil {
+		// Keep the raw value: Validate names it with the parse error rather than a silent empty.
+		return nil, raw
 	}
-	if c.Endpoint == "" {
-		// The default endpoint belongs to the provider it names, so the decision package owns it
-		// (DefaultSystemOneEndpoint) and config only forwards the operator's override.
-		c.Endpoint = decision.DefaultSystemOneEndpoint
-	}
-	if v := raw["SWITCHBOARD_DECISION_THRESHOLD"]; v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			c.Threshold = f
-		}
-	}
-	c.Adapters = parseDecisionAdapters(raw["SWITCHBOARD_DECISION_ADAPTERS"])
-	return c
-}
-
-// parseDecisionAdapters reads the comma-separated adapter list. Unset means the v1 pair (gitea,
-// github); a name may carry "=credential", defaulting to the webhook connection reference.
-func parseDecisionAdapters(v string) []DecisionAdapter {
-	if v == "" {
-		v = "gitea,github"
-	}
-	var out []DecisionAdapter
-	for _, entry := range strings.Split(v, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		name, cred, _ := strings.Cut(entry, "=")
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		if cred = strings.TrimSpace(cred); cred == "" {
-			cred = decision.CredentialWebhook
-		}
-		out = append(out, DecisionAdapter{Name: name, Credential: cred})
-	}
-	return out
+	return cfgs, raw
 }
 
 // MinMetricsTokenLen is the shortest scrape token Validate accepts. The bound is on length only; the
@@ -454,6 +376,7 @@ func FromEnv() Config {
 	}
 	notifyHookMaxRaw := strings.TrimSpace(os.Getenv("SWITCHBOARD_NOTIFY_HOOK_MAX"))
 	reconcileIntervalRaw := strings.TrimSpace(os.Getenv("SWITCHBOARD_RECONCILE_INTERVAL"))
+	deciders, decidersRaw := decidersFromEnv()
 	notifyHookMax := parseNotifyHookMax(notifyHookMaxRaw)
 	webhookRateRaw := strings.TrimSpace(os.Getenv("SWITCHBOARD_WEBHOOK_RATE_RPS"))
 	webhookBurstRaw := strings.TrimSpace(os.Getenv("SWITCHBOARD_WEBHOOK_BURST"))
@@ -497,9 +420,10 @@ func FromEnv() Config {
 		ReconcileApply:             envBool("SWITCHBOARD_RECONCILE_APPLY"),
 		ReconcileInterval:          parsePositiveDuration(reconcileIntervalRaw, DefaultReconcileInterval),
 		reconcileIntervalRaw:       reconcileIntervalRaw,
+		Deciders:                   deciders,
+		decidersRaw:                decidersRaw,
 		AttemptSummaryFromResult:   envBool("SWITCHBOARD_ATTEMPT_SUMMARY_FROM_RESULT"),
 		WebhookAllowSuppliedSecret: envBool("SWITCHBOARD_WEBHOOK_ALLOW_SUPPLIED_SECRET"),
-		Decision:                   decisionFromEnv(),
 		RelayQueueSize:             parsePositiveInt(envRaw["SWITCHBOARD_RELAY_QUEUE_SIZE"], DefaultRelayQueueSize),
 		RelayWorkers:               parsePositiveInt(envRaw["SWITCHBOARD_RELAY_WORKERS"], DefaultRelayWorkers),
 		RelayAttemptTimeout:        parsePositiveDuration(envRaw["SWITCHBOARD_RELAY_ATTEMPT_TIMEOUT"], DefaultRelayAttemptTimeout),
@@ -672,40 +596,17 @@ func (c Config) Validate() error {
 	if c.ReconcileInterval < 0 {
 		return fmt.Errorf("config: SWITCHBOARD_RECONCILE_INTERVAL=%q must be a positive duration such as 15m (the default is %s)", c.reconcileIntervalRaw, DefaultReconcileInterval)
 	}
-	// The decision block is refused at startup, not silently degraded: an unknown provider or
-	// adapter name, a malformed endpoint or threshold, or a credential reference nothing
-	// understands leaves the operator with an error naming the variable, never an instance that
-	// quietly enriches nothing.
-	if c.Decision.Enabled {
-		if !decision.KnownProvider(c.Decision.Provider) {
-			return fmt.Errorf("config: SWITCHBOARD_DECISION_PROVIDER=%q is not a decision provider switchboard knows (v1: %s)",
-				c.Decision.decisionRaw["SWITCHBOARD_DECISION_PROVIDER"], decision.ProviderSystemOne)
+	// The deciders list is refused at startup, not silently degraded: a list that does not
+	// parse, a decider with an unknown provider, a malformed endpoint, an action whose guard or
+	// label source is malformed, or a credential reference nothing understands (or whose env:
+	// variable is unset) leaves the operator with an error naming the variable, never an
+	// instance that quietly runs half a judge.
+	if c.decidersRaw != "" || len(c.Deciders) > 0 {
+		if c.decidersRaw != "" && len(c.Deciders) == 0 {
+			return fmt.Errorf("config: SWITCHBOARD_DECIDERS=%q does not parse as a JSON array of deciders", clipRaw(c.decidersRaw))
 		}
-		if _, err := decision.NewProvider(c.Decision.Provider, c.Decision.Endpoint, nil); err != nil {
-			return fmt.Errorf("config: SWITCHBOARD_DECISION_ENDPOINT=%q: %w", c.Decision.decisionRaw["SWITCHBOARD_DECISION_ENDPOINT"], err)
-		}
-		// A zero threshold is the default (unset), so the floor is only checked when a value is
-		// present — but an out-of-range one is refused however it got there.
-		if c.Decision.Threshold > 1 || c.Decision.Threshold < 0 {
-			return fmt.Errorf("config: SWITCHBOARD_DECISION_THRESHOLD=%q must be a probability in (0, 1] (the default is %.1f)",
-				c.Decision.decisionRaw["SWITCHBOARD_DECISION_THRESHOLD"], decision.DefaultThreshold)
-		}
-		if raw := c.Decision.decisionRaw["SWITCHBOARD_DECISION_THRESHOLD"]; raw != "" && c.Decision.Threshold <= 0 {
-			return fmt.Errorf("config: SWITCHBOARD_DECISION_THRESHOLD=%q must be a probability in (0, 1] (the default is %.1f)", raw, decision.DefaultThreshold)
-		}
-		if c.Decision.MaxStateLen < 0 {
-			return fmt.Errorf("config: SWITCHBOARD_DECISION_MAX_STATE=%q must be a positive integer of characters (the default is %d)",
-				c.Decision.decisionRaw["SWITCHBOARD_DECISION_MAX_STATE"], decision.DefaultMaxStateLen)
-		}
-		for _, a := range c.Decision.Adapters {
-			if !decision.KnownAdapter(a.Name) {
-				return fmt.Errorf("config: SWITCHBOARD_DECISION_ADAPTERS names adapter %q, which switchboard does not know (v1: %s, %s)",
-					a.Name, decision.AdapterGitea, decision.AdapterGitHub)
-			}
-			if a.Credential != decision.CredentialWebhook {
-				return fmt.Errorf("config: decision adapter %q credential %q is not a reference switchboard understands (v1: %q, the webhook's provider-read connection)",
-					a.Name, a.Credential, decision.CredentialWebhook)
-			}
+		if err := decision.ValidateDeciders(c.Deciders, os.Getenv); err != nil {
+			return fmt.Errorf("config: SWITCHBOARD_DECIDERS: %w", err)
 		}
 	}
 	return nil
@@ -764,23 +665,17 @@ func (c Config) A2ASendLimiterBounds() (float64, float64) {
 	return rps, burst
 }
 
-// DecisionThresholdOrDefault resolves the decision label threshold. A production Config comes
-// from FromEnv, where Validate has already rejected a malformed one; a Config built as a literal
-// (test harnesses) leaves the field zero, which resolves to the default rather than a threshold
-// no answer could ever meet.
-func (c Config) DecisionThresholdOrDefault() float64 {
-	if c.Decision.Threshold <= 0 || c.Decision.Threshold > 1 {
-		return decision.DefaultThreshold
+// DeciderNames lists the configured decider names, in configuration order — what every routing
+// grant carries (routing.Grant.Deciders), so a rule's {"decider": "…"} action is granted only
+// against the judges that actually run.
+func (c Config) DeciderNames() []string {
+	names := make([]string, 0, len(c.Deciders))
+	for _, d := range c.Deciders {
+		if name := strings.TrimSpace(d.Name); name != "" {
+			names = append(names, name)
+		}
 	}
-	return c.Decision.Threshold
-}
-
-// DecisionMaxStateOrDefault resolves the decision state bound the same way.
-func (c Config) DecisionMaxStateOrDefault() int {
-	if c.Decision.MaxStateLen <= 0 {
-		return decision.DefaultMaxStateLen
-	}
-	return c.Decision.MaxStateLen
+	return names
 }
 
 // OIDCConfigured reports whether the OIDC relying-party settings are present.
@@ -791,6 +686,16 @@ func (c Config) OIDCConfigured() bool {
 // GitHubConfigured reports whether the GitHub OAuth provider settings are present.
 func (c Config) GitHubConfigured() bool {
 	return c.GitHubClientID != "" && c.GitHubClientSecret != ""
+}
+
+// clipRaw bounds a raw env value inside an error message, so a malformed SWITCHBOARD_DECIDERS
+// cannot flood the log or the operator's terminal with its whole (possibly large) value.
+func clipRaw(s string) string {
+	const max = 200
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…"
 }
 
 func getenv(key, def string) string {

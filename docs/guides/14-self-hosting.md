@@ -48,12 +48,7 @@ Everything comes from the environment; `serve` takes no flags.
 | `SWITCHBOARD_PROVIDER_READ_ALLOWED_ORIGINS` | empty | Comma-separated origins (`https://gitea.example.com`, `https://api.github.com`) that a webhook's provider connection may point at, matched exactly — never by prefix. The [reconcile pass](#reconcile-pass) dials only an address inside this list. Empty admits any `https` origin. A malformed entry stops the service at startup. |
 | `SWITCHBOARD_RECONCILE_APPLY` | off | Turns the reconcile pass's writes on. Off, the pass is a dry run: it reads each provider, logs and counts every item it would re-drive, and writes nothing. Set to `1` only after you have read what the dry run reports. See [Reconcile pass](#reconcile-pass). |
 | `SWITCHBOARD_RECONCILE_INTERVAL` | `15m` | How often the reconcile pass runs, once at startup and then on this interval. Must be a positive duration. |
-| `SWITCHBOARD_DECISION_ENABLED` | off | Turns [decision-model enrichment](#decision-model-enrichment) on: a forge-intake todo minted from a Gitea or GitHub issue or pull-request `opened`/`edited` delivery is classified by the configured decision provider, labeled on the forge, and completed with a result naming what was applied. |
-| `SWITCHBOARD_DECISION_PROVIDER` | `systemone` | The decision endpoint, selected by name. An unknown name stops the service at startup. |
-| `SWITCHBOARD_DECISION_ENDPOINT` | `http://ai05.stump.rocks:8002/v1/systemone` | The provider's request URL. The state sent is the todo's title and body, bounded by `SWITCHBOARD_DECISION_MAX_STATE`. |
-| `SWITCHBOARD_DECISION_THRESHOLD` | `0.8` | The probability a `kind/`…, `size/`… or `risk/`… label needs. `safe=false` applies `stage/needs-human` whatever the confidence. Must be in (0, 1]. |
-| `SWITCHBOARD_DECISION_MAX_STATE` | `4000` | Bound, in characters, on the decision state (the todo's title and body). |
-| `SWITCHBOARD_DECISION_ADAPTERS` | `gitea,github` | The enabled service adapters, comma-separated; an entry is a name or `name=credential`. v1 knows `gitea` (labels as the `argus` bot) and `github` (labels as `joestump-agent`), and the only credential reference is `webhook` — the todo's own webhook's provider-read connection, so the adapter needs that connection configured and credentialed. An unknown name or reference stops the service at startup. |
+| `SWITCHBOARD_DECIDERS` | empty | A JSON array of the instance's **deciders** — decision-model judges that [routing rules](#routing-rules-two-live-defects) can deliver to beside queues. A rule action `{"decider": "argus"}` routes matching deliveries to that decider; its runner asks the decider's provider (v1: `systemone`) and executes the decider's configured actions through its service adapters. Each entry: `name`, `provider` (default `systemone`), `endpoint` (default the provider's own), `threshold` (default `0.8`, the label probability floor), `max_state_len` (default `4000`), an ordered `actions` list, and a per-decider `credentials` map (adapter name → credential reference: `webhook`, the todo's own webhook's provider-read connection — the default — or `env:NAME`, a process environment variable). Actions are `label` (`labels_from` a question, optional `min_probability`), `needs_human`, `close`, `reopen` — each with an optional `when` guard over the decision (`"safe=false"`, `"kind=bug"`, `"kind!=story"`) — and `react`, a documented not-yet-implemented seam. Gitea acts as the `argus` bot, GitHub as `joestump-agent`. A malformed list, an unknown name, or an unset `env:` variable stops the service at startup. |
 | `SWITCHBOARD_NOTIFY_HOOK_MAX` | `5` | Per-endpoint ceiling on outbound notify hooks. `0` turns notify hooks off. Notify hooks also require `SWITCHBOARD_SECRET_ENCRYPTION_KEY`: without it, no hook can be created, because a hook secret is never stored in plaintext. |
 | `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS` | empty | Comma-separated CIDRs that notify hooks may target despite the private-address rule. Off by default. Until `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` is set, A2A peer card fetches fall back to this list. **Read the warning below before setting it.** |
 | `SWITCHBOARD_A2A_CARD_FETCH_ALLOW_CIDRS` | empty | Comma-separated CIDRs that A2A peer Agent Card fetches (registration and refresh) and the card's work URL may target despite the private-address rule. Off by default. Empty falls back to `SWITCHBOARD_NOTIFY_HOOK_ALLOW_CIDRS`, so a deployment that set only the notify-hook list before peers existed keeps working; **the same warning applies**. |
@@ -494,24 +489,49 @@ item changed, not how: a lost label, edit or comment is re-driven as the item's 
 
 See [ADR-0063](/decisions/ADR-0063-the-reconcile-pass) for the design.
 
-## Decision-model enrichment
+## Deciders
 
-Off by default. When `SWITCHBOARD_DECISION_ENABLED=1`, a todo minted from a Gitea or GitHub issue
-or pull-request `opened`/`edited` delivery no longer waits for an agent to classify it: switchboard
-claims it, asks the configured decision provider (`systemone` by default, at
-`SWITCHBOARD_DECISION_ENDPOINT`) four questions about the item — kind (bug, feature, toil, docs,
-story), size (S, M, L, XL), risk (low, medium, high) and whether a human should look — and applies
-the answers as labels on the forge: `kind/…`, `size/…` and `risk/…` only at probability
-`SWITCHBOARD_DECISION_THRESHOLD` (0.8 by default), and `stage/needs-human` when the model answers
-`safe=false`. The todo then completes with a result naming the labels applied and the reason
-anything was skipped, so whatever drains your forge-intake queue reads the outcome off the row.
+Off by default. A **decider** is a decision-model judge a webhook's routing rule can deliver to
+beside a queue: an action like `{"decider": "argus"}` routes every matching delivery to the decider
+named `argus`, using the same rules engine, delivery storage, idempotency, retry and replay as any
+other route — nothing about the intake path changes, and nothing is enriched unless a rule routes
+it there.
 
-The label write happens as the identity the webhook's provider connection is credentialed for —
-the `argus` bot on Gitea, `joestump-agent` on GitHub — using the same per-webhook connection the
-reconcile pass reads through, so enrichment only acts on a webhook whose connection is configured
-and credentialed. It is label-only: nothing comments, closes or retitles. A decision endpoint that
-cannot be reached fails the todo for the store's bounded retry, and a label write that fails
-completes the todo with the failure recorded; the todo is never lost to either.
+The decider list lives in `SWITCHBOARD_DECIDERS`, a JSON array. Each decider names a decision
+provider (v1: `systemone`, at its default endpoint or the one you set), a probability floor for
+labels (`threshold`, 0.8 by default), a state bound, an ordered list of **actions** — what the
+decision's answers should do — and a per-decider **credentials** map:
+
+```json
+[{"name":"argus",
+  "provider":"systemone",
+  "endpoint":"http://ai05.stump.rocks:8002/v1/systemone",
+  "threshold":0.8,
+  "max_state_len":4000,
+  "actions":[
+    {"type":"label","labels_from":"kind"},
+    {"type":"label","labels_from":"size","min_probability":0.9},
+    {"type":"needs_human","when":"safe=false"},
+    {"type":"close","when":"safe=false"}
+  ],
+  "credentials":{"gitea":"webhook","github":"env:ARGUS_GITHUB_TOKEN"}}]
+```
+
+A routed delivery mints one todo on the decider's reserved queue; the runner claims it, asks the
+provider four questions about the item (kind, size, risk, and whether a human should look), and
+executes the actions in order — `kind/…`, `size/…` and `risk/…` labels at the probability floor,
+`stage/needs-human` and (if you configure it) `close` when `safe=false` — recording what each
+action did on the todo's result, so replay and whatever drains the queue read the outcome off the
+row. One action failing never skips the others.
+
+The label and state writes happen as the identity the decider's credential authenticates: the
+`argus` bot on Gitea, `joestump-agent` on GitHub. **Credentials are per-decider** — the `credentials`
+map names, per service adapter, the reference the adapter authenticates through, resolved the way
+switchboard resolves every other secret (never a literal in the configuration): `webhook`, the
+delivery's own webhook's provider-read connection (the default), or `env:NAME`, an environment
+variable read at startup. Two deciders can drive the same adapter with different credentials. An
+adapter never comments or retitles; `react` (emoji) is a documented seam no v1 adapter implements,
+and a decider whose `env:` variable is unset stops the service at startup.
 
 ## Metrics
 

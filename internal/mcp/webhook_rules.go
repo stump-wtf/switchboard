@@ -179,7 +179,7 @@ func (h *Handler) registerWebhookRuleTools(srv *sdk.Server, ep store.AuthEndpoin
 // ruleSvc is the shared rule-management code, driven by this surface's endpoint principal. The
 // router is read on every call, so SetRouter takes effect for live sessions.
 func (h *Handler) ruleSvc() manage.Rules {
-	return manage.Rules{Store: h.store, Router: h.rulesRouter}
+	return manage.Rules{Store: h.store, Router: h.rulesRouter, Deciders: h.deciders}
 }
 
 func (h *Handler) listWebhookRulesTool(ep store.AuthEndpoint) sdk.ToolHandlerFor[webhookIDIn, webhookRulesOut] {
@@ -272,6 +272,10 @@ func (h *Handler) RulesRouter() routing.Router { return h.rulesRouter() }
 
 // SetRouter replaces the router used by test_webhook_rules (tests install routing.InProcess{}).
 func (h *Handler) SetRouter(r routing.Router) { h.router.Store(&r) }
+
+// SetDeciders names the deciders rule management may route to (the instance's configured judges,
+// config.DeciderNames at wiring). A handler that never does refuses decider actions.
+func (h *Handler) SetDeciders(names []string) { h.deciders = names }
 
 // mapRuleErr maps rule-verb failures onto stable codes. manage's sentinel kinds are the codes
 // themselves. Validation failures carry routing's own code and a message naming the offending rule —

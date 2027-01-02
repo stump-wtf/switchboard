@@ -98,10 +98,10 @@ type apiHandler struct {
 	providerReadOrigins []string
 }
 
-func newAPIHandler(st *store.Store, baseURL string, log *slog.Logger, onEndpointRevoked func(string)) *apiHandler {
+func newAPIHandler(st *store.Store, baseURL string, log *slog.Logger, onEndpointRevoked func(string), deciders []string) *apiHandler {
 	return &apiHandler{st: st, base: strings.TrimRight(baseURL, "/"), log: log, endpointRevoked: onEndpointRevoked,
 		replayGuard: push.New(),
-		rules:       manage.Rules{Store: st, Humans: st},
+		rules:       manage.Rules{Store: st, Humans: st, Deciders: deciders},
 		routes:      manage.Routes{Store: st, Humans: st},
 		webhooks:    manage.Webhooks{Store: st, Humans: st},
 		readRL:      newRateLimiter(20, 40),

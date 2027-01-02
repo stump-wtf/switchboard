@@ -36,8 +36,9 @@ const (
 	VerdictRejected = "rejected"
 	VerdictDropped  = "dropped"
 
-	ActionQueue = "queue"
-	ActionDrop  = "drop"
+	ActionQueue   = "queue"
+	ActionDrop    = "drop"
+	ActionDecider = "decider"
 
 	// RuleDefault is the rule_id a routing decision carries when no rule matched and the webhook's
 	// default target applied.
@@ -477,13 +478,13 @@ func (m *Metrics) WebhookVerifyFailure(provider, reason string) {
 // RoutingDecision counts one routing decision, drops included — a counter stuck at zero is how a
 // rule that matches nothing becomes visible (SPEC-0023 REQ-4). webhookID is the server-minted id,
 // held to the webhook limiter; ruleID is the matched rule's id, or "" (or RuleDefault) when no rule
-// matched. action is ActionQueue or ActionDrop.
+// matched. action is ActionQueue, ActionDecider or ActionDrop.
 func (m *Metrics) RoutingDecision(webhookID, ruleID, action string) {
 	if m == nil {
 		return
 	}
 	m.routingDecisions.WithLabelValues(m.webhookLabel(webhookID), ruleLabel(ruleID),
-		oneOf(action, ActionQueue, ActionDrop)).Inc()
+		oneOf(action, ActionQueue, ActionDecider, ActionDrop)).Inc()
 }
 
 // RoutingFault counts one delivery whose routing stopped at a rule fault. cause is the routing

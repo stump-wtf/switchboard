@@ -118,13 +118,22 @@ const (
 // quarantine queue, which no tool-bearing agent is handed, until a human or classifier releases or
 // discards it. It is exclusive with Queue and Drop and takes no flags.
 type Action struct {
-	Queue      string   `json:"queue,omitempty"`
-	Drop       bool     `json:"drop,omitempty"`
-	Quarantine bool     `json:"quarantine,omitempty"`
-	Endpoints  []string `json:"endpoints,omitempty"`
-	Exclusive  bool     `json:"exclusive,omitempty"`
-	Once       bool     `json:"once,omitempty"`
-	WorkOrder  bool     `json:"work_order,omitempty"`
+	Queue      string `json:"queue,omitempty"`
+	Drop       bool   `json:"drop,omitempty"`
+	Quarantine bool   `json:"quarantine,omitempty"`
+	// Decider routes the delivery to a NAMED DECIDER (the instance-configured decision-model
+	// judge) instead of a queue: the todo mints on the reserved decider queue and the decider's
+	// runner claims it, asks its provider, and executes its configured actions. A decider is an
+	// instance-level target like the quarantine queue, not a tenant queue: nothing about it is
+	// granted by the webhook owner's ceiling, and existence is checked against the grant's
+	// Deciders (the names this instance configured) at save time and at delivery time, so a rule
+	// naming a decider that no longer exists falls to the default instead of minting work nothing
+	// consumes. Governing: ADR-0060's one-seam precedent — deciders are routable targets.
+	Decider   string   `json:"decider,omitempty"`
+	Endpoints []string `json:"endpoints,omitempty"`
+	Exclusive bool     `json:"exclusive,omitempty"`
+	Once      bool     `json:"once,omitempty"`
+	WorkOrder bool     `json:"work_order,omitempty"`
 	// PayloadFields projects the todo this action mints: a selector list (internal/projection) that
 	// keeps only the declared paths of the delivery body. The full body still lands on the event
 	// record, so replay and debugging lose nothing; only the todo a consumer claims gets leaner. An
@@ -165,6 +174,11 @@ type Grant struct {
 	// Tenant is who the rules belong to (the webhook owner's human id). It never affects a decision:
 	// the sandbox uses it only to share evaluation slots fairly between tenants (ADR-0038 F5).
 	Tenant string
+	// Deciders is the set of decider names this instance has configured (config.Deciders), the
+	// decider half of what a rule may route to beside queues. Instance-level, never tenant-granted:
+	// every webhook may route to every configured decider, and an empty set refuses every decider
+	// action so a rule can never target a judge that is not running.
+	Deciders []string
 }
 
 // ValidationError names the offending rule (Index -1 is the default action) so a save failure is
@@ -414,17 +428,19 @@ func paramScalarKind(v any) string {
 // checkAction validates one action's shape and reachability, returning ("", "") when it is fine.
 func checkAction(a Action, g Grant) (string, string) {
 	terminal := 0
-	for _, set := range []bool{a.Drop, a.Quarantine, strings.TrimSpace(a.Queue) != ""} {
+	for _, set := range []bool{a.Drop, a.Quarantine, strings.TrimSpace(a.Queue) != "", strings.TrimSpace(a.Decider) != ""} {
 		if set {
 			terminal++
 		}
 	}
-	nonQueue := a.Drop || a.Quarantine
+	nonQueue := a.Drop || a.Quarantine || strings.TrimSpace(a.Decider) != ""
 	switch {
 	case terminal != 1:
-		return CodeInvalidRule, "action must set exactly one of queue, drop or quarantine"
+		return CodeInvalidRule, "action must set exactly one of queue, decider, drop or quarantine"
 	case a.Queue == QueueQuarantine:
 		return CodeInvalidRule, `queue "quarantine" is reserved; use {"quarantine": true} to hold a delivery for review`
+	case strings.HasPrefix(a.Queue, DeciderQueuePrefix):
+		return CodeInvalidRule, "queue " + a.Queue + " is reserved; route to a decider with {\"decider\": \"…\"}"
 	case nonQueue && len(a.Endpoints) > 0:
 		return CodeInvalidRule, "endpoints is only valid with a queue action"
 	case nonQueue && (a.Exclusive || a.Once || a.WorkOrder):
@@ -438,6 +454,13 @@ func checkAction(a Action, g Grant) (string, string) {
 		return CodeInvalidRule, err.Error()
 	}
 	if nonQueue {
+		// A decider is checked against the instance's configured names, not the tenant's queue
+		// ceiling: it is an instance-level target, and the grant carries what the operator
+		// configured so a typo or a removed decider is refused at save time and re-checked at
+		// delivery time (apply).
+		if a.Decider != "" && !slices.Contains(g.Deciders, strings.TrimSpace(a.Decider)) {
+			return CodeNotGranted, "decider " + a.Decider + " is not configured on this instance"
+		}
 		return "", ""
 	}
 	if !queueGranted(a.Queue, g) {
@@ -504,6 +527,17 @@ func QueueGranted(q string, g Grant) bool { return queueGranted(q, g) }
 // refused as a webhook target, an endpoint scope or ceiling queue, and a rule action's queue.
 const QueueQuarantine = "quarantine"
 
+// DeciderQueuePrefix is the reserved queue prefix a decider-routed delivery waits on: a rule's
+// {"decider": "argus"} mints its todo on DeciderQueue("argus") on the webhook's owner endpoint, and
+// the decider's runner claims it there. Like the quarantine queue it is reserved — a rule cannot
+// name it as an ordinary queue, and no endpoint scope or ceiling grants it — but unlike quarantine
+// it is claimable by exactly one consumer: the runner. A decider name is a short slug; the queue
+// name keeps the colon because TodoReadyPayload splits the endpoint id on the FIRST one.
+const DeciderQueuePrefix = "decider:"
+
+// DeciderQueue is the queue a named decider's deliveries wait on.
+func DeciderQueue(name string) string { return DeciderQueuePrefix + name }
+
 // Quarantine reasons (todos.quarantine_reason, SPEC-0026 REQ-6).
 const (
 	QuarantineUntrustedActor = "untrusted_actor"
@@ -530,8 +564,11 @@ const (
 // delivery at all. The receiver refuses it with a 503 and persists nothing, and the producer
 // retries (SPEC-0026 REQ-2).
 type Decision struct {
-	Drop        bool
-	Queue       string
+	Drop  bool
+	Queue string
+	// Decider names the decider this route targeted (set iff Queue is its decider queue), so
+	// the receiver and the runner can resolve the judge by name without parsing the queue.
+	Decider     string
 	Endpoints   []string   // the endpoints to mint todos on, a subset of Grant.Endpoints in its order
 	Once        bool       // the action asked for at-most-once per (subject, queue)
 	WorkOrder   bool       // the action asked for a work order on each todo
@@ -733,6 +770,17 @@ func apply(a Action, g Grant) (Decision, bool) {
 	if a.Quarantine {
 		// Held on the owner endpoint's quarantine queue whatever the fan-out; the receiver places it.
 		return Decision{Quarantine: true}, true
+	}
+	if name := strings.TrimSpace(a.Decider); name != "" {
+		// A decider route: the todo mints on the decider's reserved queue. The receiver narrows the
+		// fan-out to the webhook's owner endpoint (admit.go), exactly as a quarantine does, because
+		// one judge per delivery is the whole point — a fan-out would run the same decision N times.
+		// A decider the instance no longer configures is not granted, so the rule falls to the
+		// default instead of minting work no runner consumes.
+		if !slices.Contains(g.Deciders, name) {
+			return Decision{}, false
+		}
+		return Decision{Queue: DeciderQueue(name), Decider: name}, true
 	}
 	if !queueGranted(a.Queue, g) {
 		return Decision{}, false

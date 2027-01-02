@@ -149,6 +149,11 @@ type Rules struct {
 	Store  RuleStore
 	Humans HumanReach
 	Router func() routing.Router
+	// Deciders is the instance's configured decider names (config.DeciderNames), carried into
+	// every grant so a rule's {"decider": "…"} action is validated against the judges that
+	// actually run. Nil (a test-built Rules) refuses decider actions, exactly as an instance
+	// without deciders does.
+	Deciders []string
 }
 
 // DryRunEvents bounds the save-time dry run: at most this many of the webhook's latest deliveries
@@ -434,7 +439,7 @@ func (r Rules) Mutate(ctx context.Context, p Principal, webhookID string, dryRun
 		}
 	}
 	g := routing.Grant{TargetQueue: pre.TargetQueue, Queues: pre.WebhookQueues, Endpoints: targets, EndpointQueues: scopes,
-		Tenant: pre.OwnerHumanID}
+		Tenant: pre.OwnerHumanID, Deciders: r.Deciders}
 	// Param shapes are checked only when this save changes the params (SPEC-0026 REQ-3). Params saved
 	// before shapes were checked are carried forward as they are, so they never stop the owner from
 	// editing or removing the rules that read them. Such a rule faults, and fails closed, until the
@@ -459,7 +464,7 @@ func (r Rules) Mutate(ctx context.Context, p Principal, webhookID string, dryRun
 		}
 		// The queue ceiling still comes from the locked row.
 		g = routing.Grant{TargetQueue: cur.TargetQueue, Queues: cur.WebhookQueues, Endpoints: targets, EndpointQueues: scopes,
-			Tenant: cur.OwnerHumanID}
+			Tenant: cur.OwnerHumanID, Deciders: r.Deciders}
 		if err := validate(next, g); err != nil { // cur.Config is pre.Config, so the same check applies
 			return routing.Config{}, err
 		}
@@ -629,7 +634,7 @@ func (r Rules) grant(ctx context.Context, wr store.WebhookRouting) (routing.Gran
 		return routing.Grant{}, fmt.Errorf("manage: endpoint scope queues: %w", err)
 	}
 	return routing.Grant{TargetQueue: wr.TargetQueue, Queues: wr.WebhookQueues, Endpoints: targets, EndpointQueues: scopes,
-		Tenant: wr.OwnerHumanID}, nil
+		Tenant: wr.OwnerHumanID, Deciders: r.Deciders}, nil
 }
 
 // router is the evaluator dry runs use: the same sandbox the receiver uses unless a test replaced it.

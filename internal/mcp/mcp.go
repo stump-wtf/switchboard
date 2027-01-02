@@ -264,6 +264,12 @@ type Handler struct {
 	// notifyHooks carries the SPEC-0024 notify-hook verbs' store, SSRF validator and ceiling
 	// (SetNotifyHooks). Nil until wired: a granted notify-hook verb then answers unavailable.
 	notifyHooks atomic.Pointer[NotifyHookConfig]
+
+	// deciders is the instance's configured decider names (SetDeciders, config.DeciderNames at
+	// wiring), carried into every rule-management grant so a {"decider": "…"} action is validated
+	// against the judges that actually run. Empty refuses decider actions, exactly as an instance
+	// without deciders does.
+	deciders []string
 	// peerManager carries the SPEC-0039 A2A peer surface (SetPeerManager): the operator API's own
 	// register, list and refresh paths. Nil until wired: a granted peer verb then answers unavailable.
 	peerManager atomic.Pointer[PeerManager]

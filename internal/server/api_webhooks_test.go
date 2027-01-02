@@ -451,7 +451,7 @@ func TestAPIWebhookRulesSaveRefusedWhenRoutingUnavailable(t *testing.T) {
 	seedDelivery(t, f.st, f.ctx, f.whA, f.epA.ID, "one", `{}`)
 	before := f.storedConfig(t, f.whA)
 
-	api := newAPIHandler(f.st, "https://sb.example.com", slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	api := newAPIHandler(f.st, "https://sb.example.com", slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
 	api.rules.Router = func() routing.Router { return routing.Unavailable{} }
 	r := api.Routes()
 	code, doc, raw := ruleAPICall(t, r, f.bearerA, http.MethodPut, "/webhooks/"+f.whA+"/rules",

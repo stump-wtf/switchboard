@@ -15,25 +15,29 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
 
 ### Added
 
-- **Decision-model enrichment for forge-intake todos.** A new, off-by-default
-  `SWITCHBOARD_DECISION_*` block turns on an A2A-style special case at the store's ready hook: a
-  todo minted from a Gitea or GitHub issue/pull-request `opened`/`edited` delivery is claimed by
-  switchboard, classified by the configured decision provider (v1: systemone, at
-  `SWITCHBOARD_DECISION_ENDPOINT`, default `http://ai05.stump.rocks:8002/v1/systemone`), and
-  labeled on the forge — `kind/…`, `size/…` and `risk/…` only at probability
-  `>= SWITCHBOARD_DECISION_THRESHOLD` (0.8 by default), and `stage/needs-human` when the model
-  answers `safe=false` — then completed with a result naming what was applied and why anything
-  was not, so a pm-intake consumer reads the outcome off the row. The state sent to the provider
-  is the todo's title+body, bounded by `SWITCHBOARD_DECISION_MAX_STATE` (4000 characters). Two
-  independent, name-selected seams carry it, so future decision endpoints (hosted Jev, judges)
-  and service adapters (JIRA, emoji reactions) plug in beside the v1 pair: the decision provider
-  (`SWITCHBOARD_DECISION_PROVIDER`) and the service adapters
-  (`SWITCHBOARD_DECISION_ADAPTERS=gitea,github`), which act as the `argus` bot on Gitea and
-  `joestump-agent` on GitHub through the webhook's existing provider-read connection — no new
-  token mechanism. Label-only by contract: an adapter never comments, closes or retitles; a
-  failed decision call fails the todo for the store's bounded retry, and a failed label
-  application completes it with the failure recorded. Unknown provider or adapter names, or a
-  threshold outside (0, 1], refuse startup. Supersedes stump.wtf/argus#1.
+- **Deciders: decision-model judges routing rules can deliver to.** A new, off-by-default
+  `SWITCHBOARD_DECIDERS` block (a JSON array) configures named decision-model judges, and a webhook
+  routing rule can now target one beside a queue: an action `{"decider": "argus"}` routes matching
+  deliveries to that decider through the same rules engine, delivery storage, idempotency, retry
+  and replay as any other route — nothing is enriched unless a rule routes it there. A routed
+  delivery mints one todo on the decider's reserved queue (`decider:argus`, reserved like
+  `quarantine`); the runner claims it, asks the decider's provider (v1: systemone, at
+  `SWITCHBOARD_DECIDERS`'s `endpoint`, default `http://ai05.stump.rocks:8002/v1/systemone`) four
+  questions about the item (kind, size, risk, safe), and executes the decider's ordered,
+  declarative **actions**: `label` (`labels_from` a question, gated on the decider's `threshold` —
+  0.8 by default — or the action's own `min_probability`), `needs_human`, `close` and `reopen`,
+  each with its own `when` guard over the decision (`safe=false`, `kind=bug`, `kind!=story`);
+  `react` (emoji) is a documented, unimplemented seam. Actions run through **service adapters**
+  chosen by the delivery's source — Gitea as the `argus` bot, GitHub as `joestump-agent` — each
+  instantiated with the decider's **own per-decider credentials** (a `credentials` map, adapter
+  name → credential reference, resolved the way switchboard resolves every secret, never a literal:
+  `webhook`, the delivery's own webhook's provider-read connection, the default, or `env:NAME`);
+  two deciders can drive the same adapter with different credentials. The todo completes with a
+  result recording the answers and what each action did (one action failing never skips the
+  others); a failed decision call fails the todo for the store's bounded retry. An adapter never
+  comments or retitles. A malformed list, an unknown provider/adapter name, or an unset `env:`
+  variable stops the service at startup, and with no deciders configured every `{"decider": …}`
+  rule action is refused at save time. Supersedes stump.wtf/argus#1.
 - **An operator can read a todo's full history across a lane's consumer endpoints.** The operator
   read verb `queue_stats` now also switches `get_todo` to the tenant-scoped read the supervision
   surface uses: it reads any todo its human owns in the endpoint's granted queues — another
