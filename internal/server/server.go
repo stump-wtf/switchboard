@@ -1285,7 +1285,7 @@ type decisionStore interface {
 // nothing subscribes, and every {"decider": …} rule action is refused at save time — an upgrade
 // changes nothing until an operator configures a judge. Each decider's provider and its actions
 // resolve here (a malformed one was already refused by Validate at startup); the service
-// adapters are chosen by a delivery's source and built per delivery with the decider's own
+// adapters are chosen by each action's own provider and built per delivery with the decider's own
 // credential — PER-DECIDER credentials, resolved the way switchboard resolves every secret, never
 // literals in configuration. It is split out of Run so a test drives the real wiring rather than
 // a runner it built itself.
@@ -1299,9 +1299,10 @@ func startDeciders(ctx context.Context, cfg config.Config, st decisionStore, log
 		if err != nil {
 			// Validate already refused every malformed decider at startup; reaching here means
 			// the environment changed under Run (an env: credential was unset). Refuse loudly,
-			// run the deciders that do resolve: a half-configured judge is better than none, and
-			// the rules that target the missing one fall to their default.
-			log.Error("decider not built; rules routing to it fall to the default", "decider", c.Name, "err", err)
+			// run the deciders that do resolve: a half-configured judge is better than none. The
+			// grants still carry the missing decider's name, so rules that target it keep routing
+			// and their todos stay pending until a start that builds it.
+			log.Error("decider not built; its todos stay pending", "decider", c.Name, "err", err)
 			continue
 		}
 		specs[spec.Name] = spec

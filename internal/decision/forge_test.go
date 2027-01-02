@@ -1,8 +1,10 @@
 package decision
 
-// The forge service adapters against a stub forge API: labels are created when the repository
-// does not have them, added to the issue, authenticated with the connection's bearer token — and
-// nothing else happens (no comment, no close, no retitle, no reaction).
+// The forge service adapters against a stub forge API: the labels that already exist (the
+// repository's and, on Gitea, the organization's) are added to the issue, authenticated with the
+// decider's write credential as the bearer; a label that does not exist is reported absent and
+// never created; and the two state actions are one PATCH each — nothing else happens (no
+// comment, no retitle, no reaction).
 
 import (
 	"context"

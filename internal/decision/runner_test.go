@@ -5,10 +5,10 @@ package decision
 // network. Covers rule->decider consumption (the queue prefix and nothing else), provider
 // failure retry, per-action guards and floors (the threshold boundary 0.79/0.80), N-action
 // execution with one action passing and one failing (failure isolation), the needs_human and
-// close actions, per-action EXPLICIT providers (one judgment acting across two providers, an
-// unknown provider skipped with a reason), per-decider write credentials (two deciders driving
-// the same adapter with different tokens), the payload's repository winning over the
-// connection's, and the untouched pass-through of every other todo.
+// close actions, per-action explicit services (an action on a service that is not the delivery's
+// forge is skipped with a reason, as is an unknown service), per-decider write credentials (two
+// deciders driving the same adapter with different tokens), the payload's repository winning
+// over the connection's, and the untouched pass-through of every other todo.
 
 import (
 	"context"
@@ -325,10 +325,10 @@ func TestRunnerGuardedActions(t *testing.T) {
 	}
 }
 
-// TestRunnerOneJudgmentTwoProviders pins the per-action explicit provider: one decision drives
-// actions on TWO services — a label on Gitea and the same label on GitHub — each through its own
-// adapter and its own credential, from one judgment.
-func TestRunnerOneJudgmentTwoProviders(t *testing.T) {
+// TestRunnerActionOnAnotherServiceIsSkipped pins the v1 bound: an action may name any credentialed
+// service, but the only forge address a delivery has is its own connection's, so an action on
+// another service is skipped with a reason — never applied, never failed.
+func TestRunnerActionOnAnotherServiceIsSkipped(t *testing.T) {
 	fs := newFakeStore()
 	p := &stubProvider{res: answers(
 		Answer{ID: QuestionKind, Value: "bug", Probability: 0.99},

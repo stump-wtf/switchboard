@@ -1,13 +1,15 @@
 package decision
 
-// Trigger filtering: which todos the enrichment pipeline takes over. Only a todo whose source is
-// gitea or github AND whose delivery was an issue or pull-request opened/edited event is
-// eligible; everything else passes through untouched — no claim, no call, no completion.
+// Target parsing: the forge item a decider's actions act on, read from the todo's own payload.
+// Only a payload whose source is gitea or github and that carries an issue or pull request names
+// a target; the action is carried, not gated — which deliveries reach a decider is the routing
+// rule's decision. A todo that names no target still runs its decision and completes with the
+// reason on its row (runner.go) rather than being passed over.
 //
-// The eligibility facts are parsed here in Go from the todo's own payload (the delivery body
-// switchboard persisted, per SPEC-0001), never from a rule expression: the same
-// producer-supplied-text boundary the work order's subject parsing keeps (ADR-0025). A payload
-// the parser cannot read simply is not eligible — the todo keeps its ordinary life.
+// The facts are parsed here in Go from the todo's own payload (the delivery body switchboard
+// persisted, per SPEC-0001), never from a rule expression: the same producer-supplied-text
+// boundary the work order's subject parsing keeps (ADR-0025). A payload the parser cannot read
+// names no target.
 //
 // Governing: ADR-0025 (verified provenance, untrusted text), SPEC-0001 (the body switchboard
 // persisted is what a todo carries).
@@ -39,8 +41,8 @@ type forgeItem struct {
 }
 
 // State builds the decision state from a target's item: title, a blank line, then the body —
-// truncated to max runes at the first place a rune boundary allows, so a bounded state is always
-// a whole-string prefix and never a split rune. max <= 0 means no truncation.
+// truncated to at most max bytes, backing off to the last rune boundary so a bounded state is
+// always a whole-string prefix and never a split rune. max <= 0 means no truncation.
 func State(title, body string, max int) string {
 	state := strings.TrimSpace(title)
 	if body = strings.TrimSpace(body); body != "" {

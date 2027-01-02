@@ -24,9 +24,9 @@ deprecated, so a breaking change is listed under **Breaking** and carries a note
   runner asks the decider's decision provider (v1: systemone, default endpoint
   `http://ai05.stump.rocks:8002/v1/systemone`) four questions about the item (kind, size, risk,
   safe), then executes the decider's ordered, declarative **actions**. Every action names its
-  `provider` explicitly — the service it acts on — so one judgment can act across multiple
-  providers (a label on Gitea and the same label on GitHub), and a provider with no adapter for
-  the delivery is skipped with a reason naming why, never a failed delivery. Action types: `label`
+  `provider` explicitly — the service it acts on. In v1 an action acts on the forge its delivery
+  came from: an action naming another service (a Gitea delivery's GitHub action, a `jira` with no
+  adapter) is skipped with a reason naming why, never a failed delivery. Action types: `label`
   (`labels_from` a question, gated on the decider's `threshold` — 0.8 by default — or the action's
   own `min_probability`), `needs_human`, `close`, `reopen`, each with its own `when` guard over
   the decision (`safe=false`, `kind=bug`, `kind!=story`); `react` (emoji) is a documented,

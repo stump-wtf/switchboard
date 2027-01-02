@@ -17,9 +17,9 @@ package decision
 // "safe" carries no options (the endpoint answers true/false); its kind is "bool" because the
 // question is a yes/no the pipeline gates on, unlike the scored three.
 //
-// The endpoint is operator-configured environment (SWITCHBOARD_DECISION_ENDPOINT), like the
-// metrics token: it is not a tenant-supplied URL, so it does not pass the notify-hook SSRF guard —
-// the operator already chose what switchboard may dial.
+// The endpoint is the decider's own operator-configured "endpoint" (DefaultSystemOneEndpoint when
+// unset), like the metrics token: it is not a tenant-supplied URL, so it does not pass the
+// notify-hook SSRF guard — the operator already chose what switchboard may dial.
 //
 // Governing: the A2A precedent's seam (one provider behind one interface); ADR-0025 (the state is
 // producer-supplied text: it classifies, it never authorizes anything).
@@ -36,10 +36,9 @@ import (
 	"strings"
 )
 
-// DefaultSystemOneEndpoint is systemone's address when SWITCHBOARD_DECISION_ENDPOINT is unset.
+// DefaultSystemOneEndpoint is systemone's address when a decider's endpoint is unset.
 const DefaultSystemOneEndpoint = "http://ai05.stump.rocks:8002/v1/systemone"
 
-// systemOneQuestions is the fixed question set every Decide call carries.
 // systemOneQuestions is the fixed question set every Decide call carries. The answer vocabulary
 // is the org's own label taxonomy, read off the forges it labels: the kind answers ARE the
 // unprefixed kind labels (bug, feature, toil, story — no kind/ prefix exists to match), risk

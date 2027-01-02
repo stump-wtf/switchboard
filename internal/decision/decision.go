@@ -47,8 +47,9 @@ const (
 	ProviderSystemOne = "systemone"
 )
 
-// Adapter (service) names the decider machinery knows. BuildDecider refuses any other name in a
-// decider's credentials map.
+// Adapter (service) names the decider machinery knows. A decider may name another service (a
+// future "jira"): configuration accepts it when it is credentialed, and at execution it skips
+// with a reason, never failing the delivery — so a new adapter is a drop-in.
 const (
 	// AdapterGitea acts on a Gitea install, as the `argus` bot.
 	AdapterGitea = "gitea"
@@ -148,7 +149,8 @@ func NewProvider(name, endpoint string, hc *http.Client) (Provider, error) {
 type ActionKind string
 
 const (
-	// ActionLabel applies a label by name (kind/…, size/…, risk/…, stage/needs-human).
+	// ActionLabel applies a label by name (bug, feature, toil, story, size/…, risk/…,
+	// stage/needs-human).
 	ActionLabel ActionKind = "label"
 	// ActionClose closes the item. A decider config names it explicitly ({"type":"close",
 	// "when":"safe=false"}); it is never implicit.
@@ -198,15 +200,16 @@ type ServiceAdapter interface {
 	Apply(ctx context.Context, t Target, actions []Action) error
 }
 
-// KnownAdapter reports whether name is an adapter NewAdapter can build. Configuration calls it at
-// startup so an unknown name in a credentials map is refused before the server runs.
+// KnownAdapter reports whether name is an adapter NewAdapter can build. Configuration does not
+// refuse the others (see the Adapter names above): the runner's factories are keyed by these, so
+// an action on any other service skips with a reason.
 func KnownAdapter(name string) bool {
 	return name == AdapterGitea || name == AdapterGitHub
 }
 
-// AdapterFactory builds a delivery's service adapter from its forge address and the credential
-// the decider named for that adapter (the per-decider override, the fleet default when the map
-// names nothing). The real factories are keyed by adapter name (NewAdapter is the dispatcher);
-// tests substitute stubs here so the provider seam and the adapter seam are exercised
-// independently.
+// AdapterFactory builds a delivery's service adapter from the delivery's forge address and the
+// credential the decider named for that adapter — always the decider's own, since configuration
+// refuses a service with no credentials entry. The real factories are keyed by adapter name
+// (NewAdapter is the dispatcher); tests substitute stubs here so the provider seam and the
+// adapter seam are exercised independently.
 type AdapterFactory func(baseURL, token string) (ServiceAdapter, error)

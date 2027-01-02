@@ -314,12 +314,11 @@ func (r *Runner) decide(t store.Todo) {
 	}
 
 	// Resolve and apply every configured action, INDEPENDENTLY: one failing never skips the
-	// others. Each action names its own SERVICE, so the adapter is selected per action — one
-	// judgment can act across multiple providers (label on Gitea AND GitHub, flag in JIRA from
-	// the same decision). A service with no adapter, or one whose forge address this delivery
-	// cannot name, is SKIPPED WITH A REASON on that action alone: it does not fail the delivery
-	// (a jira action on a forge delivery has no ticket to act on, and that is an answer, not an
-	// error).
+	// others. Each action names its own SERVICE, so the adapter is selected per action. In v1 the
+	// only forge address a delivery names is its own connection's, so an action on any service
+	// other than the delivery's forge — a future jira with no adapter, a GitHub action on a Gitea
+	// delivery — is SKIPPED WITH A REASON on that action alone: it does not fail the delivery
+	// (there is nothing here for it to act on, and that is an answer, not an error).
 	//
 	// The repository acted on is the PAYLOAD's repository.full_name — where the item the decision
 	// classified lives. The connection's provider_repo is the reconcile read's target, not a

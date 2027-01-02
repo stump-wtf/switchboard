@@ -1,7 +1,8 @@
 package decision
 
-// Trigger filtering: only a gitea/github todo minted from an issue or pull-request opened/edited
-// delivery is eligible, and the state bound truncates a title+body prefix at a rune boundary.
+// Target parsing: only a gitea/github todo whose payload carries an issue or pull request names a
+// target (whatever the action), and the state bound truncates a title+body prefix to whole bytes
+// at a rune boundary.
 
 import (
 	"fmt"

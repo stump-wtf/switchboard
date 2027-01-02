@@ -38,12 +38,12 @@ const (
 //	   {"type":"needs_human","when":"safe=false"},
 //	   {"type":"close","when":"safe=false"}
 //	 ],
-//	 "credentials":{"gitea":"webhook","github":"env:ARGUS_GITHUB_TOKEN"}}
+//	 "credentials":{"gitea":"env:ARGUS_GITEA_TOKEN","github":"env:ARGUS_GITHUB_TOKEN"}}
 //
-// credentials is the PER-DECIDER override: the credential each service adapter authenticates
-// with, by adapter name. An absent entry falls back to the fleet default (the todo's own
-// webhook's provider-read connection); a present one points that decider's adapter at its own
-// credential, so two deciders can drive the same adapter type with different credentials.
+// credentials is per decider and write-side: the credential each service adapter authenticates
+// with, by adapter name, as an env: reference — never a literal, and never the webhook's
+// provider-read connection (refused below). Every provider an action names needs an entry, so two
+// deciders can drive the same adapter with different credentials.
 type DeciderConfig struct {
 	Name        string                `json:"name"`
 	Provider    string                `json:"provider,omitempty"`
@@ -55,11 +55,14 @@ type DeciderConfig struct {
 }
 
 // DeciderActionConfig is one ordered action with its own guard. Provider is the service the
-// action acts on — named explicitly, never inferred from the delivery's source, so one judgment
-// can act across multiple providers. When is the guard string ("safe=false", "kind=bug",
-// "kind!=story"): a predicate over the decision's answers. A guard is evaluated against the
-// answer for the question it names; a missing answer fails the guard. MinProbability overrides
-// the decider's threshold for this action's label floor.
+// action acts on — named explicitly, never inferred from the delivery's source. In v1 an action
+// acts only on the forge its delivery came from (the forge address is the delivery's own webhook
+// connection); an action naming any other service is skipped with a reason at execution, never
+// failed. When is the guard string ("safe=false", "kind=bug", "kind!=story"): a predicate over
+// the decision's answers. A guard is evaluated against the answer for the question it names; a
+// missing answer fails the guard. MinProbability overrides the decider's threshold for a label
+// action's floor, and is refused on any other action type: a guard matches the answer's value
+// alone, whatever its confidence.
 type DeciderActionConfig struct {
 	Type string `json:"type"`
 	// Service is the service this action acts on (the JSON "provider"): "gitea", "github", a
@@ -71,10 +74,13 @@ type DeciderActionConfig struct {
 }
 
 // ValidateDeciders checks a whole decider list: unique slugged names, a known provider, a
-// well-formed endpoint, a threshold in (0,1], ordered actions with known types, well-formed
-// guards and label sources, and credential references that resolve — "webhook", or "env:NAME"
-// where env(NAME) is set and non-empty. env is the process environment (os.Getenv in production);
-// configuration passes it so the values themselves never live in configuration.
+// well-formed endpoint, a finite threshold in [0,1], ordered actions with known types, well-formed
+// guards and label sources, every action's service present in the credentials map, and credential
+// references that resolve — "env:NAME" where env(NAME) is set and non-empty; the webhook's
+// read-only provider token ("webhook") is refused. A service with no v1 adapter is accepted here
+// when it is credentialed: it skips with a reason at execution. env is the process environment
+// (os.Getenv in production); configuration passes it so the values themselves never live in
+// configuration.
 func ValidateDeciders(cfgs []DeciderConfig, env func(string) string) error {
 	seen := map[string]bool{}
 	for _, c := range cfgs {
@@ -243,16 +249,15 @@ func (g Guard) Passes(res Result) bool {
 }
 
 // Spec is a decider resolved for the runner: the provider built, the guards parsed, the actions
-// ordered, and the credentials resolved per adapter (the env: token read once here, the webhook
-// reference left for per-delivery resolution).
+// ordered, and the credentials resolved per adapter (each env: token read once here).
 type Spec struct {
 	Name        string
 	Provider    Provider
 	Threshold   float64
 	MaxStateLen int
 	Actions     []SpecAction
-	// Credentials maps adapter name to the credential its factory should be handed. The Token of
-	// a webhook reference is resolved per delivery; an env reference's Token is fixed here.
+	// Credentials maps adapter name to the credential its factory should be handed: the env:
+	// reference and the token it resolved to at startup.
 	Credentials map[string]Credential
 }
 
@@ -262,8 +267,8 @@ type SpecAction struct {
 	Guard  Guard
 }
 
-// Credential is a resolved credential reference: how the token is found (per-delivery webhook
-// connection, or fixed at startup from the environment) and, for the fixed kind, the token.
+// Credential is a resolved credential reference: the env: reference and the token it was fixed
+// to at startup.
 type Credential struct {
 	Ref   string
 	Token string
@@ -320,7 +325,7 @@ func BuildDecider(c DeciderConfig, env func(string) string) (Spec, error) {
 type actionOutcome struct {
 	Type string `json:"type"`
 	// Service is the service this action named (the JSON "provider") — which forge or service the
-	// outcome is about, now that one judgment can act across several.
+	// outcome is about.
 	Service string `json:"provider,omitempty"`
 	Outcome string `json:"outcome"` // "applied", "skipped: …", or "error: …"
 }
@@ -329,7 +334,8 @@ type actionOutcome struct {
 // the outcome to record when nothing is warranted. The three label-producing shapes:
 //
 //   - label: the answer to labels_from, at this action's floor (its min_probability, else the
-//     decider's threshold), becomes "<labels_from>/<answer>".
+//     decider's threshold), becomes a label by name (labelFor: the unprefixed kind, else
+//     "<labels_from>/<answer>").
 //   - needs_human: the stage/needs-human label, no answer needed.
 //   - close/reopen/react: passed through to the adapter (react reported unsupported).
 //

@@ -23,13 +23,12 @@ package store
 //
 // Nothing in the request path calls any of this. Two callers open connections through
 // ProviderReadConnection: the reconcile pass (#616, internal/reconcile), which reads a provider
-// per webhook per pass, and the decider runner (internal/decision), which reads the connection to
-// know where a decider-routed delivery's item lives and with which credential its service adapter
-// acts. The credential's documented remit is reads (ADR-0063); a decider that WRITES through it
-// (labels, issue state) needs an operator who provisioned the token with write scope for those,
-// or its own decider with an env: credential — which is why the runner resolves credentials
-// per decider rather than assuming this one. A webhook whose connection is configured but has no
-// credential yet is skipped by the pass, not dialled.
+// per webhook per pass, and the decider runner (internal/decision), which reads the connection
+// for its ADDRESS only — where a decider-routed delivery's item lives. The credential's remit is
+// reads (ADR-0063) and stays so: a decider's writes (labels, issue state) run on the decider's
+// own env: write credential, and configuration refuses the read credential as a decider
+// credential, so this token never reaches a service adapter. A webhook whose connection is
+// configured but has no credential yet is skipped by the pass, not dialled.
 //
 // Governing: stump.wtf/switchboard#614 (this config), #615 (the credential a human provisions),
 // #616 (the pass that reads it); ADR-0002 (PostgreSQL is the trust boundary), ADR-0037 (the envelope),

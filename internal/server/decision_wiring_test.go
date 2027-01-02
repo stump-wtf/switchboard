@@ -96,8 +96,8 @@ func TestStartDecidersWiring(t *testing.T) {
 	}
 
 	// A decider whose env: credential is unset at wiring time is skipped loudly, subscribing
-	// nothing for it — the rules routing to it fall to their default — while a decider that does
-	// resolve still runs.
+	// nothing for it — the grants still carry its name, so rules routing to it keep routing and
+	// their todos stay pending — while a decider that does resolve still runs.
 	mixed := config.Config{}
 	mixed.Deciders = []decision.DeciderConfig{
 		{Name: "broken", Actions: []decision.DeciderActionConfig{{Type: "needs_human", Service: "gitea"}},

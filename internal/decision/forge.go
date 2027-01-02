@@ -1,35 +1,26 @@
 package decision
 
 // The forge service adapters: the act side of the decider pipeline. Both adapters speak the same
-// forge API shape (list a repository's labels, create the missing ones, add them to the issue;
-// set an issue's state), differing only in the identity they name and the base URL they are
-// pointed at — Gitea acts as the `argus` bot, GitHub as `joestump-agent`. The credential each
-// adapter runs with is PER-DECIDER: the decider's configuration names, per adapter, the
-// credential reference it authenticates through, resolved the way switchboard resolves every
-// secret — never a literal in configuration.
+// forge API shape (list the labels that exist, add them to the issue; set an issue's state),
+// differing only in the identity they name and the base URL they are pointed at — Gitea acts as
+// the `argus` bot, GitHub as `joestump-agent`. The credential each adapter runs with is
+// PER-DECIDER and write-side: the decider's configuration names, per adapter, an env: reference
+// resolved the way switchboard resolves every other secret — never a literal in configuration,
+// and never the webhook's provider-read token (ValidateDeciders refuses that reference, so it
+// can never reach an adapter; ADR-0063 keeps that credential a read one).
 //
-// The credential references the runner resolves:
-//   - "webhook" (the default): the todo's own webhook's provider-read connection
-//     (store.ProviderReadConnection — the sealed per-webhook credential the reconcile pass and
-//     the dependency reads already use, ADR-0052). The forge ADDRESS always comes from this
-//     connection, whichever reference names the token, because it is where the item lives.
-//   - "env:NAME": a process environment variable, read once at startup — the channel every other
-//     switchboard secret arrives through.
+// The forge ADDRESS is the delivery's own webhook connection (store.ProviderReadConnection,
+// ADR-0052), because that is where the item the decision classified lives. Only the address is
+// taken from it.
 //
 // Label-only plus the explicit state actions a decider names: Apply performs label, close and
 // reopen, refuses anything else, and never comments or retitles, whatever the target or the
 // actions carry — and the react (emoji) action is reported as unsupported rather than
 // half-implemented, so the seam stays honest.
 //
-// The credential a "webhook" reference resolves is the provider-read connection's token, whose
-// documented remit (ADR-0063, #614) was the reconcile pass's reads. A decider that uses it for
-// its label and state writes needs the token provisioned with write scope for those — the
-// operator's choice, made where the credential is set — or a decider of its own with an env:
-// credential, which is exactly the per-decider override's point. The self-hosting guide says so.
-//
-// Governing: ADR-0052 (the per-webhook connection a webhook reference opens), ADR-0063 (the
-// provider credential's remit, widened by an operator who gives the decider's token write scope),
-// ADR-0025 (the target's text classifies, it never authorizes).
+// Governing: ADR-0052 (the per-webhook connection whose address the adapters dial), ADR-0063 (the
+// provider credential's read remit — writes run on the decider's own credential), ADR-0025 (the
+// target's text classifies, it never authorizes).
 
 import (
 	"bytes"
@@ -79,8 +70,8 @@ func absentLabels(err error) (string, bool) {
 
 // forgeAdapter is the shared label-API client behind the gitea and github adapters. baseURL is
 // the provider API root from the webhook's provider connection (a Gitea install's includes
-// /api/v1; GitHub's is https://api.github.com); token is that connection's read credential, sent
-// as the bearer the existing provider reads send.
+// /api/v1; GitHub's is https://api.github.com); token is the decider's own write credential for
+// that service, sent as the bearer.
 type forgeAdapter struct {
 	name     string
 	identity string
@@ -243,9 +234,7 @@ func repoPath(owner, repo, leaf string) string {
 
 // doJSON performs one forge call: method, path under the adapter's API root, and a JSON body
 // (nil for none). It returns the response body and status; the caller decides which statuses are
-// errors, because one adapter's already-exists conflict (a label created by a fan-out sibling's
-// adapter) is another call's failure. The token is sent exactly as the existing provider reads
-// send it.
+// errors (listLabels treats a failed organization read as "none", for instance).
 func (a *forgeAdapter) doJSON(ctx context.Context, method, path string, body any) ([]byte, int, error) {
 	var reader io.Reader
 	if body != nil {
@@ -284,10 +273,9 @@ func (a *forgeAdapter) doJSON(ctx context.Context, method, path string, body any
 // listLabels reads the labels a repository's issues can carry: one repository page, plus — on
 // Gitea, where an owner may be an organization whose labels apply repo-wide — the owner's org
 // labels. The decision label set is a handful of names, so one page of each (the forges default
-// to tens of labels) is the honest bound; an org whose catalog runs past the first page simply
-// gets its missing labels created, which the forges treat as an idempotent name claim. The org
-// read fails quietly (a user owner has no /orgs/…/labels, or the credential cannot read it):
-// the repo list alone is a correct, just narrower, answer.
+// to tens of labels) is the honest bound; a label past the first page reads as absent, and is
+// recorded so — never created. The org read fails quietly (a user owner has no /orgs/…/labels,
+// or the credential cannot read it): the repo list alone is a correct, just narrower, answer.
 func (a *forgeAdapter) listLabels(ctx context.Context, owner, repo string) ([]string, error) {
 	if data, _, err := a.doJSON(ctx, http.MethodGet, "/orgs/"+url.PathEscape(owner)+"/labels?limit=100&per_page=100", nil); err == nil {
 		var rows []struct {

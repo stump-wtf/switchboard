@@ -525,12 +525,12 @@ executes the actions in order, recording what each action did on the todo's resu
 whatever drains the queue read the outcome off the row. One action failing never skips the others.
 
 **Every action names its `provider` explicitly** — the service the action acts on is a property of
-the action, not of the delivery's source, so one judgment (one delivery → one decision) can act
-across multiple providers: a label on Gitea and the same label on GitHub from one decision. A
-provider with no adapter for the delivery (a `jira` action on a forge delivery, with no ticket to
-act on) is *skipped with a reason naming why* — it does not fail the delivery. Each provider an
-action names **must** appear in the decider's `credentials` map, or the configuration is refused
-at startup.
+the action, not of the delivery's source. In v1 an action acts only on the forge its delivery
+came from, because the forge address is the delivery's own webhook connection: an action naming
+any other service (GitHub on a Gitea delivery, a `jira` with no adapter or ticket to act on) is
+*skipped with a reason naming why*, recorded on the todo — it does not fail the delivery. Each
+provider an action names **must** appear in the decider's `credentials` map, or the configuration
+is refused at startup.
 
 Action types: `label` (`labels_from` a question, gated on the decider's `threshold` or the action's
 own `min_probability`), `needs_human` (the `stage/needs-human` label), `close`, `reopen` — each
